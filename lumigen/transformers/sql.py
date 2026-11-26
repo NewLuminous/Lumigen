@@ -281,9 +281,30 @@ class SQL(AbstractTransformerDecorator, SQLFunctionMixin):
         duckdb_conn: duckdb.DuckDBPyConnection,
     ) -> pd.DataFrame:
         """Executes the query and cleans up temp views."""
+        max_sample = 2**63 - 1
         try:
-            df = duckdb_conn.execute(query).df()
-            return df
+            try:
+                return duckdb_conn.execute(query).df()
+            except duckdb.InvalidInputException as e:
+                # Reference: https://duckdb.org/docs/2.0/clients/python/data_ingestion#pandas-dataframes--object-columns
+                if "Failed to cast value" not in str(e):
+                    raise
+
+                current_sample = int(
+                    duckdb_conn.execute(
+                        "SELECT current_setting('pandas_analyze_sample')"
+                    ).fetchone()[0]
+                )
+                if current_sample >= max_sample:
+                    raise
+
+                next_baseline = min(max(current_sample, 1_000) * 10, max_sample)
+                try:
+                    duckdb_conn.execute(f"SET GLOBAL pandas_analyze_sample = {max_sample}")
+                    return duckdb_conn.execute(query).df()
+                finally:
+                    # Step up the baseline for subsequent batches
+                    duckdb_conn.execute(f"SET GLOBAL pandas_analyze_sample = {next_baseline}")
         except Exception as e: # Should be BinderException
             exc_type, _, exc_traceback = sys.exc_info()
             exc_desc = str(t.cast("BinderException", e))
