@@ -224,6 +224,16 @@ class SQLContextManager:
                 for k, v in self._persisted_spark_conf.items():
                     spark_conf.set(k, str(v))
 
+                if spark_conf.get("spark.eventLog.enabled", "false").lower() == "true":
+                    log_dir = spark_conf.get("spark.eventLog.dir", "")
+                    if log_dir:
+                        import os
+                        from urllib.parse import urlparse
+                        parsed = urlparse(log_dir)
+                        # Only create locally for local filesystem paths (skip hdfs://, s3a://, etc.)
+                        if parsed.scheme in ("", "file") and parsed.path:
+                            os.makedirs(parsed.path, exist_ok=True)
+
                 builder = SparkSession.builder
                 if app_name:
                     builder = builder.appName(app_name)
