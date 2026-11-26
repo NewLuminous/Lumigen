@@ -147,6 +147,17 @@ class DockerAdapter(JobManagerAdapter):
                     volumes[checkpoint_dir] = {'bind': '/spark-ckpts', 'mode': 'rw'}
                     os.makedirs(checkpoint_dir, exist_ok=True)
 
+                if config.get_executor() and config.get_executor().type_ == "spark":
+                    if settings.SPARK_EVENT_LOG_ENABLED:
+                        event_log_dir = settings.SPARK_EVENT_LOG_DIR
+                        if event_log_dir.startswith("file://"):
+                            container_log_path = event_log_dir.replace("file://", "")
+                            os.makedirs(container_log_path, exist_ok=True)
+                            with suppress(OSError):
+                                # Spark container runs as UID 185 (non-root), so ensure it can write
+                                os.chmod(container_log_path, 0o777)
+                            volumes[container_log_path] = {'bind': container_log_path, 'mode': 'rw'}
+
                 command = self._build_command(config, temp_config_file_container_path, is_preview=False)
                 container = self.client.containers.run(
                     detach=True,        # Run in the background
