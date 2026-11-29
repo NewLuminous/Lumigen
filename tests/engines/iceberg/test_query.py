@@ -1,0 +1,793 @@
+import unittest
+from unittest.mock import patch
+import duckdb
+import pandas as pd
+from sqlglot import parse_one
+from sqlglot.dialects.dialect import Dialects
+
+from pyiceberg.exceptions import NoSuchTableError
+from pyiceberg.expressions import EqualTo
+from pyiceberg.schema import Schema
+from pyiceberg.table import DataScan
+from pyiceberg.types import DoubleType, IntegerType, ListType, NestedField, StringType
+from pyiceberg.view.metadata import SQLViewRepresentation, ViewRepresentation, ViewVersion
+
+from engines.iceberg.dialect import Iceberg
+from engines.iceberg.query import DuckDBQueryEngine
+from tests.engines.iceberg.helpers import IcebergTestCase
+
+
+class TestDuckDBQueryEngine(IcebergTestCase):
+    def setUp(self):
+        super().setUp()
+        self.cursor.execute("CREATE TABLE db.t1 (id INT, amt INT, note STRING)")
+        self.cursor.execute("INSERT INTO db.t1 VALUES (1, 10, 'alpha'), (2, 20, 'beta')")
+        self.cursor.execute("CREATE TABLE db.t2 (id INT, label STRING)")
+        self.cursor.execute("INSERT INTO db.t2 VALUES (1, 'L1'), (2, 'L2')")
+
+    # ── Catalog resolution & caching ─────────────────────────────────────────
+
+    def test_namespace_scoping_lowercase_fallback_and_cache_eviction(self):
+        self.catalog.create_namespace("ns_other")
+        self.cursor.execute("CREATE TABLE ns_other.only_other (id INT)")
+        self.cursor.execute("INSERT INTO ns_other.only_other VALUES (7)")
+
+        # Unqualified multi-namespace discovery finds ns_other.only_other
+        self.cursor.execute("SELECT id FROM only_other")
+        self.assertEqual(self.cursor.fetchall(), [(7,)])
+
+        # Strict default_namespace scoping blocks cross-namespace fallthrough
+        scoped = self.make_cursor(default_namespace="db")
+        try:
+            with self.assertRaises(NoSuchTableError):
+                scoped.execute("SELECT id FROM only_other")
+        finally:
+            scoped.close()
+
+        # Lowercase fallback when lowercase_identifiers=False and table is lowercase in catalog
+        self.cursor.execute("SELECT id FROM DB.T1 ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+
+        # Cache eviction removes matching entries
+        self.cursor._query.load_table("db.t1")
+        self.assertTrue(self.cursor._query.has_cached_table("t1"))
+        self.cursor._query.evict_table_cache("db.t1")
+        self.assertFalse(self.cursor._query.has_cached_table("db.t1"))
+
+    def test_canonical_table_id_preserves_real_default_parent_namespace(self):
+        self.catalog.create_namespace(("default", "sub"))
+        tbl = self.catalog.create_table(
+            ("default", "sub", "real_tbl"),
+            Schema(NestedField(1, "id", IntegerType(), required=False)),
+        )
+        self.assertEqual(self.cursor._query.canonical_table_id(tbl), "default.sub.real_tbl")
+
+    # ── View expansion ───────────────────────────────────────────────────────
+
+    def test_view_expansion_nested_circular_cte_scope_and_qualified_refs(self):
+        self.cursor.execute("CREATE VIEW db.v1 AS SELECT id, amt FROM db.t1 WHERE id >= 1")
+        self.cursor.execute("CREATE VIEW db.v2 AS SELECT id, amt * 10 AS scaled FROM v1")
+
+        # Nested view + default_namespace qualification inside view
+        self.cursor.execute("SELECT id, scaled FROM db.v2 ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 100), (2, 200)])
+
+        # Qualified reference to an unaliased expanded view (`SELECT db.v1.id FROM db.v1`)
+        self.cursor.execute("SELECT db.v1.id, db.v1.amt FROM db.v1 ORDER BY db.v1.id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 10), (2, 20)])
+
+        # View with column aliases
+        self.cursor.execute("CREATE VIEW db.v_alias (k, v) AS SELECT id, amt FROM db.t1")
+        self.cursor.execute("SELECT k, v FROM db.v_alias ORDER BY k")
+        self.assertEqual(self.cursor.fetchall(), [(1, 10), (2, 20)])
+
+        # Ancestor-scoped CTE: inner subquery CTE does NOT shadow outer view `v1`,
+        # and non-recursive `WITH v1 AS (SELECT * FROM db.v1)` expands the underlying view `db.v1`!
+        self.cursor.execute(
+            "SELECT * FROM db.v1 WHERE id IN (WITH v1 AS (SELECT 2 AS id) SELECT id FROM v1)"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(2, 20)])
+
+        self.cursor.execute("WITH v1 AS (SELECT id FROM db.v1) SELECT id FROM v1 ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+
+        # Circular view reference raises ValueError
+        circ_schema = Schema(NestedField(1, "id", IntegerType(), required=False))
+        self.catalog.create_view(
+            "db.v_circ_a",
+            circ_schema,
+            ViewVersion(
+                version_id=1,
+                timestamp_ms=1,
+                schema_id=0,
+                summary={},
+                representations=[ViewRepresentation(root=SQLViewRepresentation(type="sql", sql="SELECT id FROM db.v_circ_b", dialect="spark"))],
+                default_namespace=(),
+            ),
+        )
+        self.catalog.create_view(
+            "db.v_circ_b",
+            circ_schema,
+            ViewVersion(
+                version_id=1,
+                timestamp_ms=1,
+                schema_id=0,
+                summary={},
+                representations=[ViewRepresentation(root=SQLViewRepresentation(type="sql", sql="SELECT id FROM db.v_circ_a", dialect="spark"))],
+                default_namespace=(),
+            ),
+        )
+        with self.assertRaises(ValueError):
+            self.cursor.execute("SELECT * FROM db.v_circ_a")
+
+    def test_view_default_namespace_with_table_function_and_foreign_dialect(self):
+        # Empty-name table function (`UNNEST`) inside view should not be prefixed with default_namespace
+        self.cursor.execute("CREATE TABLE db.arr_t (id INT, arr ARRAY<INT>)")
+        self.cursor.execute("INSERT INTO db.arr_t VALUES (1, [10, 20])")
+        self.cursor.execute("CREATE VIEW db.v_arr AS SELECT id, x FROM arr_t CROSS JOIN UNNEST(arr) AS u(x)")
+        self.cursor.execute("SELECT id, x FROM db.v_arr ORDER BY x")
+        self.assertEqual(self.cursor.fetchall(), [(1, 10), (1, 20)])
+
+        # Foreign SQL dialect view (Postgres)
+        pg_schema = Schema(NestedField(1, "id", IntegerType(), required=False))
+        self.catalog.create_view(
+            "db.v_pg",
+            pg_schema,
+            ViewVersion(
+                version_id=1,
+                timestamp_ms=1,
+                schema_id=0,
+                summary={},
+                representations=[
+                    ViewRepresentation(root=SQLViewRepresentation(type="sql", sql='SELECT "id" FROM "db"."t1"', dialect="postgres"))
+                ],
+                default_namespace=(),
+            ),
+        )
+        self.cursor.execute("SELECT id FROM db.v_pg ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+
+    # ── Projection pruning regressions ───────────────────────────────────────
+
+    def test_projection_pruning_alias_shadow_columns_and_qualifiers(self):
+        # Regression 1: Alias shadowing physical column in SELECT list (`amt * 2 AS amt`)
+        self.cursor.execute("SELECT t1.id, amt * 2 AS amt FROM db.t1 t1 JOIN db.t2 t2 ON t1.id = t2.id ORDER BY t1.id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 20), (2, 40)])
+
+        # Regression 2: Window `OVER (ORDER BY amt)` inside SELECT with `AS amt`
+        self.cursor.execute("SELECT id, SUM(amt) OVER (ORDER BY amt) AS amt FROM db.t1 ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 10), (2, 30)])
+
+        # Alias in outer ORDER BY works cleanly
+        self.cursor.execute("SELECT id, amt * 3 AS total FROM db.t1 ORDER BY total DESC")
+        self.assertEqual(self.cursor.fetchall(), [(2, 60), (1, 30)])
+
+        # Regression 3: Mixed-case unaliased table qualifier (`SELECT T1.id FROM db.t1`)
+        self.cursor.execute("SELECT T1.id FROM db.t1 ORDER BY T1.id")
+        self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+
+        # Regression 4: DuckDB `COLUMNS('.*')` dynamic projection returns all columns
+        self.cursor.execute("SELECT COLUMNS('.*') FROM db.t1 ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 10, "alpha"), (2, 20, "beta")])
+
+        # Regression 5: Unqualified column from subquery in join with name clash / non-clash
+        self.cursor.execute(
+            "SELECT t1.id, sub_note FROM db.t1 t1 "
+            "JOIN (SELECT id, label AS sub_note FROM db.t2) sub ON t1.id = sub.id "
+            "WHERE sub_note = 'L1'"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(1, "L1")])
+
+        # USING join disables pruning safely without dropping join key
+        self.cursor.execute("SELECT id, t1.amt, t2.label FROM db.t1 JOIN db.t2 USING (id) ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 10, "L1"), (2, 20, "L2")])
+
+    # ── Quoted pushdown & CTE/LATERAL materialization ────────────────────────
+
+    def test_quoted_column_pushdown_ctes_recursive_and_lateral(self):
+        self.cursor.execute("CREATE TABLE db.tq (`my col` INT, `Order` INT, name STRING)")
+        self.cursor.execute("INSERT INTO db.tq VALUES (1, 10, 'x'), (2, 20, 'y')")
+
+        # Verify AST pushdown translates quoted identifiers (no Databricks string literal bug)
+        pushed_filters = []
+        real_scan = type(self.catalog.load_table("db.tq")).scan
+
+        def spy_scan(tbl_self, *args, **kwargs):
+            if "row_filter" in kwargs:
+                pushed_filters.append(kwargs["row_filter"])
+            return real_scan(tbl_self, *args, **kwargs)
+
+        with patch.object(type(self.catalog.load_table("db.tq")), "scan", spy_scan):
+            self.cursor.execute("SELECT name FROM db.tq WHERE `my col` = 2 AND `Order` >= 15")
+            self.assertEqual(self.cursor.fetchall(), [("y",)])
+        self.assertEqual(len(pushed_filters), 1)
+
+        # Multi-referenced CTE materialization (streams once, queried twice in join)
+        self.cursor.execute(
+            "WITH c AS (SELECT id, amt FROM db.t1) "
+            "SELECT a.id, b.amt FROM c a JOIN c b ON a.id = b.id ORDER BY a.id"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(1, 10), (2, 20)])
+
+        # Nested WITH RECURSIVE inside a subquery
+        self.cursor.execute(
+            "SELECT n FROM ("
+            "  WITH RECURSIVE r(n) AS (SELECT id FROM db.t1 WHERE id = 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) "
+            "  SELECT n FROM r"
+            ") sub ORDER BY n"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(1,), (2,), (3,)])
+
+        # LATERAL join re-scans inner relation per outer row safely
+        self.cursor.execute(
+            "SELECT t1.id, lat.label FROM db.t1, LATERAL (SELECT label FROM db.t2 WHERE t2.id = t1.id) lat ORDER BY t1.id"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(1, "L1"), (2, "L2")])
+
+    # ── _try_fast_count O(1) & guards ────────────────────────────────────────
+
+    def test_try_fast_count_o1_summary_filtered_wap_and_guards(self):
+        # Unfiltered COUNT(*) uses snapshot.summary in O(1) without calling DataScan.plan_files()
+        with patch.object(DataScan, "plan_files", side_effect=AssertionError("plan_files should not be called")):
+            self.cursor.execute("SELECT COUNT(*) AS cnt FROM db.t1")
+            self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+            # Empty table returns 0 in O(1)
+            self.cursor.execute("CREATE TABLE db.t_empty (id INT)")
+            self.cursor.execute("SELECT COUNT(*) FROM db.t_empty")
+            self.assertEqual(self.cursor.fetchall(), [(0,)])
+
+            # Uncommitted appends + full overwrite + truncate inside transaction also use O(1)
+            self.cursor.begin()
+            self.cursor.execute("INSERT INTO db.t1 VALUES (3, 30, 'gamma')")
+            self.cursor.execute("SELECT COUNT(*) FROM db.t1")
+            self.assertEqual(self.cursor.fetchall(), [(3,)])
+            self.cursor.execute("INSERT OVERWRITE TABLE db.t1 VALUES (10, 100, 'only')")
+            self.cursor.execute("SELECT COUNT(*) FROM db.t1")
+            self.assertEqual(self.cursor.fetchall(), [(1,)])
+            self.cursor.execute("TRUNCATE TABLE db.t1")
+            self.cursor.execute("SELECT COUNT(*) FROM db.t1")
+            self.assertEqual(self.cursor.fetchall(), [(0,)])
+            self.cursor.rollback()
+
+        # Filtered COUNT(*) on pushable predicate and float NaN preservation
+        self.cursor.execute("CREATE TABLE db.tf (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.tf VALUES (1, 10.0), (2, 1.0), (3, CAST('NaN' AS DOUBLE))")
+        self.cursor.execute("SELECT COUNT(*) FROM db.tf WHERE f > 5.0")
+        self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+        # TABLESAMPLE and LATERAL bypass _try_fast_count
+        self.cursor.execute("SELECT COUNT(*) FROM db.t1 TABLESAMPLE (0 PERCENT)")
+        self.assertEqual(self.cursor.fetchall(), [(0,)])
+
+        self.cursor.execute("CREATE TABLE db.tarr (id INT, arr ARRAY<INT>)")
+        self.cursor.execute("INSERT INTO db.tarr VALUES (1, [10, 20, 30])")
+        self.cursor.execute("SELECT COUNT(*) FROM db.tarr, LATERAL (SELECT UNNEST(arr))")
+        self.assertEqual(self.cursor.fetchall(), [(3,)])
+
+    # ── Struct qualification, view discovery & limit pushdown ────────────────
+
+    def test_unaliased_three_part_struct_reference(self):
+        self.cursor.execute("CREATE TABLE db.st_tbl (id INT, meta STRUCT<k: STRING, v: INT>)")
+        self.cursor.execute(
+            "INSERT INTO db.st_tbl",
+            df=pd.DataFrame({"id": [1, 2], "meta": [{"k": "x", "v": 10}, {"k": "y", "v": 20}]}),
+        )
+        self.cursor.execute("SELECT st_tbl.meta.k FROM db.st_tbl ORDER BY st_tbl.id")
+        self.assertEqual(self.cursor.fetchall(), [("x",), ("y",)])
+
+    def test_unqualified_mixed_case_view_discovery(self):
+        self.cursor.execute("CREATE VIEW db.v_case AS SELECT id FROM db.t1")
+        self.cursor.execute("SELECT id FROM V_CASE ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+
+    def test_limit_percent_returns_exact_percentage_of_rows(self):
+        self.cursor.execute("CREATE TABLE db.lim_pct (id INT)")
+        self.cursor.execute("INSERT INTO db.lim_pct SELECT * FROM range(20)")
+        self.cursor.execute("SELECT id FROM db.lim_pct LIMIT 10 PERCENT")
+        self.assertEqual(len(self.cursor.fetchall()), 2)
+
+    def test_outer_join_where_is_null_and_or_not_corrupted_by_pushdown(self):
+        self.cursor.execute("INSERT INTO db.t1 VALUES (3, 30, 'gamma')")
+
+        self.cursor.execute(
+            "SELECT a.id FROM db.t1 a LEFT JOIN db.t2 b ON a.id = b.id WHERE b.id IS NULL ORDER BY a.id"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(3,)])
+
+        self.cursor.execute(
+            "SELECT a.id FROM db.t1 a LEFT JOIN db.t2 b ON a.id = b.id "
+            "WHERE b.label IS NULL OR b.label = 'L1' ORDER BY a.id"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(1,), (3,)])
+
+        self.cursor.execute("INSERT INTO db.t2 VALUES (4, 'L4')")
+        self.cursor.execute(
+            "SELECT b.id FROM db.t1 a RIGHT JOIN db.t2 b ON a.id = b.id WHERE a.id IS NULL ORDER BY b.id"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(4,)])
+
+        self.cursor.execute(
+            "SELECT a.id, b.id FROM db.t1 a FULL OUTER JOIN db.t2 b ON a.id = b.id "
+            "WHERE a.id IS NULL OR b.id IS NULL ORDER BY a.id NULLS LAST, b.id NULLS LAST"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(3, None), (None, 4)])
+
+    def test_order_by_expr_shadowing_physical_column_not_pruned(self):
+        self.cursor.execute("CREATE TABLE db.ord_t1 (id INT, amt INT)")
+        self.cursor.execute("INSERT INTO db.ord_t1 VALUES (1, 100), (2, 10)")
+        self.cursor.execute("CREATE TABLE db.ord_t2 (id INT, val INT)")
+        self.cursor.execute("INSERT INTO db.ord_t2 VALUES (1, 1), (2, 2)")
+
+        self.cursor.execute(
+            "SELECT t1.id, t2.val AS amt FROM db.ord_t1 t1 JOIN db.ord_t2 t2 ON t1.id = t2.id ORDER BY amt + 1"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(2, 2), (1, 1)])
+
+    def test_struct_column_not_pruned_by_unrelated_subquery_alias(self):
+        self.cursor.execute("CREATE TABLE db.st_sub (id INT, extra INT, meta STRUCT<k: STRING>)")
+        self.cursor.execute(
+            "INSERT INTO db.st_sub",
+            df=pd.DataFrame({"id": [1, 2], "extra": [10, 20], "meta": [{"k": "x"}, {"k": "y"}]}),
+        )
+        self.cursor.execute("SELECT id, meta.k FROM db.st_sub WHERE id IN (SELECT meta.id FROM (SELECT 1 AS id) meta)")
+        self.assertEqual(self.cursor.fetchall(), [(1, "x")])
+
+    def test_limit_with_duckdb_anonymous_aggregate_returns_full_result(self):
+        self.cursor.execute("SELECT list(id) FROM db.t1 LIMIT 1")
+        self.assertEqual(sorted(self.cursor.fetchall()[0][0]), [1, 2])
+
+        self.cursor.execute("SELECT product(amt) FROM db.t1 LIMIT 1")
+        self.assertEqual(self.cursor.fetchall(), [(200.0,)])
+
+    def test_view_select_star_survives_underlying_drop_column(self):
+        self.cursor.execute("CREATE TABLE db.vdrop_base (a INT, b INT, c INT)")
+        self.cursor.execute("INSERT INTO db.vdrop_base VALUES (1, 2, 3)")
+        self.cursor.execute("CREATE VIEW db.vdrop_v AS SELECT * FROM db.vdrop_base")
+        self.cursor.execute("ALTER TABLE db.vdrop_base DROP COLUMN c")
+        self.cursor.execute("SELECT * FROM db.vdrop_v")
+        self.assertEqual(self.cursor.fetchall(), [(1, 2)])
+
+    def test_join_two_unaliased_views_with_same_leaf_name(self):
+        self.catalog.create_namespace("ns_v1")
+        self.catalog.create_namespace("ns_v2")
+        self.cursor.execute("CREATE TABLE ns_v1.src (id INT)")
+        self.cursor.execute("INSERT INTO ns_v1.src VALUES (1), (2)")
+        self.cursor.execute("CREATE TABLE ns_v2.src (id INT)")
+        self.cursor.execute("INSERT INTO ns_v2.src VALUES (2), (3)")
+        self.cursor.execute("CREATE VIEW ns_v1.v AS SELECT id FROM ns_v1.src")
+        self.cursor.execute("CREATE VIEW ns_v2.v AS SELECT id FROM ns_v2.src")
+
+        self.cursor.execute("SELECT ns_v1.v.id, ns_v2.v.id FROM ns_v1.v JOIN ns_v2.v ON ns_v1.v.id = ns_v2.v.id")
+        self.assertEqual(self.cursor.fetchall(), [(2, 2)])
+
+    def test_negative_table_cache_and_canonical_id_cache_avoid_redundant_rpcs(self):
+        self.cursor.execute("CREATE VIEW db.v_cache AS SELECT id FROM db.t1")
+        with patch.object(self.catalog, "load_table", wraps=self.catalog.load_table) as load_spy:
+            self.cursor.execute(
+                "SELECT a.id, b.id FROM db.v_cache a JOIN db.v_cache b ON a.id = b.id ORDER BY a.id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1, 1), (2, 2)])
+        loaded_args = [call.args[0] for call in load_spy.call_args_list]
+        self.assertEqual(loaded_args.count("db.v_cache"), 1)
+        self.assertEqual(loaded_args.count("db.t1"), 1)
+
+        self.catalog.create_namespace(("default", "sub_rpc"))
+        tbl = self.catalog.create_table(
+            ("default", "sub_rpc", "tbl"),
+            Schema(NestedField(1, "id", IntegerType(), required=False)),
+        )
+        with patch.object(self.catalog, "namespace_exists", wraps=self.catalog.namespace_exists) as ns_spy:
+            self.assertEqual(self.cursor._query.canonical_table_id(tbl), "default.sub_rpc.tbl")
+            self.assertEqual(self.cursor._query.canonical_table_id(tbl), "default.sub_rpc.tbl")
+        self.assertEqual(ns_spy.call_count, 1)
+
+    def test_negated_float_ordering_preserves_null_3vl_and_rhs_nan(self):
+        self.cursor.execute("CREATE TABLE db.fg_nan (id INT, f DOUBLE, g DOUBLE)")
+        self.cursor.execute(
+            "INSERT INTO db.fg_nan VALUES (1, CAST('NaN' AS DOUBLE), NULL), (2, 1.0, CAST('NaN' AS DOUBLE))"
+        )
+        self.cursor.execute("SELECT id FROM db.fg_nan WHERE NOT (f < CAST(NULL AS DOUBLE))")
+        self.assertEqual(self.cursor.fetchall(), [])
+
+        self.cursor.execute("SELECT id FROM db.fg_nan WHERE NOT (f < g)")
+        self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+    def test_select_float_gt_pushdown_vs_fallback_nan_consistency(self):
+        self.cursor.execute("CREATE TABLE db.sel_nan_gt (id INT, f DOUBLE)")
+        self.cursor.execute(
+            "INSERT INTO db.sel_nan_gt VALUES (1, 1.0), (2, 10.0), (3, CAST('NaN' AS DOUBLE)), (4, NULL)"
+        )
+        self.cursor.execute("SELECT id FROM db.sel_nan_gt WHERE f > 5.0 ORDER BY id")
+        res_push = self.cursor.fetchall()
+        self.cursor.execute("SELECT id FROM db.sel_nan_gt WHERE f > 5.0 OR abs(id) = 999 ORDER BY id")
+        res_fallback = self.cursor.fetchall()
+        self.assertEqual(res_push, [(2,)])
+        self.assertEqual(res_fallback, [(2,)])
+
+    def test_nested_with_not_materialized_cte_does_not_exhaust_stream(self):
+        self.cursor.execute("CREATE TABLE db.t_nested_cte (id INT, amt INT)")
+        self.cursor.execute("INSERT INTO db.t_nested_cte VALUES (1, 10), (2, 20)")
+        self.cursor.execute("INSERT INTO db.t_nested_cte VALUES (3, 30), (4, 40)")
+        self.cursor.execute("""
+            WITH c1 AS NOT MATERIALIZED (SELECT id, amt FROM db.t_nested_cte)
+            SELECT id, amt FROM (
+                WITH c2 AS NOT MATERIALIZED (SELECT id, amt FROM c1)
+                SELECT a.id, b.amt FROM c2 a JOIN c2 b ON a.id = b.id
+            ) sub
+            ORDER BY id
+        """)
+        self.assertEqual(self.cursor.fetchall(), [(1, 10), (2, 20), (3, 30), (4, 40)])
+
+    def test_view_leaf_collision_does_not_corrupt_inner_subquery_view(self):
+        self.catalog.create_namespace("ns_vc1")
+        self.catalog.create_namespace("ns_vc2")
+        self.cursor.execute("CREATE TABLE ns_vc1.src (id INT)")
+        self.cursor.execute("INSERT INTO ns_vc1.src VALUES (1), (2)")
+        self.cursor.execute("CREATE TABLE ns_vc2.src (id INT)")
+        self.cursor.execute("INSERT INTO ns_vc2.src VALUES (1), (2)")
+        self.cursor.execute("CREATE VIEW ns_vc1.v AS SELECT id FROM ns_vc1.src")
+        self.cursor.execute("CREATE VIEW ns_vc2.v AS SELECT id FROM ns_vc2.src")
+
+        self.cursor.execute("""
+            SELECT ns_vc1.v.id
+            FROM ns_vc1.v
+            JOIN ns_vc2.v ON ns_vc1.v.id = ns_vc2.v.id
+            WHERE EXISTS (SELECT 1 FROM ns_vc1.v WHERE ns_vc1.v.id = 2)
+            ORDER BY ns_vc1.v.id
+        """)
+        self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+
+    def test_unaliased_view_four_part_struct_reference(self):
+        self.cursor.execute("CREATE TABLE db.st_v4 (id INT, meta STRUCT<k: STRING>)")
+        self.cursor.execute(
+            "INSERT INTO db.st_v4",
+            df=pd.DataFrame({"id": [1], "meta": [{"k": "ok"}]}),
+        )
+        self.cursor.execute("CREATE VIEW db.v_st4 AS SELECT id, meta FROM db.st_v4")
+        self.cursor.execute("SELECT db.v_st4.meta.k FROM db.v_st4")
+        self.assertEqual(self.cursor.fetchall(), [("ok",)])
+
+    def test_struct_column_not_pruned_by_outer_scope_subquery_alias(self):
+        self.cursor.execute("CREATE TABLE db.st_outer (id INT, meta STRUCT<k: STRING>)")
+        self.cursor.execute(
+            "INSERT INTO db.st_outer",
+            df=pd.DataFrame({"id": [1], "meta": [{"k": "ok"}]}),
+        )
+        self.cursor.execute(
+            "SELECT id FROM (SELECT 1 AS id) meta WHERE EXISTS (SELECT 1 FROM db.st_outer WHERE meta.k = 'ok')"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+    def test_three_part_struct_ref_not_misattributed_to_joined_table_of_same_name(self):
+        self.cursor.execute("CREATE TABLE db.st_join (id INT, meta STRUCT<k: STRING>)")
+        self.cursor.execute(
+            "INSERT INTO db.st_join",
+            df=pd.DataFrame({"id": [1], "meta": [{"k": "ok"}]}),
+        )
+        self.cursor.execute("CREATE TABLE db.meta (id INT)")
+        self.cursor.execute("INSERT INTO db.meta VALUES (1)")
+        self.cursor.execute("SELECT st_join.meta.k FROM db.st_join JOIN db.meta ON st_join.id = meta.id")
+        self.assertEqual(self.cursor.fetchall(), [("ok",)])
+
+    def test_nested_struct_predicate_pushed_down_on_select(self):
+        self.cursor.execute("CREATE TABLE db.st_push (id INT, meta STRUCT<k: STRING>)")
+        self.cursor.execute(
+            "INSERT INTO db.st_push",
+            df=pd.DataFrame({"id": [1], "meta": [{"k": "alpha"}]}),
+        )
+        self.cursor.execute(
+            "INSERT INTO db.st_push",
+            df=pd.DataFrame({"id": [2], "meta": [{"k": "beta"}]}),
+        )
+        tbl_cls = type(self.catalog.load_table("db.st_push"))
+        real_scan = tbl_cls.scan
+        pushed_filters = []
+
+        def spy_scan(tbl_self, *args, **kwargs):
+            pushed_filters.append(kwargs.get("row_filter"))
+            return real_scan(tbl_self, *args, **kwargs)
+
+        with patch.object(tbl_cls, "scan", spy_scan):
+            self.cursor.execute("SELECT id FROM db.st_push WHERE meta.k = 'alpha'")
+            self.assertEqual(self.cursor.fetchall(), [(1,)])
+            self.cursor.execute("SELECT id FROM db.st_push t WHERE t.meta.k = 'alpha'")
+            self.assertEqual(self.cursor.fetchall(), [(1,)])
+        self.assertEqual(pushed_filters, [EqualTo("meta.k", "alpha"), EqualTo("meta.k", "alpha")])
+
+    def test_fast_count_does_not_shadow_table_valued_function_under_use(self):
+        self.cursor.execute("USE db")
+        self.cursor.execute("CREATE TABLE db.range (id INT)")
+        self.cursor.execute("INSERT INTO db.range VALUES (1)")
+        self.cursor.execute("SELECT COUNT(*) FROM range(10)")
+        self.assertEqual(self.cursor.fetchone()[0], 10)
+
+    def test_float_nan_ordering_consistent_for_rhs_nan_views_and_subqueries(self):
+        self.cursor.execute("CREATE TABLE db.t_nan (id INT, score DOUBLE)")
+        self.cursor.execute("INSERT INTO db.t_nan VALUES (1, CAST('NaN' AS DOUBLE)), (2, 5.0), (3, 0.5)")
+
+        self.cursor.execute("SELECT id FROM db.t_nan WHERE score < CAST('NaN' AS DOUBLE)")
+        self.assertEqual(self.cursor.fetchall(), [])
+
+        self.cursor.execute("CREATE VIEW db.v_nan AS SELECT id, score + 0.0 AS score FROM db.t_nan")
+        self.cursor.execute("SELECT id FROM db.v_nan WHERE score > 1.0 ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+        self.cursor.execute("SELECT id, score > 1.0 FROM (SELECT id, score FROM db.t_nan) sub ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, False), (2, True), (3, False)])
+
+    def test_partitioned_aggregate_window_functions_do_not_exhaust_stream(self):
+        self.cursor.execute("CREATE TABLE db.win_t (id INT, grp STRING, v DOUBLE)")
+        self.cursor.execute(
+            "INSERT INTO db.win_t VALUES (1, 'a', 10.0), (2, 'a', 20.0), (3, 'b', 30.0), (4, 'b', 40.0)"
+        )
+
+        self.cursor.execute("SELECT id, SUM(v) OVER (PARTITION BY grp) FROM db.win_t ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 30.0), (2, 30.0), (3, 70.0), (4, 70.0)])
+
+        self.cursor.execute("SELECT id, MAX(v) OVER w FROM db.win_t WINDOW w AS (PARTITION BY grp) ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 20.0), (2, 20.0), (3, 40.0), (4, 40.0)])
+
+        self.cursor.execute("SELECT id FROM db.win_t QUALIFY COUNT(*) OVER (PARTITION BY grp) > 1 ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1,), (2,), (3,), (4,)])
+
+    def test_load_table_does_not_alias_distinct_case_tables_on_case_sensitive_catalog(self):
+        self.cursor.execute("CREATE TABLE db.users (id INT)")
+        self.cursor.execute("CREATE TABLE db.`Users` (id INT)")
+        self.cursor.execute("INSERT INTO db.users VALUES (1)")
+        self.cursor.execute("INSERT INTO db.`Users` VALUES (2)")
+
+        self.cursor.execute("SELECT a.id, b.id FROM db.users a JOIN db.`Users` b ON 1 = 1")
+        self.assertEqual(self.cursor.fetchall(), [(1, 2)])
+
+    def test_float_nan_rewrite_handles_varchar_rhs_aggregates_and_struct_float_fields(self):
+        self.cursor.execute("CREATE TABLE db.nan_edge (id INT, f DOUBLE, s STRING, meta STRUCT<score: DOUBLE>)")
+        self.cursor.execute(
+            "INSERT INTO db.nan_edge "
+            "SELECT 1, 2.5, '2.0', named_struct('score', 2.5) "
+            "UNION ALL SELECT 2, CAST('NaN' AS DOUBLE), '2.0', named_struct('score', CAST('NaN' AS DOUBLE)) "
+            "UNION ALL SELECT 3, NULL, '2.0', named_struct('score', NULL)"
+        )
+
+        ast = parse_one("SELECT id FROM t WHERE f > s AND f > id", dialect=Dialects.DUCKDB)
+        DuckDBQueryEngine.rewrite_float_nan_comparisons(ast, float_cols_by_alias={"t": {"f"}})
+        rewritten_sql = ast.sql(Dialects.DUCKDB)
+        self.assertIn("ISNAN((f))", rewritten_sql)
+        self.assertNotIn("ISNAN((s))", rewritten_sql)
+        self.assertNotIn("ISNAN((id))", rewritten_sql)
+
+        self.cursor.execute("SELECT id FROM db.nan_edge WHERE f > id ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+        with self.assertRaises(duckdb.BinderException) as cm:
+            self.cursor.execute("SELECT id FROM db.nan_edge WHERE f > s ORDER BY id")
+        self.assertIn("Cannot compare", str(cm.exception))
+        self.assertNotIn("no function matches", str(cm.exception).lower())
+
+        self.cursor.execute("SELECT id FROM db.nan_edge GROUP BY id HAVING SUM(f) > 0 ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+        self.cursor.execute("SELECT id FROM db.nan_edge WHERE meta.score > 1.0 OR ABS(id) = 99 ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+        self.cursor.execute("SELECT id, f > (SELECT 1.0) FROM db.nan_edge ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, True), (2, False), (3, None)])
+
+    def test_view_expansion_correlated_subquery_leaf_name_collision(self):
+        self.catalog.create_namespace("db2")
+        self.cursor.execute("CREATE TABLE db.vc_t1 (id INT)")
+        self.cursor.execute("INSERT INTO db.vc_t1 VALUES (1), (2), (3)")
+        self.cursor.execute("CREATE TABLE db2.vc_t2 (id INT)")
+        self.cursor.execute("INSERT INTO db2.vc_t2 VALUES (2)")
+        self.cursor.execute("CREATE VIEW db.vc_v AS SELECT id FROM db.vc_t1")
+        self.cursor.execute("CREATE VIEW db2.vc_v AS SELECT id FROM db2.vc_t2")
+
+        self.cursor.execute(
+            "SELECT db.vc_v.id FROM db.vc_v "
+            "WHERE EXISTS (SELECT 1 FROM db2.vc_v WHERE db2.vc_v.id = db.vc_v.id) ORDER BY db.vc_v.id"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+        self.cursor.execute(
+            "SELECT db.vc_v.id FROM db.vc_v "
+            "WHERE EXISTS (SELECT 1 FROM db2.vc_t2 AS vc_v WHERE vc_v.id = db.vc_v.id) ORDER BY db.vc_v.id"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+    def test_nan_rewrite_does_not_apply_isnan_to_shadowed_non_float_subquery_or_cte_column(self):
+        self.cursor.execute("CREATE TABLE db.flt_shadow (id INT, x DOUBLE)")
+        self.cursor.execute("INSERT INTO db.flt_shadow VALUES (1, 1.5), (2, CAST('NaN' AS DOUBLE))")
+
+        self.cursor.execute(
+            "SELECT t.id FROM db.flt_shadow AS t "
+            "WHERE EXISTS (SELECT 1 FROM (SELECT 'hello' AS x) sub WHERE x > 'a') ORDER BY t.id"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+
+        self.cursor.execute(
+            "WITH c AS (SELECT 'hello' AS x) "
+            "SELECT t.id FROM db.flt_shadow AS t WHERE EXISTS (SELECT 1 FROM c WHERE x > 'a') ORDER BY t.id"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+
+    def test_nan_rewrite_preserves_between_symmetric_and_handles_math_and_window_functions(self):
+        self.cursor.execute("CREATE TABLE db.flt_sym (id INT, x DOUBLE)")
+        self.cursor.execute("INSERT INTO db.flt_sym VALUES (1, 1.5), (2, CAST('NaN' AS DOUBLE))")
+
+        self.cursor.execute("SELECT id FROM db.flt_sym WHERE x BETWEEN SYMMETRIC 5.0 AND 1.0")
+        self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+        self.cursor.execute("SELECT id FROM db.flt_sym WHERE FLOOR(x) > 1.0")
+        self.assertEqual(self.cursor.fetchall(), [])
+
+        self.cursor.execute("SELECT id FROM db.flt_sym QUALIFY LEAD(x) OVER (ORDER BY id) > 1.0")
+        self.assertEqual(self.cursor.fetchall(), [])
+
+    def test_fast_count_does_not_intercept_multi_arg_count(self):
+        self.cursor.execute("CREATE TABLE db.cnt_t (id INT, x INT)")
+        self.cursor.execute("INSERT INTO db.cnt_t VALUES (1, 10), (2, NULL), (3, 30)")
+
+        ast = parse_one("SELECT COUNT(1, x) FROM db.cnt_t", dialect=Iceberg)
+        self.assertIsNone(self.cursor._query._try_fast_count(ast))
+
+        with self.assertRaises(duckdb.BinderException):
+            self.cursor.execute("SELECT COUNT(1, x) FROM db.cnt_t")
+
+    def test_projection_pruning_preserves_struct_column_matching_excluded_merge_alias(self):
+        self.cursor.execute("CREATE TABLE db.m_tgt (id INT, val INT)")
+        self.cursor.execute("INSERT INTO db.m_tgt VALUES (1, 10)")
+        self.cursor.execute("CREATE TABLE db.m_other (id INT, s STRUCT<a: INT>)")
+        self.cursor.execute("INSERT INTO db.m_other VALUES (1, STRUCT(42 AS a))")
+
+        self.cursor.execute(
+            """
+            MERGE INTO db.m_tgt AS t
+            USING (SELECT 1 AS id) AS s
+            ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET val = (SELECT o.s.a FROM db.m_other AS o WHERE o.id = t.id)
+            """
+        )
+        self.cursor.execute("SELECT id, val FROM db.m_tgt")
+        self.assertEqual(self.cursor.fetchall(), [(1, 42)])
+
+    def test_column_pruning_preserves_unqualified_correlated_outer_column(self):
+        self.cursor.execute("CREATE TABLE db.outer_t (id INT, x INT, y INT)")
+        self.cursor.execute("INSERT INTO db.outer_t VALUES (1, 10, 100), (2, 3, 200)")
+        self.cursor.execute("CREATE TABLE db.inner_u (id INT, z INT)")
+        self.cursor.execute("INSERT INTO db.inner_u VALUES (1, 50), (2, 60)")
+
+        self.cursor.execute(
+            "SELECT a.id FROM db.outer_t a "
+            "WHERE EXISTS (SELECT 1 FROM db.inner_u b WHERE b.id = a.id AND x > 5) "
+            "ORDER BY a.id"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+    def test_nan_rewrite_propagates_through_chained_ctes_and_cte_subqueries(self):
+        self.cursor.execute("CREATE TABLE db.flts (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.flts VALUES (1, 0.5), (2, 2.5), (3, CAST('NaN' AS DOUBLE))")
+
+        self.cursor.execute(
+            "WITH c1 AS (SELECT id, f FROM db.flts), c2 AS (SELECT id, f FROM c1) "
+            "SELECT id, f > 1.0 FROM c2 ORDER BY id"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(1, False), (2, True), (3, False)])
+
+        self.cursor.execute(
+            "WITH c1 AS (SELECT id, f FROM db.flts) "
+            "SELECT id, f > 1.0 FROM (SELECT id, f FROM c1) sub ORDER BY id"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(1, False), (2, True), (3, False)])
+
+    def test_nan_rewrite_propagates_through_except_intersect_and_union_aliases(self):
+        self.cursor.execute("CREATE TABLE db.flts (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.flts VALUES (1, 0.5), (2, 2.5), (3, CAST('NaN' AS DOUBLE))")
+        self.cursor.execute("CREATE TABLE db.flts2 (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.flts2 VALUES (1, 0.5), (2, 2.5), (3, CAST('NaN' AS DOUBLE))")
+        self.cursor.execute("CREATE TABLE db.ints (id INT, x INT)")
+        self.cursor.execute("INSERT INTO db.ints VALUES (10, 0)")
+
+        self.cursor.execute(
+            "SELECT id, u.v > 1.0 FROM ("
+            "SELECT id, x AS v FROM db.ints UNION ALL SELECT id, f AS w FROM db.flts"
+            ") u ORDER BY id"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(1, False), (2, True), (3, False), (10, False)])
+
+        self.cursor.execute(
+            "SELECT id, u.f > 1.0 FROM ("
+            "SELECT id, f FROM db.flts EXCEPT SELECT id, f FROM db.flts2 WHERE id = 1"
+            ") u ORDER BY id"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(2, True), (3, False)])
+
+        self.cursor.execute(
+            "SELECT id, u.f > 1.0 FROM ("
+            "SELECT id, f FROM db.flts INTERSECT SELECT id, f FROM db.flts2"
+            ") u ORDER BY id"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(1, False), (2, True), (3, False)])
+
+    def test_view_leaf_collision_rewrites_three_part_struct_reference(self):
+        self.catalog.create_namespace("db2")
+        self.cursor.execute("CREATE TABLE db.st (id INT, meta STRUCT<k: INT>)")
+        self.cursor.execute("INSERT INTO db.st SELECT 1, STRUCT(10 AS k)")
+        self.cursor.execute("CREATE VIEW db.v AS SELECT id, meta FROM db.st")
+        self.cursor.execute("CREATE TABLE db2.st2 (id INT)")
+        self.cursor.execute("INSERT INTO db2.st2 VALUES (1)")
+        self.cursor.execute("CREATE VIEW db2.v AS SELECT id FROM db2.st2")
+
+        self.cursor.execute("SELECT v.meta.k FROM db.v WHERE EXISTS (SELECT 1 FROM db2.v WHERE db2.v.id = v.id)")
+        self.assertEqual(self.cursor.fetchall(), [(10,)])
+
+    def test_fast_count_uses_native_pushdown_for_three_part_qualified_predicate(self):
+        self.cursor.execute("CREATE TABLE db.fc3 (id INT)")
+        self.cursor.execute("INSERT INTO db.fc3 VALUES (1), (2), (3)")
+        with patch.object(self.cursor._query, "build_select_relation", side_effect=AssertionError("should use fast count")):
+            self.cursor.execute("SELECT COUNT(*) FROM db.fc3 WHERE db.fc3.id = 2")
+            self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+    def test_nan_rewrite_does_not_apply_isnan_to_varchar_having_alias_shadowing_float_col(self):
+        self.cursor.execute("CREATE TABLE db.nan_alias_sh (id INT, f DOUBLE, s STRING)")
+        self.cursor.execute("INSERT INTO db.nan_alias_sh VALUES (1, 1.0, 'hello'), (2, CAST('NaN' AS DOUBLE), 'world')")
+        self.cursor.execute("SELECT s AS f FROM db.nan_alias_sh GROUP BY s HAVING f > 'a' ORDER BY f")
+        self.assertEqual(self.cursor.fetchall(), [("hello",), ("world",)])
+
+    def test_nan_rewrite_does_not_apply_isnan_to_joined_table_column_matching_struct_float_field(self):
+        self.cursor.execute("CREATE TABLE db.t_has_st (id INT, st STRUCT<f: DOUBLE>)")
+        self.cursor.execute("INSERT INTO db.t_has_st SELECT 1, STRUCT(2.0 AS f) UNION ALL SELECT 2, STRUCT(CAST('NaN' AS DOUBLE) AS f)")
+        self.cursor.execute("CREATE TABLE db.st (id INT, f STRING)")
+        self.cursor.execute("INSERT INTO db.st VALUES (1, 'zebra'), (2, 'alpha')")
+        self.cursor.execute("SELECT st.id FROM db.t_has_st JOIN db.st ON db.t_has_st.id = db.st.id WHERE st.f > 'm'")
+        self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+    def test_nan_rewrite_does_not_apply_isnan_to_union_widened_to_varchar(self):
+        self.cursor.execute("CREATE TABLE db.u_flt_str (id INT, f DOUBLE, s STRING)")
+        self.cursor.execute("INSERT INTO db.u_flt_str VALUES (1, 1.0, 'hello')")
+        self.cursor.execute(
+            "SELECT u.x FROM (SELECT f AS x FROM db.u_flt_str UNION ALL SELECT s AS x FROM db.u_flt_str) u "
+            "WHERE u.x > 'a' ORDER BY u.x"
+        )
+        self.assertEqual(self.cursor.fetchall(), [("hello",)])
+
+    def test_nan_rewrite_handles_values_cte_scalar_star_subquery_and_scientific_nan(self):
+        self.cursor.execute("WITH v(x) AS (VALUES (CAST('NaN' AS DOUBLE)), (1.0)) SELECT x FROM v WHERE x > 0.0")
+        self.assertEqual(self.cursor.fetchall(), [(1.0,)])
+
+        self.cursor.execute("CREATE TABLE db.one_dbl (x DOUBLE)")
+        self.cursor.execute("INSERT INTO db.one_dbl VALUES (CAST('NaN' AS DOUBLE))")
+        self.cursor.execute("SELECT id FROM db.t1 WHERE (SELECT * FROM db.one_dbl LIMIT 1) > 0.0")
+        self.assertEqual(self.cursor.fetchall(), [])
+
+        self.cursor.execute("SELECT id FROM db.t1 WHERE (0e0 / 0e0) > 0.0")
+        self.assertEqual(self.cursor.fetchall(), [])
+
+    def test_nan_rewrite_handles_quantified_all_comparison(self):
+        self.cursor.execute("CREATE TABLE db.q_all_l (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.q_all_l VALUES (1, 1.0), (2, CAST('NaN' AS DOUBLE))")
+        self.cursor.execute("CREATE TABLE db.q_all_r (x DOUBLE)")
+        self.cursor.execute("INSERT INTO db.q_all_r VALUES (5.0), (10.0)")
+        self.cursor.execute("SELECT id FROM db.q_all_l WHERE f > ALL (SELECT x FROM db.q_all_r) ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [])
+
+    def test_cte_same_name_as_physical_table_under_use_namespace(self):
+        self.cursor.execute("USE db")
+        self.cursor.execute("WITH t1 AS (SELECT id FROM t1 WHERE id = 1) SELECT id FROM t1")
+        self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+        self.cursor.execute("SELECT id FROM t1 WHERE id IN (WITH t1 AS (SELECT 2 AS id) SELECT id FROM t1)")
+        self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+    def test_binary_and_varbinary_casts_execute_in_duckdb_queries_and_views(self):
+        self.cursor.execute("SELECT CAST(X'0102' AS BINARY(2)), CAST(X'aabb' AS VARBINARY(16))")
+        self.assertEqual(self.cursor.fetchall(), [(b"\x01\x02", b"\xaa\xbb")])
+
+        self.cursor.execute(
+            "CREATE VIEW db.v_bin_cast AS SELECT CAST(X'0304' AS BINARY(2)) AS fb, CAST(X'ccdd' AS VARBINARY(8)) AS vb"
+        )
+        self.cursor.execute("SELECT fb, vb FROM db.v_bin_cast")
+        self.assertEqual(self.cursor.fetchall(), [(b"\x03\x04", b"\xcc\xdd")])
+
+
+if __name__ == "__main__":
+    unittest.main()

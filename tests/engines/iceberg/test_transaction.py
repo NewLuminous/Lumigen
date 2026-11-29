@@ -1,0 +1,529 @@
+import traceback
+import unittest
+from unittest.mock import patch
+
+import pandas as pd
+import pyarrow as pa
+from pyiceberg.expressions import AlwaysFalse, EqualTo
+from pyiceberg.manifest import ManifestFile
+from pyiceberg.schema import Schema
+from pyiceberg.table import ALWAYS_TRUE
+from pyiceberg.types import IntegerType, NestedField, StringType
+
+from engines.iceberg.arrow import align_arrow_table_to_schema
+from engines.iceberg.transaction import (
+    DMLOperation,
+    StagedOperation,
+    TableTxnState,
+    WAPTransactionManager,
+    _normalize_staged_op,
+)
+from tests.engines.iceberg.helpers import IcebergTestCase
+
+
+def _pa_rows(ids, vals=None):
+    if vals is None:
+        vals = [f"v{i}" for i in ids]
+    return pa.table({
+        "id": pa.array(ids, type=pa.int32()),
+        "val": pa.array(vals, type=pa.string()),
+    })
+
+
+class TestWAPTransactionManager(IcebergTestCase):
+    def setUp(self):
+        super().setUp()
+        self.schema = Schema(
+            NestedField(1, "id", IntegerType(), required=False),
+            NestedField(2, "val", StringType(), required=False),
+        )
+        self.tbl = self.catalog.create_table("db.txn_tbl", self.schema)
+
+    # ── TableTxnState & coalesce_ops ─────────────────────────────────────────
+
+    def test_table_txn_state_enqueue_and_empty_op_normalization(self):
+        state = TableTxnState(table_name="db.txn_tbl", initial_snapshot_id=1)
+
+        # 0-row APPEND and DYNAMIC_OVERWRITE are skipped
+        state.enqueue(StagedOperation(DMLOperation.APPEND, "db.txn_tbl", data=_pa_rows([])))
+        state.enqueue(StagedOperation(DMLOperation.DYNAMIC_OVERWRITE, "db.txn_tbl", data=None))
+        self.assertEqual(state.ops_queue, [])
+        self.assertEqual(state.queued_memory_bytes, 0)
+
+        # 0-row OVERWRITE normalizes to TRUNCATE (full wipe clears prior appends)
+        state.enqueue(StagedOperation(DMLOperation.APPEND, "db.txn_tbl", data=_pa_rows([1])))
+        self.assertGreater(state.queued_memory_bytes, 0)
+        state.enqueue(StagedOperation(DMLOperation.OVERWRITE, "db.txn_tbl", data=_pa_rows([])))
+        self.assertEqual(len(state.ops_queue), 1)
+        self.assertEqual(state.ops_queue[0].action, DMLOperation.TRUNCATE)
+        self.assertIsNone(state.ops_queue[0].data)
+        self.assertEqual(state.queued_memory_bytes, 0)
+
+    def test_coalesce_ops_patterns(self):
+        # Consecutive APPENDs coalesce into one
+        ops1 = [
+            StagedOperation(DMLOperation.APPEND, "db.t", data=_pa_rows([1])),
+            StagedOperation(DMLOperation.APPEND, "db.t", data=_pa_rows([])),
+            StagedOperation(DMLOperation.APPEND, "db.t", data=_pa_rows([2, 3])),
+        ]
+        c1 = WAPTransactionManager.coalesce_ops(ops1)
+        self.assertEqual(len(c1), 1)
+        self.assertEqual(c1[0].action, DMLOperation.APPEND)
+        self.assertEqual(c1[0].data["id"].to_pylist(), [1, 2, 3])
+
+        # TRUNCATE(filter) + APPEND -> OVERWRITE(filter); OVERWRITE + APPEND -> OVERWRITE
+        filt = EqualTo("id", 1)
+        ops2 = [
+            StagedOperation(DMLOperation.APPEND, "db.t", data=_pa_rows([99])),
+            StagedOperation(DMLOperation.TRUNCATE, "db.t", overwrite_filter=filt),
+            StagedOperation(DMLOperation.APPEND, "db.t", data=_pa_rows([1])),
+            StagedOperation(DMLOperation.APPEND, "db.t", data=_pa_rows([2])),
+        ]
+        c2 = WAPTransactionManager.coalesce_ops(ops2)
+        self.assertEqual(len(c2), 2)
+        self.assertEqual(c2[1].action, DMLOperation.OVERWRITE)
+        self.assertEqual(c2[1].overwrite_filter, filt)
+        self.assertEqual(c2[1].data["id"].to_pylist(), [1, 2])
+
+        # Full wipe shadows earlier ops; 0-row OVERWRITE(filter) becomes TRUNCATE(filter)
+        ops3 = [
+            StagedOperation(DMLOperation.APPEND, "db.t", data=_pa_rows([1])),
+            StagedOperation(DMLOperation.TRUNCATE, "db.t", overwrite_filter=ALWAYS_TRUE),
+            StagedOperation(DMLOperation.OVERWRITE, "db.t", data=_pa_rows([]), overwrite_filter=filt),
+        ]
+        c3 = WAPTransactionManager.coalesce_ops(ops3)
+        self.assertEqual(len(c3), 2)
+        self.assertEqual(c3[0].action, DMLOperation.TRUNCATE)
+        self.assertEqual(c3[1].action, DMLOperation.TRUNCATE)
+        self.assertEqual(c3[1].overwrite_filter, filt)
+
+        # Empty ops list doesn't touch table
+        self.assertEqual(WAPTransactionManager.coalesce_ops([StagedOperation(DMLOperation.APPEND, "db.t", data=_pa_rows([]))]), [])
+
+    # ── Single-table fast path & concurrent conflict detection ───────────────
+
+    def test_single_table_fast_path_detects_fast_conflict_after_cache_clear(self):
+        self.cursor.execute("INSERT INTO db.txn_tbl VALUES (1, 'init')")
+
+        other = self.make_cursor()
+        try:
+            self.cursor.begin()
+            self.cursor.execute("INSERT INTO db.txn_tbl VALUES (2, 'mine')")
+            # Clearing caches (e.g., via SELECT) reloads table < 1s later
+            self.cursor.execute("SELECT 1")
+
+            # Concurrent writer commits before self.cursor.commit()
+            other.execute("INSERT INTO db.txn_tbl VALUES (3, 'concurrent')")
+
+            with self.assertRaises(RuntimeError) as ctx:
+                self.cursor.commit()
+            self.assertIn("Concurrent commit conflict", str(ctx.exception))
+        finally:
+            other.close()
+
+    # ── Threshold WAP branch spill, JIT flush, rollback ──────────────────────
+
+    def test_wap_branch_spill_read_your_own_writes_commit_and_rollback(self):
+        self.cursor.execute("INSERT INTO db.txn_tbl VALUES (1, 'base')")
+
+        low_cur = self.make_cursor(flush_threshold_bytes=1)
+        try:
+            low_cur.begin()
+            txn_id = low_cur.txn_id
+            low_cur.execute("INSERT INTO db.txn_tbl VALUES (2, 'spilled')")
+            state = low_cur._txn.get_state("db.txn_tbl")
+            self.assertTrue(state.wap_branch_created)
+            self.assertIsNotNone(self.catalog.load_table("db.txn_tbl").metadata.snapshot_by_name(txn_id))
+
+            # Main table still sees only row 1; cursor sees both 1 and 2
+            self.cursor.execute("SELECT id FROM db.txn_tbl ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1,)])
+            low_cur.execute("SELECT id FROM db.txn_tbl ORDER BY id")
+            self.assertEqual(low_cur.fetchall(), [(1,), (2,)])
+
+            # Rollback removes orphaned WAP branch and leaves main clean
+            low_cur.rollback()
+            self.assertIsNone(self.catalog.load_table("db.txn_tbl").metadata.snapshot_by_name(txn_id))
+            self.cursor.execute("SELECT id FROM db.txn_tbl ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+            # Repeat with commit -> branch fast-forwarded to main and removed
+            low_cur.begin()
+            txn_id2 = low_cur.txn_id
+            low_cur.execute("INSERT INTO db.txn_tbl VALUES (3, 'committed')")
+            low_cur.execute("DELETE FROM db.txn_tbl WHERE id = 1")
+            low_cur.commit()
+            self.assertIsNone(self.catalog.load_table("db.txn_tbl").metadata.snapshot_by_name(txn_id2))
+            self.cursor.execute("SELECT id FROM db.txn_tbl ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(3,)])
+        finally:
+            low_cur.close()
+
+    def test_flush_if_partial_ops_jit(self):
+        self.cursor.execute("INSERT INTO db.txn_tbl VALUES (1, 'a'), (2, 'b')")
+        self.cursor.begin()
+        self.cursor.execute("DELETE FROM db.txn_tbl WHERE id = 1")
+        state = self.cursor._txn.get_state("db.txn_tbl")
+        self.assertFalse(state.wap_branch_created)
+
+        # Reading the table with partial delete queued triggers JIT WAP flush
+        self.cursor.execute("SELECT id FROM db.txn_tbl ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(2,)])
+        self.assertTrue(state.wap_branch_created)
+        self.cursor.commit()
+
+    # ── Multi-table 2-phase commit & compensating rollback ───────────────────
+
+    def test_multi_table_commit_and_compensating_rollback(self):
+        t_nonempty = self.catalog.create_table("db.t_nonempty", self.schema)
+        t_nonempty.append(align_arrow_table_to_schema(_pa_rows([1]), t_nonempty))
+        self.catalog.create_table("db.t_nonempty2", self.schema).append(
+            align_arrow_table_to_schema(_pa_rows([10]), self.catalog.load_table("db.t_nonempty2"))
+        )
+        self.catalog.create_table("db.t_empty", self.schema)
+
+        # Normal multi-table commit across branchable + empty tables
+        self.cursor.begin()
+        self.cursor.execute("INSERT INTO db.t_nonempty VALUES (2, 'two')")
+        self.cursor.execute("INSERT INTO db.t_empty VALUES (100, 'hundred')")
+        self.cursor.commit()
+
+        self.cursor.execute("SELECT id FROM db.t_nonempty ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+        self.cursor.execute("SELECT id FROM db.t_empty ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(100,)])
+
+        # Simulate Phase 2 failure after first table published -> reverts published main & cleans branches
+        t_empty2 = self.catalog.create_table("db.t_empty2", self.schema)
+        self.cursor.begin()
+        self.cursor.execute("INSERT INTO db.t_nonempty VALUES (3, 'three')")
+        self.cursor.execute("INSERT INTO db.t_nonempty2 VALUES (20, 'twenty')")
+        self.cursor.execute("INSERT INTO db.t_empty2 VALUES (200, 'twohundred')")
+
+        real_load = self.cursor._query.load_table
+        call_count = {"n": 0}
+
+        def failing_load(name, refresh=False):
+            tbl = real_load(name, refresh)
+            # Fail on Phase 2 lookup of db.t_nonempty2 after db.t_nonempty has been fast-forwarded
+            if "t_nonempty2" in name:
+                call_count["n"] += 1
+                if call_count["n"] == 2:
+                    raise RuntimeError("Simulated Phase 2 outage")
+            return tbl
+
+        self.cursor._txn._load_table = failing_load
+        with self.assertRaises(RuntimeError):
+            self.cursor.commit()
+
+        # Reverted db.t_nonempty back to [1, 2], db.t_nonempty2 still [10], db.t_empty2 cleaned back to []
+        self.cursor._txn._load_table = real_load
+        self.cursor.execute("SELECT id FROM db.t_nonempty ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+        self.cursor.execute("SELECT id FROM db.t_nonempty2 ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(10,)])
+        self.assertEqual(t_empty2.scan().to_arrow().num_rows, 0)
+
+    def test_compensating_rollback_logs_empty_table_cleanup_error(self):
+        empty_tbl = self.catalog.create_table("db.t_err_empty", self.schema)
+        self.cursor.begin()
+        self.cursor._txn.ensure_table("db.t_err_empty", empty_tbl)
+        state = self.cursor._txn.get_state("db.t_err_empty")
+        state.flushed_to_main = True
+
+        self.cursor._txn._load_table = lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("boom"))
+        with self.assertLogs("engines.iceberg.transaction", level="ERROR") as logs:
+            self.cursor.rollback()
+        self.assertTrue(any("Failed to revert flushed writes" in msg for msg in logs.output))
+
+    def test_idempotent_begin_commit_rollback(self):
+        self.cursor._txn.commit()
+        self.cursor._txn.rollback()
+        self.cursor.begin()
+        txn_id = self.cursor.txn_id
+        self.cursor.begin()  # ignored while active
+        self.assertEqual(self.cursor.txn_id, txn_id)
+        self.cursor.rollback()
+        self.assertFalse(self.cursor._txn.is_active)
+
+    # ── Optimistic concurrency edge cases ────────────────────────────────────
+
+    def test_single_table_fast_path_detects_concurrent_conflict_without_cache_clear(self):
+        self.cursor.execute("INSERT INTO db.txn_tbl VALUES (1, 'init')")
+        other = self.make_cursor()
+        try:
+            self.cursor.begin()
+            self.cursor.execute("INSERT INTO db.txn_tbl VALUES (2, 'mine')")
+            other.execute("INSERT INTO db.txn_tbl VALUES (3, 'concurrent')")
+            with self.assertRaises(RuntimeError) as ctx:
+                self.cursor.commit()
+            self.assertIn("Concurrent commit conflict", str(ctx.exception))
+        finally:
+            other.close()
+
+    def test_zero_row_untouched_table_uses_single_table_fast_path(self):
+        self.cursor.execute("CREATE TABLE db.txn_other (id INT, val STRING)")
+        self.cursor.execute("INSERT INTO db.txn_tbl VALUES (1, 'base')")
+        self.cursor.execute("INSERT INTO db.txn_other VALUES (10, 'other')")
+
+        self.cursor.begin()
+        self.cursor.execute("INSERT INTO db.txn_tbl VALUES (2, 'dirty')")
+        self.cursor.execute("INSERT INTO db.txn_other SELECT 99, 'none' WHERE 1 = 0")
+        with patch.object(self.cursor._txn, "flush_table", side_effect=AssertionError("WAP flush should not run")):
+            self.cursor.commit()
+
+        self.cursor.execute("SELECT id FROM db.txn_tbl ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+
+    def test_composite_bucket_and_day_dynamic_partition_overwrite(self):
+        self.cursor.execute(
+            "CREATE TABLE db.dyn_comp (id INT, ts TIMESTAMP_NTZ, val STRING) "
+            "PARTITIONED BY (days(ts), bucket(4, id))"
+        )
+        self.cursor.execute(
+            "INSERT INTO db.dyn_comp VALUES "
+            "(1, TIMESTAMP '2026-01-01 10:00:00', 'p1_old'), "
+            "(4, TIMESTAMP '2026-01-01 10:00:00', 'p2_keep'), "
+            "(1, TIMESTAMP '2026-01-02 10:00:00', 'p3_keep')"
+        )
+        dyn_cur = self.make_cursor(partition_overwrite_mode="dynamic")
+        try:
+            dyn_cur.execute("INSERT OVERWRITE db.dyn_comp VALUES (1, TIMESTAMP '2026-01-01 18:00:00', 'p1_new')")
+            dyn_cur.execute("SELECT id, val FROM db.dyn_comp ORDER BY val")
+            self.assertEqual(dyn_cur.fetchall(), [(1, "p1_new"), (4, "p2_keep"), (1, "p3_keep")])
+        finally:
+            dyn_cur.close()
+
+    def test_dynamic_partition_overwrite_rejects_unpartitioned_before_pyiceberg_call(self):
+        with self.tbl.transaction() as tx:
+            with patch.object(
+                tx,
+                "dynamic_partition_overwrite",
+                side_effect=AssertionError("dynamic_partition_overwrite should not be called on unpartitioned table"),
+            ):
+                with self.assertRaises(ValueError):
+                    WAPTransactionManager._apply_dynamic_partition_overwrite(tx, self.tbl, _pa_rows([1]), None)
+
+    def test_failed_stage_flush_does_not_poison_ops_queue(self):
+        self.cursor.execute("CREATE TABLE db.tx_poison (id INT NOT NULL, v STRING)")
+        self.cursor.execute("INSERT INTO db.tx_poison VALUES (1, 'base')")
+        low_cur = self.make_cursor(flush_threshold_bytes=1)
+        try:
+            low_cur.begin()
+            low_cur.execute("INSERT INTO db.tx_poison VALUES (2, 'good')")
+            with self.assertRaises(Exception):
+                low_cur.execute("INSERT INTO db.tx_poison VALUES (NULL, 'bad')")
+            self.assertEqual(len(low_cur._txn.get_state("db.tx_poison").ops_queue), 0)
+            low_cur.commit()
+        finally:
+            low_cur.close()
+        self.cursor.execute("SELECT id, v FROM db.tx_poison ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, "base"), (2, "good")])
+
+    def test_dynamic_partition_overwrite_non_identity_prunes_unrelated_manifests(self):
+        self.cursor.execute("CREATE TABLE db.dyn_prune (id INT, ts TIMESTAMP_NTZ) PARTITIONED BY (days(ts))")
+        self.cursor.execute("INSERT INTO db.dyn_prune VALUES (1, TIMESTAMP '2026-01-01 10:00:00')")
+        self.cursor.execute("INSERT INTO db.dyn_prune VALUES (2, TIMESTAMP '2026-01-05 10:00:00')")
+
+        dyn_cur = self.make_cursor(partition_overwrite_mode="dynamic")
+        try:
+            orig_fetch = ManifestFile.fetch_manifest_entry
+            dyn_fetch_calls = []
+
+            def _spy_fetch(manifest_self, *args, **kwargs):
+                if any(frame.name == "_apply_dynamic_partition_overwrite" for frame in traceback.extract_stack()):
+                    dyn_fetch_calls.append(manifest_self)
+                return orig_fetch(manifest_self, *args, **kwargs)
+
+            with patch.object(ManifestFile, "fetch_manifest_entry", _spy_fetch):
+                dyn_cur.execute("INSERT OVERWRITE db.dyn_prune VALUES (10, TIMESTAMP '2026-01-01 15:00:00')")
+            self.assertEqual(len(dyn_fetch_calls), 1)
+            dyn_cur.execute("SELECT id FROM db.dyn_prune ORDER BY id")
+            self.assertEqual(dyn_cur.fetchall(), [(2,), (10,)])
+        finally:
+            dyn_cur.close()
+
+    def test_failed_empty_table_spill_rollback_does_not_wipe_concurrent_commit(self):
+        self.cursor.execute("CREATE TABLE db.emp_nn (id INT NOT NULL, v STRING)")
+        cur1 = self.make_cursor(flush_threshold_bytes=1)
+        cur2 = self.make_cursor()
+        try:
+            cur1.begin()
+            with self.assertRaises(Exception):
+                cur1.execute("INSERT INTO db.emp_nn VALUES (NULL, 'bad')")
+
+            cur2.execute("INSERT INTO db.emp_nn VALUES (1, 'from_cur2')")
+            cur1.rollback()
+
+            cur2.execute("SELECT id, v FROM db.emp_nn")
+            self.assertEqual(cur2.fetchall(), [(1, "from_cur2")])
+        finally:
+            cur1.close()
+            cur2.close()
+
+    def test_failed_multibatch_spill_on_empty_table_reverts_main_in_autocommit_and_txn(self):
+        low_cur = self.make_cursor(flush_threshold_bytes=1)
+        low_cur.BATCH_SIZE = 2048
+        low_cur._dml.batch_size = 2048
+        low_cur._query.batch_size = 2048
+        try:
+            # 1. Auto-commit partitioned empty table mid-statement spill failure
+            low_cur.execute("CREATE TABLE db.part_emp (id INT, p STRING) PARTITIONED BY (p)")
+            with self.assertRaises(Exception):
+                low_cur.execute(
+                    "INSERT INTO db.part_emp "
+                    "SELECT CASE WHEN i < 2048 THEN i ELSE 9999999999 END, 'a' "
+                    "FROM range(5000) AS r(i)"
+                )
+            low_cur.execute("SELECT COUNT(*) FROM db.part_emp")
+            self.assertEqual(low_cur.fetchone()[0], 0)
+
+            # 2. Explicit transaction rollback on empty table after mid-statement spill failure
+            low_cur.execute("CREATE TABLE db.emp_txn (id INT, val STRING)")
+            low_cur.begin()
+            with self.assertRaises(Exception):
+                low_cur.execute(
+                    "INSERT INTO db.emp_txn "
+                    "SELECT CASE WHEN i < 2048 THEN i ELSE 9999999999 END, 'ok' "
+                    "FROM range(5000) AS r(i)"
+                )
+            low_cur.rollback()
+            low_cur.execute("SELECT COUNT(*) FROM db.emp_txn")
+            self.assertEqual(low_cur.fetchone()[0], 0)
+
+            # 3. Explicit transaction commit after stmt1 spills to main and stmt2 fails mid-spill
+            low_cur.execute("CREATE TABLE db.emp_stmt2 (id INT, tag STRING)")
+            low_cur.begin()
+            low_cur.execute("INSERT INTO db.emp_stmt2 SELECT CAST(i AS INT), 'stmt1' FROM range(10) AS r(i)")
+            with self.assertRaises(Exception):
+                low_cur.execute(
+                    "INSERT INTO db.emp_stmt2 "
+                    "SELECT CASE WHEN i < 2048 THEN i ELSE 9999999999 END, 'stmt2' "
+                    "FROM range(5000) AS r(i)"
+                )
+            low_cur.commit()
+            low_cur.execute("SELECT tag, COUNT(*) FROM db.emp_stmt2 GROUP BY tag ORDER BY tag")
+            self.assertEqual(low_cur.fetchall(), [("stmt1", 10)])
+        finally:
+            low_cur.close()
+
+    def test_failed_stage_flush_does_not_leak_orphaned_wap_branch(self):
+        self.cursor.execute("CREATE TABLE db.t_orph (id INT)")
+        self.cursor.execute("INSERT INTO db.t_orph VALUES (1)")
+
+        cur = self.make_cursor(flush_threshold_bytes=1)
+        try:
+            cur.begin()
+            txn_id = cur.txn_id
+            with patch.object(cur._txn, "_apply_ops_to_table", side_effect=RuntimeError("boom during df write")):
+                with self.assertRaises(RuntimeError):
+                    cur.execute("INSERT INTO db.t_orph", df=pd.DataFrame({"id": [2]}))
+
+            state = cur._txn.get_state("db.t_orph")
+            self.assertFalse(state.wap_branch_created)
+            tbl = self.catalog.load_table("db.t_orph")
+            self.assertIsNone(tbl.metadata.snapshot_by_name(txn_id))
+        finally:
+            cur.close()
+
+    def test_multitable_commit_checks_spilled_table_conflict_before_writing_empty_table_to_main(self):
+        self.cursor.execute("CREATE TABLE db.mt1 (id INT)")
+        self.cursor.execute("INSERT INTO db.mt1 VALUES (1)")
+        self.cursor.execute("CREATE TABLE db.mt2 (id INT)")
+
+        cur = self.make_cursor(flush_threshold_bytes=1)
+        other = self.make_cursor()
+        try:
+            cur.begin()
+            cur.execute("INSERT INTO db.mt1 VALUES (2)")  # spills to WAP branch, ops_queue now empty
+
+            # Concurrent commit on mt1 makes cur's initial_snapshot_id stale
+            other.execute("INSERT INTO db.mt1 VALUES (99)")
+
+            # Keep mt2 write in ops_queue so commit() exercises Phase 1 -> Phase 2
+            cur._txn.flush_threshold_bytes = 128 * 1024 * 1024
+            cur.execute("INSERT INTO db.mt2 VALUES (10)")
+
+            with self.assertRaises(RuntimeError):
+                cur.commit()
+
+            mt2_tbl = self.catalog.load_table("db.mt2")
+            self.assertEqual(len(mt2_tbl.metadata.snapshots), 0)
+        finally:
+            cur.close()
+            other.close()
+
+    def test_compensating_rollback_does_not_clobber_concurrent_post_publish_commit(self):
+        self.cursor.execute("CREATE TABLE db.pub1 (id INT)")
+        self.cursor.execute("INSERT INTO db.pub1 VALUES (1)")
+        self.cursor.execute("CREATE TABLE db.pub2 (id INT)")
+        self.cursor.execute("INSERT INTO db.pub2 VALUES (10)")
+
+        cur = self.make_cursor(flush_threshold_bytes=1)
+        other = self.make_cursor()
+        try:
+            cur.begin()
+            cur.execute("INSERT INTO db.pub1 VALUES (2)")
+            cur.execute("INSERT INTO db.pub2 VALUES (20)")
+
+            orig_load = cur._txn._load_table
+
+            def _racing_load(table_name, refresh=True):
+                if table_name == "db.pub2" and not refresh:
+                    # A third writer commits on top of pub1 after pub1 was published, before pub2 publishes
+                    other.execute("INSERT INTO db.pub1 VALUES (99)")
+                    raise RuntimeError("boom after concurrent commit on pub1")
+                return orig_load(table_name, refresh)
+
+            with patch.object(cur._txn, "_load_table", side_effect=_racing_load):
+                with self.assertRaises(RuntimeError):
+                    cur._txn.commit(refresh=True)
+
+            cur.execute("SELECT id FROM db.pub1 ORDER BY id")
+            self.assertEqual(cur.fetchall(), [(1,), (2,), (99,)])
+            cur.execute("SELECT id FROM db.pub2 ORDER BY id")
+            self.assertEqual(cur.fetchall(), [(10,)])
+        finally:
+            cur.close()
+            other.close()
+
+    def test_empty_table_spill_rollback_does_not_clobber_concurrent_commit(self):
+        self.cursor.execute("CREATE TABLE db.emp_conc_rb (id INT)")
+        cur1 = self.make_cursor(flush_threshold_bytes=1)
+        cur2 = self.make_cursor()
+        try:
+            cur1.begin()
+            cur1.execute("INSERT INTO db.emp_conc_rb VALUES (1)")
+            cur2.execute("INSERT INTO db.emp_conc_rb VALUES (999)")
+            cur1.rollback()
+
+            cur2.execute("SELECT id FROM db.emp_conc_rb ORDER BY id")
+            rows = [r[0] for r in cur2.fetchall()]
+            self.assertIn(999, rows)
+        finally:
+            cur1.close()
+            cur2.close()
+
+    def test_normalize_staged_op_elides_and_simplifies_always_false(self):
+        self.assertIsNone(
+            _normalize_staged_op(
+                StagedOperation(action=DMLOperation.TRUNCATE, table="db.t", overwrite_filter=AlwaysFalse())
+            )
+        )
+        empty = pa.table({"id": pa.array([], type=pa.int32())})
+        self.assertIsNone(
+            _normalize_staged_op(
+                StagedOperation(action=DMLOperation.OVERWRITE, table="db.t", data=empty, overwrite_filter=AlwaysFalse())
+            )
+        )
+        non_empty = pa.table({"id": pa.array([1, 2], type=pa.int32())})
+        simplified = _normalize_staged_op(
+            StagedOperation(action=DMLOperation.OVERWRITE, table="db.t", data=non_empty, overwrite_filter=AlwaysFalse())
+        )
+        self.assertIsNotNone(simplified)
+        self.assertEqual(simplified.action, DMLOperation.APPEND)
+        self.assertEqual(simplified.data, non_empty)
+
+
+if __name__ == "__main__":
+    unittest.main()

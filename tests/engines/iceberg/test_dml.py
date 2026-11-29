@@ -1,0 +1,1250 @@
+import math
+import unittest
+from unittest.mock import patch
+import uuid
+import pandas as pd
+import pyarrow as pa
+from sqlglot import parse_one
+from sqlglot.dialects.dialect import Dialects
+from pyiceberg.expressions import AlwaysTrue
+from pyiceberg.partitioning import PartitionSpec, PartitionField
+from pyiceberg.schema import Schema
+from pyiceberg.transforms import IdentityTransform
+from pyiceberg.types import DoubleType, IntegerType, LongType, NestedField, StringType, UUIDType
+
+from engines.iceberg.arrow import align_arrow_table_to_schema
+from engines.iceberg.dialect import Iceberg
+from engines.iceberg.nan_rewrite import guard_duckdb_float_nan as _guard_duckdb_float_nan
+from tests.engines.iceberg.helpers import IcebergTestCase
+
+
+class TestIcebergDML(IcebergTestCase):
+    def _create_kv_table(self, name: str = "db.kv") -> None:
+        self.cursor.execute(f"CREATE TABLE {name} (id INT, name STRING, dt STRING)")
+
+    def test_insert_positional_explicit_zero_row_and_by_name(self):
+        self._create_kv_table()
+        self.cursor.execute("INSERT INTO db.kv VALUES (1, 'alice', '2026-01-01')")
+        tbl = self.catalog.load_table("db.kv")
+        snap_before = tbl.current_snapshot().snapshot_id
+
+        # 0-row non-overwrite append should be a no-op (no new empty snapshot)
+        self.cursor.execute("INSERT INTO db.kv SELECT 99, 'nobody', '2026-01-02' WHERE 1 = 0")
+        self.assertEqual(self.catalog.load_table("db.kv").current_snapshot().snapshot_id, snap_before)
+
+        # Upfront 0-row validation should fail fast on wrong column name / extra column in BY NAME
+        with self.assertRaises(ValueError):
+            self.cursor.execute("INSERT INTO db.kv BY NAME SELECT 1 AS id, 'x' AS unknown_col WHERE 1 = 0")
+
+        # Valid BY NAME with reordered columns
+        self.cursor.execute("INSERT INTO db.kv BY NAME SELECT '2026-01-02' AS dt, 'bob' AS name, 2 AS id")
+        self.cursor.execute("SELECT id, name, dt FROM db.kv ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, "alice", "2026-01-01"), (2, "bob", "2026-01-02")])
+
+        # Combining explicit column list and BY NAME must be rejected
+        with self.assertRaises(ValueError):
+            self.cursor.execute("INSERT INTO db.kv (id, name, dt) BY NAME SELECT 3 AS id, 'c' AS name, '2026-01-03' AS dt")
+
+        # Explicit column overwrite with 0 rows truncates table
+        self.cursor.execute("INSERT OVERWRITE db.kv (id, name, dt) SELECT id, name, dt FROM db.kv WHERE 1 = 0")
+        self.cursor.execute("SELECT COUNT(*) FROM db.kv")
+        self.assertEqual(self.cursor.fetchone()[0], 0)
+
+    def test_replace_where_and_backwards_compat_partition_predicates(self):
+        self.cursor.execute("""
+            CREATE TABLE db.events (
+                id INT,
+                name STRING,
+                dt STRING
+            ) PARTITIONED BY (dt)
+        """)
+        self.cursor.execute("""
+            INSERT INTO db.events VALUES
+                (1, 'keep_p1', '2026-01-01'),
+                (2, 'old_p2', '2026-01-02'),
+                (3, 'keep_p2', '2026-01-02'),
+                (4, 'old_p3', '2026-01-03')
+        """)
+
+        # Spark REPLACE WHERE with native pushable predicate
+        self.cursor.execute("""
+            INSERT INTO db.events REPLACE WHERE dt = '2026-01-02' AND id = 2
+            VALUES (2, 'replaced_p2', '2026-01-02')
+        """)
+        self.cursor.execute("SELECT id, name, dt FROM db.events ORDER BY id")
+        self.assertEqual(
+            self.cursor.fetchall(),
+            [
+                (1, "keep_p1", "2026-01-01"),
+                (2, "replaced_p2", "2026-01-02"),
+                (3, "keep_p2", "2026-01-02"),
+                (4, "old_p3", "2026-01-03"),
+            ],
+        )
+
+        # Spark REPLACE WHERE with non-native predicate (length(name)...) triggers scoped/full CoW fallback
+        self.cursor.execute("""
+            INSERT INTO db.events REPLACE WHERE length(name) = 6
+            VALUES (40, 'brandnew', '2026-01-04')
+        """)
+        self.cursor.execute("SELECT id, name, dt FROM db.events ORDER BY id")
+        self.assertEqual(
+            self.cursor.fetchall(),
+            [
+                (1, "keep_p1", "2026-01-01"),
+                (2, "replaced_p2", "2026-01-02"),
+                (3, "keep_p2", "2026-01-02"),
+                (40, "brandnew", "2026-01-04"),
+            ],
+        )
+
+        # Backwards-compatible engine_adapter style arbitrary boolean predicate in PARTITION (...)
+        self.cursor.execute("""
+            INSERT OVERWRITE db.events PARTITION (dt >= '2026-01-02' AND dt < '2026-01-04')
+            VALUES (20, 'range_new', '2026-01-02')
+        """)
+        self.cursor.execute("SELECT id, name, dt FROM db.events ORDER BY id")
+        self.assertEqual(
+            self.cursor.fetchall(),
+            [
+                (1, "keep_p1", "2026-01-01"),
+                (20, "range_new", "2026-01-02"),
+                (40, "brandnew", "2026-01-04"),
+            ],
+        )
+
+        # Combining PARTITION (...) and REPLACE WHERE must fail
+        with self.assertRaises(ValueError):
+            self.cursor.execute("INSERT INTO db.events PARTITION (dt = '2026-01-01') REPLACE WHERE id = 1 VALUES (1, 'x', '2026-01-01')")
+
+        # Predicate in PARTITION (...) on non-overwrite INSERT must fail
+        with self.assertRaises(ValueError):
+            self.cursor.execute("INSERT INTO db.events PARTITION (dt >= '2026-01-01') VALUES (1, 'x', '2026-01-01')")
+
+    def test_partition_overwrite_mode_static_vs_dynamic(self):
+        self.cursor.execute("""
+            CREATE TABLE db.part_tbl (id INT, val STRING, dt STRING)
+            PARTITIONED BY (dt)
+        """)
+        self.cursor.execute("CREATE TABLE db.unpart_tbl (id INT, val STRING)")
+        self.cursor.execute("""
+            INSERT INTO db.part_tbl VALUES
+                (1, 'a', '2026-01-01'),
+                (2, 'b', '2026-01-02')
+        """)
+        self.cursor.execute("INSERT INTO db.unpart_tbl VALUES (1, 'u1'), (2, 'u2')")
+
+        # Dynamic mode: INSERT OVERWRITE on partitioned table only replaces partitions present in incoming rows
+        dyn_cur = self.make_cursor(partition_overwrite_mode="dynamic")
+        try:
+            self.assertEqual(dyn_cur.partition_overwrite_mode, "dynamic")
+            # 0-row dynamic overwrite is a no-op
+            dyn_cur.execute("INSERT OVERWRITE db.part_tbl SELECT 9, 'none', '2026-01-01' WHERE 1 = 0")
+            dyn_cur.execute("SELECT id, val, dt FROM db.part_tbl ORDER BY id")
+            self.assertEqual(dyn_cur.fetchall(), [(1, "a", "2026-01-01"), (2, "b", "2026-01-02")])
+
+            # Replacing only dt='2026-01-02' preserves dt='2026-01-01'
+            dyn_cur.execute("INSERT OVERWRITE db.part_tbl VALUES (20, 'b_new', '2026-01-02'), (30, 'c_new', '2026-01-03')")
+            dyn_cur.execute("SELECT id, val, dt FROM db.part_tbl ORDER BY id")
+            self.assertEqual(
+                dyn_cur.fetchall(),
+                [(1, "a", "2026-01-01"), (20, "b_new", "2026-01-02"), (30, "c_new", "2026-01-03")],
+            )
+
+            # Unpartitioned table in dynamic mode still replaces entire table per Spark semantics
+            dyn_cur.execute("INSERT OVERWRITE db.unpart_tbl VALUES (100, 'only')")
+            dyn_cur.execute("SELECT id, val FROM db.unpart_tbl ORDER BY id")
+            self.assertEqual(dyn_cur.fetchall(), [(100, "only")])
+
+            # REPLACE WHERE ignores dynamic mode and deletes matching rows even with 0 incoming rows
+            dyn_cur.execute("INSERT INTO db.part_tbl REPLACE WHERE dt = '2026-01-03' SELECT 1, 'x', '2026-01-03' WHERE 1 = 0")
+            dyn_cur.execute("SELECT id, dt FROM db.part_tbl ORDER BY id")
+            self.assertEqual(dyn_cur.fetchall(), [(1, "2026-01-01"), (20, "2026-01-02")])
+        finally:
+            dyn_cur.close()
+
+        # Static mode: bare PARTITION (dt) still performs dynamic overwrite
+        self.cursor.execute("INSERT OVERWRITE db.part_tbl PARTITION (dt) VALUES (10, 'a_new', '2026-01-01')")
+        self.cursor.execute("SELECT id, val, dt FROM db.part_tbl ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(10, "a_new", "2026-01-01"), (20, "b_new", "2026-01-02")])
+
+        # Static mode: unpartitioned whole-table INSERT OVERWRITE replaces everything
+        self.cursor.execute("INSERT OVERWRITE db.part_tbl VALUES (99, 'all_replaced', '2026-02-01')")
+        self.cursor.execute("SELECT id, val, dt FROM db.part_tbl ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(99, "all_replaced", "2026-02-01")])
+
+        with self.assertRaises(ValueError):
+            self.make_cursor(partition_overwrite_mode="invalid")
+
+    def test_update_streaming_nan_parentheses_old_prefix_and_uuid_default(self):
+        self.cursor.execute("CREATE TABLE db.floats (id INT, __old_id INT, f DOUBLE)")
+        self.cursor.execute("""
+            INSERT INTO db.floats VALUES
+                (1, 10, 3.0),
+                (2, 20, 10.0),
+                (3, 30, CAST('NaN' AS DOUBLE))
+        """)
+
+        # Native filter with parenthesized float column must still guard NaN (must NOT rewrite or duplicate NaN row)
+        cur = self.make_cursor()
+        cur.BATCH_SIZE = 1
+        cur._dml.batch_size = 1
+        try:
+            cur.execute("UPDATE db.floats SET id = id + 100 WHERE (f) > 5.0")
+            cur.execute("SELECT id, __old_id, isnan(f) FROM db.floats ORDER BY __old_id")
+            self.assertEqual(cur.fetchall(), [(1, 10, False), (102, 20, False), (3, 30, True)])
+
+            # Non-native filter on keyless table with actual column named '__old_id' must not collide
+            cur.execute("UPDATE db.floats SET __old_id = __old_id + 1 WHERE abs(id) = 102")
+            cur.execute("SELECT id, __old_id FROM db.floats WHERE id = 102")
+            self.assertEqual(cur.fetchall(), [(102, 21)])
+        finally:
+            cur.close()
+
+        # UUID default in ALTER TABLE ... ADD COLUMN + UPDATE SET col = DEFAULT
+        default_u = str(uuid.uuid4())
+        self.cursor.execute("CREATE TABLE db.u_tbl (id INT)")
+        self.cursor.execute("INSERT INTO db.u_tbl VALUES (1)")
+        self.cursor.execute(f"ALTER TABLE db.u_tbl ADD COLUMN uid UUID DEFAULT '{default_u}'")
+        self.cursor.execute("UPDATE db.u_tbl SET uid = NULL WHERE id = 1")
+        self.cursor.execute("UPDATE db.u_tbl SET uid = DEFAULT WHERE id = 1")
+        self.cursor.execute("SELECT uid FROM db.u_tbl WHERE id = 1")
+        self.assertEqual(str(self.cursor.fetchone()[0]), default_u)
+
+    def test_uuid_primary_key_update_and_delete(self):
+        u1 = uuid.uuid4()
+        u2 = uuid.uuid4()
+        schema = Schema(
+            NestedField(1, "id", UUIDType(), required=True),
+            NestedField(2, "label", StringType(), required=False),
+            identifier_field_ids=[1],
+        )
+        tbl = self.catalog.create_table("db.uuid_pk", schema)
+        tbl.append(
+            align_arrow_table_to_schema(
+                pa.table(
+                    {
+                        "id": pa.array([u1.bytes, u2.bytes], type=pa.uuid()),
+                        "label": pa.array(["one", "two"], type=pa.string()),
+                    }
+                ),
+                tbl,
+            )
+        )
+
+        # Non-native condition triggers PK _deduplicate_keys on pa.uuid()
+        self.cursor.execute("UPDATE db.uuid_pk SET label = 'updated' WHERE upper(label) = 'ONE'")
+        self.cursor.execute("SELECT label FROM db.uuid_pk ORDER BY label")
+        self.assertEqual(self.cursor.fetchall(), [("two",), ("updated",)])
+
+        self.cursor.execute("DELETE FROM db.uuid_pk WHERE lower(label) = 'updated'")
+        self.cursor.execute("SELECT label FROM db.uuid_pk")
+        self.assertEqual(self.cursor.fetchall(), [("two",)])
+
+    def test_merge_cardinality_violation_and_edge_cases(self):
+        self.cursor.execute("CREATE TABLE db.tgt (id INT, __iceberg_rid STRING, val STRING)")
+        self.cursor.execute("CREATE TABLE db.src (id INT, val STRING, action STRING)")
+        self.cursor.execute("INSERT INTO db.tgt VALUES (1, 'orig_1', 'a'), (2, 'orig_2', 'b')")
+        # Two source rows match id=1 cleanly in separate WHEN MATCHED mutations -> Spark cardinality error
+        self.cursor.execute("INSERT INTO db.src VALUES (1, 'x1', 'upd'), (1, 'x2', 'del')")
+
+        with self.assertRaises(ValueError) as ctx:
+            self.cursor.execute("""
+                MERGE INTO db.tgt t USING db.src s ON t.id = s.id
+                WHEN MATCHED AND s.action = 'upd' THEN UPDATE SET val = s.val
+                WHEN MATCHED AND s.action = 'del' THEN DELETE
+            """)
+        self.assertIn("cardinality violation", str(ctx.exception))
+
+        # Target must remain unmodified after failed MERGE
+        self.cursor.execute("SELECT id, __iceberg_rid, val FROM db.tgt ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, "orig_1", "a"), (2, "orig_2", "b")])
+
+        # Test DO NOTHING + CTE + single WHEN NOT MATCHED THEN INSERT + keyless siblings
+        self.cursor.execute("INSERT INTO db.tgt VALUES (1, 'sibling_1', 'dup')")
+        self.cursor.execute("""
+            WITH staged AS (
+                SELECT 1 AS id, 'upd_both' AS val, 'skip' AS action
+                UNION ALL
+                SELECT 2 AS id, 'upd_2' AS val, 'upd' AS action
+                UNION ALL
+                SELECT 3 AS id, 'ins_3' AS val, 'ins' AS action
+            )
+            MERGE INTO db.tgt t USING staged s ON t.id = s.id
+            WHEN MATCHED AND s.action = 'skip' THEN DO NOTHING
+            WHEN MATCHED THEN UPDATE SET val = s.val
+            WHEN NOT MATCHED THEN INSERT (id, val) VALUES (s.id, s.val)
+        """)
+        self.cursor.execute("SELECT id, __iceberg_rid, val FROM db.tgt ORDER BY id, __iceberg_rid")
+        self.assertEqual(
+            self.cursor.fetchall(),
+            [(1, "orig_1", "a"), (1, "sibling_1", "dup"), (2, "orig_2", "upd_2"), (3, None, "ins_3")],
+        )
+
+        # Single-clause WHEN NOT MATCHED THEN INSERT fast path (unmaterialized target)
+        self.cursor.execute("""
+            MERGE INTO db.tgt t USING (SELECT 4 AS id, 'fast_4' AS val UNION ALL SELECT 2 AS id, 'ignore_2' AS val) s
+            ON t.id = s.id
+            WHEN NOT MATCHED THEN INSERT (id, val) VALUES (s.id, s.val)
+        """)
+        self.cursor.execute("SELECT id, val FROM db.tgt WHERE id >= 2 ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(2, "upd_2"), (3, "ins_3"), (4, "fast_4")])
+
+        # Keyless sibling preservation with backtick-quoted SQL identifiers
+        self.cursor.execute("CREATE TABLE db.weird_tgt (`weird col` INT, payload STRING)")
+        self.cursor.execute("CREATE TABLE db.weird_src (`weird col` INT, old_p STRING, new_p STRING)")
+        self.cursor.execute("INSERT INTO db.weird_tgt VALUES (10, 'keep'), (10, 'change')")
+        self.cursor.execute("INSERT INTO db.weird_src VALUES (10, 'change', 'changed')")
+        self.cursor.execute("""
+            MERGE INTO db.weird_tgt t USING db.weird_src s
+            ON t.`weird col` = s.`weird col` AND t.payload = s.old_p
+            WHEN MATCHED THEN UPDATE SET payload = s.new_p
+        """)
+        self.cursor.execute("SELECT `weird col`, payload FROM db.weird_tgt ORDER BY payload")
+        self.assertEqual(self.cursor.fetchall(), [(10, "changed"), (10, "keep")])
+
+    def test_spark_writes_insert_into_and_overwrite_variants(self):
+        self.cursor.execute("CREATE TABLE db.mp (id INT, a STRING, b STRING) PARTITIONED BY (a, b)")
+        self.cursor.execute("ALTER TABLE db.mp ADD COLUMN tag STRING DEFAULT 'def_tag'")
+
+        # INSERT INTO TABLE ... SELECT / CTE UNION ALL / partial column list (defaults & NULLs)
+        self.cursor.execute("INSERT INTO TABLE db.mp SELECT 1, 'x', 'p1', 't1'")
+        self.cursor.execute(
+            """
+            INSERT INTO db.mp
+            WITH cte AS (
+                SELECT 2 AS id, 'x' AS a, 'p2' AS b, 't2' AS tag
+                UNION ALL
+                SELECT 3, 'y', 'p1', 't3'
+            )
+            SELECT id, a, b, tag FROM cte
+            """
+        )
+        self.cursor.execute("INSERT INTO db.mp (id, a, b) VALUES (4, 'y', 'p2')")
+        self.cursor.execute("SELECT id, a, b, tag FROM db.mp ORDER BY id")
+        self.assertEqual(
+            self.cursor.fetchall(),
+            [(1, "x", "p1", "t1"), (2, "x", "p2", "t2"), (3, "y", "p1", "t3"), (4, "y", "p2", "def_tag")],
+        )
+
+        # Static partition append omitting partition columns (VALUES & SELECT)
+        self.cursor.execute("INSERT INTO db.mp PARTITION (a='x', b='p3') VALUES (5, 't5')")
+        self.cursor.execute("INSERT INTO db.mp PARTITION (a='x') BY NAME SELECT 'p4' AS b, 6 AS id, 't6' AS tag")
+        self.cursor.execute("SELECT id, a, b, tag FROM db.mp WHERE id >= 5 ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(5, "x", "p3", "t5"), (6, "x", "p4", "t6")])
+
+        # Mixed static + dynamic partition overwrite: PARTITION (a='x', b) replaces touched (x, p1) while keeping (x, p2), (y, ...)
+        self.cursor.execute("INSERT OVERWRITE db.mp PARTITION (a='x', b) VALUES (10, 'p1', 'new_x_p1')")
+        self.cursor.execute("SELECT id, a, b FROM db.mp WHERE a = 'x' ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(2, "x", "p2"), (5, "x", "p3"), (6, "x", "p4"), (10, "x", "p1")])
+
+        # Static single-partition overwrite with 0 rows clears only that partition
+        self.cursor.execute("INSERT OVERWRITE db.mp PARTITION (a='y', b='p1') SELECT 0, 'n/a' WHERE 1 = 0")
+        self.cursor.execute("SELECT id FROM db.mp WHERE a = 'y' ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(4,)])
+
+        # INSERT OVERWRITE TABLE ... BY NAME SELECT
+        self.cursor.execute("CREATE TABLE db.byname_w (id INT, val STRING, part STRING) PARTITIONED BY (part)")
+        self.cursor.execute("INSERT INTO db.byname_w VALUES (1, 'old', 'p1'), (2, 'old2', 'p2')")
+        self.cursor.execute(
+            "INSERT OVERWRITE TABLE db.byname_w BY NAME SELECT 'p9' AS part, 'replaced' AS val, 9 AS id"
+        )
+        self.cursor.execute("SELECT id, val, part FROM db.byname_w")
+        self.assertEqual(self.cursor.fetchall(), [(9, "replaced", "p9")])
+
+        # Self-referencing INSERT INTO ... BY NAME REPLACE WHERE ... SELECT ... FROM target
+        self.cursor.execute("INSERT INTO db.byname_w VALUES (10, 'keep', 'p9')")
+        self.cursor.execute(
+            "INSERT INTO db.byname_w BY NAME REPLACE WHERE id = 9 SELECT part, 'self_upd' AS val, id FROM db.byname_w WHERE id = 9"
+        )
+        self.cursor.execute("SELECT id, val, part FROM db.byname_w ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(9, "self_upd", "p9"), (10, "keep", "p9")])
+
+        # Bare dynamic PARTITION (col) on unpartitioned table raises ValueError
+        self.cursor.execute("CREATE TABLE db.unpart_err (id INT, p STRING)")
+        with self.assertRaises(ValueError):
+            self.cursor.execute("INSERT OVERWRITE db.unpart_err PARTITION (p) VALUES (1, 'a')")
+
+        # REPLACE WHERE with Float/Double NaN preservation
+        self.cursor.execute("CREATE TABLE db.f_rw (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.f_rw VALUES (1, 2.0), (2, 10.0), (3, CAST('NaN' AS DOUBLE))")
+        self.cursor.execute("INSERT OVERWRITE db.f_rw REPLACE WHERE f > 5.0 VALUES (20, 20.0)")
+        self.cursor.execute("SELECT id, isnan(f) FROM db.f_rw ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, False), (3, True), (20, False)])
+
+        # DataFrame INSERT paths: append, 0-row append no-op, PARTITION (p='v')
+        df_init = pd.DataFrame({"id": [1], "val": ["df1"], "part": ["p1"]})
+        self.cursor.execute("INSERT OVERWRITE db.byname_w", df=df_init)
+        snap_before = self.catalog.load_table("db.byname_w").current_snapshot().snapshot_id
+        self.cursor.execute("INSERT INTO db.byname_w", df=df_init.iloc[0:0])
+        self.assertEqual(self.catalog.load_table("db.byname_w").current_snapshot().snapshot_id, snap_before)
+        self.cursor.execute("INSERT INTO db.byname_w PARTITION (part='p2')", df=pd.DataFrame({"id": [2], "val": ["df2"]}))
+        self.cursor.execute("SELECT id, val, part FROM db.byname_w ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, "df1", "p1"), (2, "df2", "p2")])
+
+    def test_spark_writes_merge_into_all_clauses_and_cardinality(self):
+        self.cursor.execute("CREATE TABLE db.m_tgt (id INT PRIMARY KEY, count INT, category STRING)")
+        self.cursor.execute("ALTER TABLE db.m_tgt ADD COLUMN tag STRING DEFAULT 'def_tag'")
+        self.cursor.execute("CREATE TABLE db.m_src (id INT, count INT, category STRING, tag STRING, op STRING)")
+
+        self.cursor.execute("""
+            INSERT INTO db.m_tgt VALUES
+                (1, 10, 'a', 't1'),
+                (2, 20, 'b', 't2'),
+                (3, 30, 'c', 't3'),
+                (4, 40, 'd', 't4'),
+                (5, 50, 'c', 't5')
+        """)
+        self.cursor.execute("""
+            INSERT INTO db.m_src VALUES
+                (1, 5, 'a', 'new', 'inc'),
+                (2, 0, 'b', 'new', 'delete'),
+                (3, 99, 'c_new', 'new', 'all'),
+                (6, 60, 'f', 'ignored', 'ins'),
+                (7, 70, 'g', 't7', 'star')
+        """)
+
+        # Full Spark MERGE with ordered WHEN MATCHED, UPDATE SET *, explicit INSERT with DEFAULT, INSERT *, WHEN NOT MATCHED BY SOURCE
+        self.cursor.execute("""
+            MERGE INTO db.m_tgt t
+            USING db.m_src s ON t.id = s.id
+            WHEN MATCHED AND s.op = 'delete' THEN DELETE
+            WHEN MATCHED AND s.op = 'inc' THEN UPDATE SET t.count = t.count + s.count
+            WHEN MATCHED THEN UPDATE SET *
+            WHEN NOT MATCHED AND s.op = 'ins' THEN INSERT (id, count, category, tag) VALUES (s.id, s.count, s.category, DEFAULT)
+            WHEN NOT MATCHED THEN INSERT *
+            WHEN NOT MATCHED BY SOURCE AND t.category = 'c' THEN UPDATE SET count = 0
+            WHEN NOT MATCHED BY SOURCE THEN DELETE
+        """)
+        self.cursor.execute("SELECT id, count, category, tag FROM db.m_tgt ORDER BY id")
+        self.assertEqual(
+            self.cursor.fetchall(),
+            [
+                (1, 15, "a", "t1"),
+                (3, 99, "c_new", "new"),
+                (5, 0, "c", "t5"),
+                (6, 60, "f", "def_tag"),
+                (7, 70, "g", "t7"),
+            ],
+        )
+
+        # UPDATE SET * EXCEPT (...) + INSERT * EXCEPT (...) + WHEN NOT MATCHED BY TARGET THEN INSERT *
+        self.cursor.execute("TRUNCATE TABLE db.m_src")
+        self.cursor.execute("INSERT INTO db.m_src VALUES (1, 100, 'changed', 't1_new', 'u'), (8, 80, 'h', 't8', 'i')")
+        self.cursor.execute("""
+            MERGE INTO db.m_tgt t
+            USING (SELECT id, count, category, tag FROM db.m_src) s ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET * EXCEPT (category)
+            WHEN NOT MATCHED THEN INSERT * EXCEPT (tag)
+        """)
+        self.cursor.execute("SELECT id, count, category, tag FROM db.m_tgt WHERE id IN (1, 8) ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 100, "a", "t1_new"), (8, 80, "h", "def_tag")])
+
+        self.cursor.execute("""
+            MERGE INTO db.m_tgt t
+            USING (SELECT 9 AS id, 90 AS count, 'i' AS category, 't9' AS tag) s ON t.id = s.id
+            WHEN NOT MATCHED BY TARGET THEN INSERT *
+        """)
+        self.cursor.execute("SELECT id, count FROM db.m_tgt WHERE id = 9")
+        self.assertEqual(self.cursor.fetchall(), [(9, 90)])
+
+        # Spark MERGE cardinality matrix:
+        # 1) Single-clause 2-to-1 source match -> ValueError
+        with self.assertRaises(ValueError):
+            self.cursor.execute("""
+                MERGE INTO db.m_tgt t
+                USING (SELECT 1 AS id, 111 AS count UNION ALL SELECT 1 AS id, 222 AS count) s
+                ON t.id = s.id
+                WHEN MATCHED THEN UPDATE SET count = s.count
+            """)
+
+        # 2) Duplicate source keys where ONLY ONE row satisfies WHEN MATCHED AND <cond> -> succeeds!
+        self.cursor.execute("""
+            MERGE INTO db.m_tgt t
+            USING (SELECT 1 AS id, 555 AS count, 1 AS pick UNION ALL SELECT 1 AS id, 999 AS count, 0 AS pick) s
+            ON t.id = s.id
+            WHEN MATCHED AND s.pick = 1 THEN UPDATE SET count = s.count
+        """)
+        self.cursor.execute("SELECT count FROM db.m_tgt WHERE id = 1")
+        self.assertEqual(self.cursor.fetchone()[0], 555)
+
+        # 3) Keyless 1-source-to-many-target match -> succeeds (updates both target rows)
+        self.cursor.execute("CREATE TABLE db.m_keyless (k INT, v STRING)")
+        self.cursor.execute("INSERT INTO db.m_keyless VALUES (1, 'old1'), (1, 'old2')")
+        self.cursor.execute("""
+            MERGE INTO db.m_keyless t USING (SELECT 1 AS k, 'both_new' AS v) s ON t.k = s.k
+            WHEN MATCHED THEN UPDATE SET v = s.v
+        """)
+        self.cursor.execute("SELECT k, v FROM db.m_keyless ORDER BY v")
+        self.assertEqual(self.cursor.fetchall(), [(1, "both_new"), (1, "both_new")])
+
+        # MERGE with DataFrame source + unaliased same-leaf tables across namespaces + cap fallback
+        self.cursor.execute("CREATE DATABASE ns1")
+        self.cursor.execute("CREATE DATABASE ns2")
+        self.cursor.execute("CREATE TABLE ns1.orders (id INT, amt INT)")
+        self.cursor.execute("CREATE TABLE ns2.orders (id INT, amt INT)")
+        self.cursor.execute("INSERT INTO ns1.orders VALUES (1, 10), (2, 20)")
+        self.cursor.execute("INSERT INTO ns2.orders VALUES (2, 200), (3, 300)")
+        self.cursor.execute("""
+            MERGE INTO ns1.orders USING ns2.orders ON ns1.orders.id = ns2.orders.id
+            WHEN MATCHED THEN UPDATE SET ns1.orders.amt = ns2.orders.amt
+            WHEN NOT MATCHED THEN INSERT (id, amt) VALUES (ns2.orders.id, ns2.orders.amt)
+        """)
+        self.cursor.execute("SELECT id, amt FROM ns1.orders ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 10), (2, 200), (3, 300)])
+
+        cap_cur = self.make_cursor()
+        cap_cur._dml.max_single_key_rows = 1
+        try:
+            df_src = pd.DataFrame({"id": [1, 2], "amt": [11, 22]})
+            cap_cur.execute("""
+                MERGE INTO ns1.orders t USING src_df s ON t.id = s.id
+                WHEN MATCHED THEN UPDATE SET amt = s.amt
+            """, df=df_src)
+            cap_cur.execute("SELECT id, amt FROM ns1.orders ORDER BY id")
+            self.assertEqual(cap_cur.fetchall(), [(1, 11), (2, 22), (3, 300)])
+        finally:
+            cap_cur.close()
+
+    def test_spark_writes_update_delete_and_truncate(self):
+        # 1. UPDATE & DELETE variants on PK table (multi-col SET, alias, subquery, cap fallback, unconditional)
+        self.cursor.execute("CREATE TABLE db.pk_w (id INT PRIMARY KEY, count INT, category STRING)")
+        self.cursor.execute("CREATE TABLE db.filter_ids (id INT)")
+        self.cursor.execute("INSERT INTO db.pk_w VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'a'), (4, 40, 'c')")
+        self.cursor.execute("INSERT INTO db.filter_ids VALUES (2), (3)")
+
+        # Aliased + multi-col UPDATE
+        self.cursor.execute("UPDATE db.pk_w AS t SET t.count = t.count + 1, t.category = 'aa' WHERE t.id = 1")
+        # Subquery UPDATE (PK path) & DELETE
+        self.cursor.execute("UPDATE db.pk_w SET count = count + 5 WHERE id IN (SELECT id FROM db.filter_ids)")
+        self.cursor.execute("DELETE FROM db.pk_w AS t WHERE t.id = 4")
+        self.cursor.execute("SELECT id, count, category FROM db.pk_w ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 11, "aa"), (2, 25, "b"), (3, 35, "a")])
+
+        # Unconditional UPDATE
+        self.cursor.execute("UPDATE db.pk_w SET count = count * 2")
+        self.cursor.execute("SELECT id, count FROM db.pk_w ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 22), (2, 50), (3, 70)])
+
+        # Cap fallback for PK UPDATE & DELETE (max_single_key_rows = 1)
+        cap_cur = self.make_cursor()
+        cap_cur._dml.max_single_key_rows = 1
+        try:
+            cap_cur.execute("UPDATE db.pk_w SET category = 'Bulk' WHERE id IN (SELECT id FROM db.filter_ids)")
+            cap_cur.execute("SELECT id, category FROM db.pk_w ORDER BY id")
+            self.assertEqual(cap_cur.fetchall(), [(1, "aa"), (2, "Bulk"), (3, "Bulk")])
+
+            cap_cur.execute("DELETE FROM db.pk_w WHERE id IN (SELECT id FROM db.filter_ids)")
+            cap_cur.execute("SELECT id, category FROM db.pk_w")
+            self.assertEqual(cap_cur.fetchall(), [(1, "aa")])
+        finally:
+            cap_cur.close()
+
+        # 2. Nested struct column triggers full-table CoW on non-native UPDATE & DELETE
+        self.cursor.execute("CREATE TABLE db.nested_u (id INT, meta STRUCT<k: STRING>)")
+        self.cursor.execute("INSERT INTO db.nested_u", df=pd.DataFrame({"id": [1, 2], "meta": [{"k": "a"}, {"k": "b"}]}))
+        self.cursor.execute("UPDATE db.nested_u SET id = id + 100 WHERE meta.k = 'a'")
+        self.cursor.execute("DELETE FROM db.nested_u WHERE meta.k = 'b'")
+        self.cursor.execute("SELECT id, meta.k FROM db.nested_u")
+        self.assertEqual(self.cursor.fetchall(), [(101, "a")])
+
+        # Unsupported UPDATE ... FROM and DELETE ... USING raise NotImplementedError
+        with self.assertRaises(NotImplementedError):
+            self.cursor.execute("UPDATE db.pk_w SET count = 1 FROM db.filter_ids WHERE pk_w.id = filter_ids.id")
+        with self.assertRaises(NotImplementedError):
+            self.cursor.execute("DELETE FROM db.pk_w USING db.filter_ids WHERE pk_w.id = filter_ids.id")
+
+        # 3. Unconditional DELETE & TRUNCATE TABLE (auto-commit + transactional rollback)
+        self.cursor.execute("DELETE FROM db.pk_w")
+        self.cursor.execute("SELECT COUNT(*) FROM db.pk_w")
+        self.assertEqual(self.cursor.fetchone()[0], 0)
+
+        self.cursor.execute("INSERT INTO db.pk_w VALUES (10, 100, 'keep'), (20, 200, 'keep')")
+        self.cursor.begin()
+        self.cursor.execute("TRUNCATE TABLE db.pk_w")
+        self.cursor.execute("INSERT INTO db.pk_w VALUES (99, 999, 'tmp')")
+        self.cursor.rollback()
+        self.cursor.execute("SELECT id, count FROM db.pk_w ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(10, 100), (20, 200)])
+
+        self.cursor.execute("TRUNCATE TABLE db.pk_w")
+        self.cursor.execute("SELECT COUNT(*) FROM db.pk_w")
+        self.assertEqual(self.cursor.fetchone()[0], 0)
+
+    # ── Float NaN, CTE, struct assignment & partition transform edge cases ───
+
+    def test_update_float_neq_nan_no_duplication_and_root_guard(self):
+        self.cursor.execute("CREATE TABLE db.nan_upd (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.nan_upd VALUES (1, 1.0), (2, 10.0), (3, CAST('NaN' AS DOUBLE))")
+        self.cursor.execute("UPDATE db.nan_upd SET id = id + 100 WHERE f != 1.0")
+        self.cursor.execute("SELECT COUNT(*) FROM db.nan_upd")
+        self.assertEqual(self.cursor.fetchone()[0], 3)
+        guarded = _guard_duckdb_float_nan(parse_one("f > 5.0", dialect=Iceberg), {"f"})
+        self.assertIn("ISNAN", guarded.sql(Dialects.DUCKDB))
+
+    def test_delete_float_neq_native_vs_fallback_consistency(self):
+        self.cursor.execute("CREATE TABLE db.nan_del_a (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.nan_del_a VALUES (1, 1.0), (2, CAST('NaN' AS DOUBLE))")
+        self.cursor.execute("INSERT INTO db.nan_del_a VALUES (3, 10.0), (4, NULL), (5, CAST('NaN' AS DOUBLE))")
+
+        for suffix, where_sql in [
+            ("neq", "f != 1.0"),
+            ("notin", "f NOT IN (1.0, 10.0)"),
+            ("or", "f != 1.0 OR id = 4"),
+            ("is_not_null", "f IS NOT NULL"),
+        ]:
+            with self.subTest(case=suffix):
+                self.cursor.execute(f"CREATE TABLE db.nan_{suffix}_a AS SELECT * FROM db.nan_del_a")
+                self.cursor.execute(f"CREATE TABLE db.nan_{suffix}_b AS SELECT * FROM db.nan_del_a")
+
+                self.cursor.execute(f"SELECT id FROM db.nan_{suffix}_a WHERE {where_sql} ORDER BY id")
+                sel_native = self.cursor.fetchall()
+                self.cursor.execute(f"SELECT id FROM db.nan_{suffix}_b WHERE ({where_sql}) AND abs(id) > 0 ORDER BY id")
+                sel_fallback = self.cursor.fetchall()
+                self.assertEqual(sel_native, sel_fallback)
+
+                self.cursor.execute(f"SELECT COUNT(*) FROM db.nan_{suffix}_a WHERE {where_sql}")
+                cnt_native = self.cursor.fetchone()[0]
+                self.assertEqual(cnt_native, len(sel_fallback))
+
+                self.cursor.execute(f"DELETE FROM db.nan_{suffix}_a WHERE {where_sql}")
+                self.cursor.execute(f"DELETE FROM db.nan_{suffix}_b WHERE ({where_sql}) AND abs(id) > 0")
+
+                self.cursor.execute(f"SELECT id FROM db.nan_{suffix}_a ORDER BY id")
+                rem_a = self.cursor.fetchall()
+                self.cursor.execute(f"SELECT id FROM db.nan_{suffix}_b ORDER BY id")
+                rem_b = self.cursor.fetchall()
+                self.assertEqual(rem_a, rem_b)
+
+        # UPDATE native vs fallback consistency on mixed [1.0, NaN] Parquet files
+        self.cursor.execute("CREATE TABLE db.nan_upd_a AS SELECT * FROM db.nan_del_a")
+        self.cursor.execute("CREATE TABLE db.nan_upd_b AS SELECT * FROM db.nan_del_a")
+        self.cursor.execute("UPDATE db.nan_upd_a SET id = id + 100 WHERE f NOT IN (1.0, 2.0)")
+        upd_count_native = self.cursor.rowcount
+        self.cursor.execute("UPDATE db.nan_upd_b SET id = id + 100 WHERE f NOT IN (1.0, 2.0) AND abs(id) > 0")
+        upd_count_fallback = self.cursor.rowcount
+        self.assertEqual(upd_count_native, upd_count_fallback)
+        self.cursor.execute("SELECT id, isnan(f) FROM db.nan_upd_a ORDER BY id")
+        upd_rows_a = self.cursor.fetchall()
+        self.cursor.execute("SELECT id, isnan(f) FROM db.nan_upd_b ORDER BY id")
+        self.assertEqual(upd_rows_a, self.cursor.fetchall())
+        self.assertEqual(upd_rows_a, [(1, False), (4, None), (102, True), (103, False), (105, True)])
+
+        # INSERT ... REPLACE WHERE with float != 1.0
+        self.cursor.execute("CREATE TABLE db.nan_rep AS SELECT * FROM db.nan_del_a")
+        self.cursor.execute("INSERT INTO db.nan_rep REPLACE WHERE f != 1.0 VALUES (99, 99.0)")
+        self.cursor.execute("SELECT id FROM db.nan_rep ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1,), (4,), (99,)])
+
+    def test_update_nested_struct_field_does_not_overwrite_top_level_column(self):
+        self.cursor.execute("CREATE TABLE db.nest_upd (x INT, point STRUCT<x: INT, y: INT>)")
+        self.cursor.execute("INSERT INTO db.nest_upd", df=pd.DataFrame({"x": [10], "point": [{"x": 1, "y": 2}]}))
+        with self.assertRaises((ValueError, NotImplementedError)):
+            self.cursor.execute("UPDATE db.nest_upd SET point.x = 999")
+
+    def test_with_cte_delete_and_update(self):
+        self.cursor.execute("CREATE TABLE db.cte_dml (id INT PRIMARY KEY, v STRING)")
+        self.cursor.execute("INSERT INTO db.cte_dml VALUES (1, 'a'), (2, 'b')")
+
+        self.cursor.execute("WITH c AS (SELECT 1 AS id) UPDATE db.cte_dml SET v = 'z' WHERE id IN (SELECT id FROM c)")
+        self.cursor.execute("SELECT id, v FROM db.cte_dml ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, "z"), (2, "b")])
+
+        self.cursor.execute("WITH c AS (SELECT 1 AS id) DELETE FROM db.cte_dml WHERE id IN (SELECT id FROM c)")
+        self.cursor.execute("SELECT id, v FROM db.cte_dml ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(2, "b")])
+
+    def test_dynamic_partition_overwrite_non_identity_transform(self):
+        self.cursor.execute("CREATE TABLE db.part_day (id INT, ts TIMESTAMP_NTZ) PARTITIONED BY (days(ts))")
+        self.cursor.execute(
+            "INSERT INTO db.part_day VALUES (1, TIMESTAMP '2026-01-01 10:00:00'), (2, TIMESTAMP '2026-01-02 10:00:00')"
+        )
+        dyn_cur = self.make_cursor(partition_overwrite_mode="dynamic")
+        try:
+            dyn_cur.execute("INSERT OVERWRITE db.part_day VALUES (10, TIMESTAMP '2026-01-01 12:00:00')")
+            dyn_cur.execute("SELECT id FROM db.part_day ORDER BY id")
+            self.assertEqual(dyn_cur.fetchall(), [(2,), (10,)])
+        finally:
+            dyn_cur.close()
+
+    def test_merge_rejects_nested_struct_set_and_df_explicit_cols(self):
+        self.cursor.execute("CREATE TABLE db.m_nest (id INT, x INT, point STRUCT<x: INT, y: INT>)")
+        self.cursor.execute("INSERT INTO db.m_nest", df=pd.DataFrame({"id": [1], "x": [10], "point": [{"x": 1, "y": 2}]}))
+        with self.assertRaises((ValueError, NotImplementedError)):
+            self.cursor.execute(
+                "MERGE INTO db.m_nest t USING (SELECT 1 AS id, 99 AS nx) s ON t.id = s.id "
+                "WHEN MATCHED THEN UPDATE SET point.x = s.nx"
+            )
+
+        self.cursor.execute("CREATE TABLE db.exp_df (id INT, name STRING, tag STRING)")
+        self.cursor.execute("INSERT INTO db.exp_df (id, name)", df=pd.DataFrame({"name": ["alice"], "id": [1]}))
+        self.cursor.execute("SELECT id, name, tag FROM db.exp_df")
+        self.assertEqual(self.cursor.fetchall(), [(1, "alice", None)])
+
+    def test_delete_and_select_not_float_lt_native_vs_fallback_consistency(self):
+        self.cursor.execute("CREATE TABLE db.nflt_a (id INT, f DOUBLE)")
+        self.cursor.execute(
+            "INSERT INTO db.nflt_a VALUES (1, 1.0), (2, 10.0), (3, CAST('NaN' AS DOUBLE)), (4, NULL)"
+        )
+        self.cursor.execute("CREATE TABLE db.nflt_b AS SELECT * FROM db.nflt_a")
+
+        self.cursor.execute("SELECT id FROM db.nflt_a WHERE NOT (f < 5.0) ORDER BY id")
+        sel_native = self.cursor.fetchall()
+        self.cursor.execute("SELECT id FROM db.nflt_b WHERE (NOT (f < 5.0)) OR abs(id) = 999 ORDER BY id")
+        sel_fallback = self.cursor.fetchall()
+        self.assertEqual(sel_native, [(2,), (3,)])
+        self.assertEqual(sel_native, sel_fallback)
+
+        self.cursor.execute("DELETE FROM db.nflt_a WHERE NOT (f < 5.0)")
+        self.cursor.execute("DELETE FROM db.nflt_b WHERE (NOT (f < 5.0)) OR abs(id) = 999")
+        self.cursor.execute("SELECT id FROM db.nflt_a ORDER BY id")
+        rem_native = self.cursor.fetchall()
+        self.cursor.execute("SELECT id FROM db.nflt_b ORDER BY id")
+        rem_fallback = self.cursor.fetchall()
+        self.assertEqual(rem_native, [(1,), (4,)])
+        self.assertEqual(rem_native, rem_fallback)
+
+    def test_static_partition_overwrite_zero_rows_clears_partition_in_dynamic_mode(self):
+        self.cursor.execute("CREATE TABLE db.dyn_static_p (id INT, dt STRING) PARTITIONED BY (dt)")
+        self.cursor.execute("INSERT INTO db.dyn_static_p VALUES (1, '2026-01-01'), (2, '2026-01-02')")
+        dyn_cur = self.make_cursor(partition_overwrite_mode="dynamic")
+        try:
+            dyn_cur.execute("INSERT OVERWRITE db.dyn_static_p PARTITION (dt='2026-01-01') SELECT 99 WHERE 1 = 0")
+            dyn_cur.execute("SELECT id, dt FROM db.dyn_static_p ORDER BY id")
+            self.assertEqual(dyn_cur.fetchall(), [(2, "2026-01-02")])
+        finally:
+            dyn_cur.close()
+
+    def test_full_cow_multi_col_update_and_merge_no_extra_select_star(self):
+        self.cursor.execute("CREATE TABLE db.fc_upd (id INT, a INT, b INT, meta STRUCT<k: STRING>)")
+        self.cursor.execute("CREATE TABLE db.fc_ids (id INT)")
+        self.cursor.execute(
+            "INSERT INTO db.fc_upd",
+            df=pd.DataFrame({"id": [1, 2], "a": [10, 30], "b": [20, 40], "meta": [{"k": "x"}, {"k": "y"}]}),
+        )
+        self.cursor.execute("INSERT INTO db.fc_ids VALUES (1)")
+        self.cursor.execute("UPDATE db.fc_upd SET a = a + 1, b = b + 2 WHERE id IN (SELECT id FROM db.fc_ids)")
+        self.cursor.execute("SELECT id, a, b FROM db.fc_upd ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 11, 22), (2, 30, 40)])
+
+        self.cursor.execute("CREATE TABLE db.m_nocopy_tgt (id INT PRIMARY KEY, v STRING)")
+        self.cursor.execute("CREATE TABLE db.m_nocopy_src (id INT, v STRING)")
+        self.cursor.execute("INSERT INTO db.m_nocopy_tgt VALUES (1, 'old')")
+        self.cursor.execute("INSERT INTO db.m_nocopy_src VALUES (1, 'new')")
+        orig_sql = self.cursor._query.conn.sql
+        executed_sql = []
+
+        def spy_sql(query_str, *args, **kwargs):
+            executed_sql.append(query_str)
+            return orig_sql(query_str, *args, **kwargs)
+
+        with patch.object(self.cursor._query, "_duckdb_conn", wraps=self.cursor._query.conn) as conn_spy:
+            conn_spy.sql.side_effect = spy_sql
+            self.cursor.execute(
+                "MERGE INTO db.m_nocopy_tgt t USING db.m_nocopy_src s ON t.id = s.id "
+                "WHEN MATCHED THEN UPDATE SET v = s.v"
+            )
+        self.assertFalse(any(q.startswith('SELECT * FROM "temp_') for q in executed_sql))
+        self.cursor.execute("SELECT id, v FROM db.m_nocopy_tgt")
+        self.assertEqual(self.cursor.fetchall(), [(1, "new")])
+
+    def test_full_cow_delete_compound_and_or_precedence(self):
+        self.cursor.execute("CREATE TABLE db.cow_and (id INT, meta STRUCT<k: STRING>)")
+        self.cursor.execute(
+            "INSERT INTO db.cow_and",
+            df=pd.DataFrame({"id": [1, 2, 3], "meta": [{"k": "a"}, {"k": "b"}, {"k": "c"}]}),
+        )
+        self.cursor.execute("DELETE FROM db.cow_and WHERE id = 1 AND meta.k = 'a'")
+        self.cursor.execute("SELECT id FROM db.cow_and ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(2,), (3,)])
+
+        self.cursor.execute("CREATE TABLE db.cow_or (id INT, meta STRUCT<k: STRING>)")
+        self.cursor.execute(
+            "INSERT INTO db.cow_or",
+            df=pd.DataFrame({"id": [1, 2, 3], "meta": [{"k": "a"}, {"k": "b"}, {"k": "c"}]}),
+        )
+        self.cursor.execute("DELETE FROM db.cow_or WHERE id = 1 OR meta.k = 'b'")
+        self.cursor.execute("SELECT id FROM db.cow_or ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(3,)])
+
+    def test_merge_multiple_when_clauses_with_compound_and_or_conditions(self):
+        self.cursor.execute("CREATE TABLE db.m_and_tgt (id INT PRIMARY KEY, v STRING)")
+        self.cursor.execute("INSERT INTO db.m_and_tgt VALUES (1, 'old1'), (2, 'old2'), (3, 'old3')")
+        self.cursor.execute("CREATE TABLE db.m_and_src (id INT, a INT, b INT)")
+        self.cursor.execute("INSERT INTO db.m_and_src VALUES (1, 1, 2), (2, 1, 0), (3, 0, 0)")
+        self.cursor.execute("""
+            MERGE INTO db.m_and_tgt t USING db.m_and_src s ON t.id = s.id
+            WHEN MATCHED AND s.a = 1 AND s.b = 2 THEN UPDATE SET v = 'first'
+            WHEN MATCHED THEN UPDATE SET v = 'second'
+        """)
+        self.cursor.execute("SELECT id, v FROM db.m_and_tgt ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, "first"), (2, "second"), (3, "second")])
+
+        self.cursor.execute("CREATE TABLE db.m_or_tgt (id INT PRIMARY KEY, v STRING)")
+        self.cursor.execute("INSERT INTO db.m_or_tgt VALUES (1, 'old1'), (2, 'old2'), (3, 'old3')")
+        self.cursor.execute("CREATE TABLE db.m_or_src (id INT, a INT, b INT)")
+        self.cursor.execute("INSERT INTO db.m_or_src VALUES (1, 1, 0), (2, 0, 2), (3, 0, 0)")
+        self.cursor.execute("""
+            MERGE INTO db.m_or_tgt t USING db.m_or_src s ON t.id = s.id
+            WHEN MATCHED AND s.a = 1 OR s.b = 2 THEN UPDATE SET v = 'first'
+            WHEN MATCHED THEN UPDATE SET v = 'second'
+        """)
+        self.cursor.execute("SELECT id, v FROM db.m_or_tgt ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, "first"), (2, "first"), (3, "second")])
+
+    def test_merge_into_with_uuid_join_key(self):
+        u1, u2, u3 = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        u_schema = Schema(
+            NestedField(1, "id", UUIDType(), required=True),
+            NestedField(2, "v", StringType(), required=False),
+            identifier_field_ids=[1],
+        )
+        u_tgt = self.catalog.create_table("db.m_uuid_tgt", u_schema)
+        u_tgt.append(
+            align_arrow_table_to_schema(
+                pa.table({"id": pa.array([u1.bytes, u2.bytes], type=pa.uuid()), "v": ["old1", "old2"]}),
+                u_tgt,
+            )
+        )
+        u_src = self.catalog.create_table("db.m_uuid_src", u_schema)
+        u_src.append(
+            align_arrow_table_to_schema(
+                pa.table({"id": pa.array([u1.bytes, u3.bytes], type=pa.uuid()), "v": ["new1", "ins3"]}),
+                u_src,
+            )
+        )
+        self.cursor.execute("""
+            MERGE INTO db.m_uuid_tgt t USING db.m_uuid_src s ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET v = s.v
+            WHEN NOT MATCHED THEN INSERT *
+        """)
+        self.cursor.execute("SELECT v FROM db.m_uuid_tgt ORDER BY v")
+        self.assertEqual(self.cursor.fetchall(), [("ins3",), ("new1",), ("old2",)])
+
+    def test_delete_float_gt_native_vs_fallback_nan_consistency(self):
+        self.cursor.execute("CREATE TABLE db.nan_gt_a (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.nan_gt_a VALUES (1, 1.0), (2, 10.0), (3, CAST('NaN' AS DOUBLE))")
+        self.cursor.execute("CREATE TABLE db.nan_gt_b AS SELECT * FROM db.nan_gt_a")
+
+        self.cursor.execute("DELETE FROM db.nan_gt_a WHERE f > 5.0")
+        self.cursor.execute("DELETE FROM db.nan_gt_b WHERE f > 5.0 OR abs(id) = 999")
+        self.cursor.execute("SELECT id FROM db.nan_gt_a ORDER BY id")
+        rem_a = self.cursor.fetchall()
+        self.cursor.execute("SELECT id FROM db.nan_gt_b ORDER BY id")
+        rem_b = self.cursor.fetchall()
+        self.assertEqual(rem_a, [(1,), (3,)])
+        self.assertEqual(rem_a, rem_b)
+
+    def test_full_cow_multi_col_update_with_qualified_struct_rhs(self):
+        self.cursor.execute("CREATE TABLE db.fc_st (id INT, a INT, b INT, meta STRUCT<v: INT>)")
+        self.cursor.execute(
+            "INSERT INTO db.fc_st",
+            df=pd.DataFrame({"id": [1, 2], "a": [0, 0], "b": [0, 0], "meta": [{"v": 10}, {"v": 20}]}),
+        )
+        self.cursor.execute("UPDATE db.fc_st SET a = db.fc_st.meta.v, b = b + 1 WHERE abs(id) = 1")
+        self.cursor.execute("SELECT id, a, b FROM db.fc_st ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 10, 1), (2, 0, 0)])
+
+    def test_merge_unaliased_qualified_struct_ref_in_on_clause(self):
+        self.cursor.execute("CREATE TABLE db.ms_tgt (id INT, meta STRUCT<k: STRING>)")
+        self.cursor.execute(
+            "INSERT INTO db.ms_tgt",
+            df=pd.DataFrame({"id": [1], "meta": [{"k": "old"}]}),
+        )
+        self.cursor.execute("CREATE TABLE db.ms_src (id INT, k STRING)")
+        self.cursor.execute("INSERT INTO db.ms_src VALUES (1, 'old')")
+        self.cursor.execute("""
+            MERGE INTO db.ms_tgt USING db.ms_src
+            ON db.ms_tgt.id = db.ms_src.id AND db.ms_tgt.meta.k = db.ms_src.k
+            WHEN MATCHED THEN UPDATE SET id = 99
+        """)
+        self.cursor.execute("SELECT id FROM db.ms_tgt")
+        self.assertEqual(self.cursor.fetchall(), [(99,)])
+
+    def test_insert_replace_where_with_cte(self):
+        self.cursor.execute("CREATE TABLE db.rw_cte (id INT, v STRING)")
+        self.cursor.execute("INSERT INTO db.rw_cte VALUES (1, 'a'), (2, 'b')")
+        self.cursor.execute("""
+            WITH targets AS (SELECT 1 AS id)
+            INSERT INTO db.rw_cte REPLACE WHERE id IN (SELECT id FROM targets)
+            VALUES (1, 'replaced')
+        """)
+        self.cursor.execute("SELECT id, v FROM db.rw_cte ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, "replaced"), (2, "b")])
+
+    def test_update_out_of_range_int_preserves_null_rows(self):
+        self.cursor.execute("CREATE TABLE db.upd_ovf (id INT, v INT, label STRING)")
+        self.cursor.execute("INSERT INTO db.upd_ovf VALUES (1, 10, 'a'), (2, NULL, 'b')")
+        self.cursor.execute("UPDATE db.upd_ovf SET label = 'updated' WHERE v < 3000000000")
+        self.cursor.execute("SELECT id, v, label FROM db.upd_ovf ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 10, "updated"), (2, None, "b")])
+
+    def test_full_cow_conditional_update_returns_exact_rowcount_and_early_cap_bailout(self):
+        self.cursor.execute("CREATE TABLE db.fc_rc (id INT, v INT, meta STRUCT<k: STRING>)")
+        self.cursor.execute(
+            "INSERT INTO db.fc_rc",
+            df=pd.DataFrame({
+                "id": [1, 2, 3],
+                "v": [10, 20, 30],
+                "meta": [{"k": "hit"}, {"k": "miss"}, {"k": "hit"}],
+            }),
+        )
+        self.cursor.execute("UPDATE db.fc_rc SET v = v + 1 WHERE meta.k = 'hit'")
+        self.assertEqual(self.cursor.rowcount, 2)
+        self.cursor.execute("SELECT id, v FROM db.fc_rc ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 11), (2, 20), (3, 31)])
+
+        # Streaming PK UPDATE with batch_size=1 and max_single_key_rows=1 bails out early to full-CoW
+        self.cursor.execute("CREATE TABLE db.pk_cap (id INT PRIMARY KEY, v INT)")
+        self.cursor.execute("INSERT INTO db.pk_cap VALUES (1, 10), (2, 20), (3, 30)")
+        cap_cur = self.make_cursor()
+        cap_cur.BATCH_SIZE = 1
+        cap_cur._dml.batch_size = 1
+        cap_cur._dml.max_single_key_rows = 1
+        try:
+            with patch.object(cap_cur._dml, "_execute_full_cow", wraps=cap_cur._dml._execute_full_cow) as cow_spy:
+                cap_cur.execute("UPDATE db.pk_cap SET v = v + 100 WHERE abs(id) <= 2")
+            self.assertEqual(cow_spy.call_count, 1)
+            self.assertEqual(cap_cur.rowcount, 2)
+            cap_cur.execute("SELECT id, v FROM db.pk_cap ORDER BY id")
+            self.assertEqual(cap_cur.fetchall(), [(1, 110), (2, 120), (3, 30)])
+        finally:
+            cap_cur.close()
+
+    def test_failed_multibatch_insert_in_transaction_does_not_commit_partial_rows(self):
+        self.cursor.execute("CREATE TABLE db.t_atom (id INT)")
+        self.cursor.execute("INSERT INTO db.t_atom VALUES (0)")
+        self.cursor.begin()
+        self.cursor.execute("INSERT INTO db.t_atom VALUES (1)")
+        with self.assertRaises(Exception):
+            self.cursor.execute(
+                "INSERT INTO db.t_atom "
+                "SELECT CASE WHEN i = 9000 THEN 'bad' ELSE CAST(i AS VARCHAR) END "
+                "FROM range(9100) AS r(i)"
+            )
+        self.cursor.commit()
+        self.cursor.execute("SELECT COUNT(*) FROM db.t_atom")
+        self.assertEqual(self.cursor.fetchone()[0], 2)
+
+    def test_merge_explicit_alias_colliding_with_other_table_leaf_name(self):
+        self.cursor.execute("CREATE DATABASE db_m1")
+        self.cursor.execute("CREATE DATABASE db_m2")
+
+        self.cursor.execute("CREATE TABLE db_m1.orders (id INT PRIMARY KEY, val INT)")
+        self.cursor.execute("INSERT INTO db_m1.orders VALUES (1, 10), (2, 20)")
+        self.cursor.execute("CREATE TABLE db_m2.staging (id INT, val INT)")
+        self.cursor.execute("INSERT INTO db_m2.staging VALUES (1, 100)")
+        self.cursor.execute(
+            "MERGE INTO db_m1.orders "
+            "USING db_m2.staging AS orders "
+            "ON db_m1.orders.id = orders.id "
+            "WHEN MATCHED THEN UPDATE SET val = orders.val"
+        )
+        self.cursor.execute("SELECT id, val FROM db_m1.orders ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 100), (2, 20)])
+
+        self.cursor.execute("CREATE TABLE db_m1.tgt_tbl (id INT PRIMARY KEY, val INT)")
+        self.cursor.execute("INSERT INTO db_m1.tgt_tbl VALUES (1, 10), (2, 20)")
+        self.cursor.execute("CREATE TABLE db_m2.orders (id INT, val INT)")
+        self.cursor.execute("INSERT INTO db_m2.orders VALUES (1, 100)")
+        self.cursor.execute(
+            "MERGE INTO db_m1.tgt_tbl AS orders "
+            "USING db_m2.orders "
+            "ON orders.id = db_m2.orders.id "
+            "WHEN MATCHED THEN UPDATE SET val = db_m2.orders.val"
+        )
+        self.cursor.execute("SELECT id, val FROM db_m1.tgt_tbl ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 100), (2, 20)])
+
+    def test_merge_on_clause_with_unqualified_same_table_equality(self):
+        self.cursor.execute("CREATE TABLE db.mt_unq (id INT PRIMARY KEY, a INT, b INT, val INT)")
+        self.cursor.execute("INSERT INTO db.mt_unq VALUES (1, 5, 5, 10), (2, 5, 6, 20)")
+        self.cursor.execute("CREATE TABLE db.ms_unq (id INT, val INT)")
+        self.cursor.execute("INSERT INTO db.ms_unq VALUES (1, 100), (2, 200)")
+        self.cursor.execute(
+            "MERGE INTO db.mt_unq t "
+            "USING db.ms_unq s "
+            "ON t.id = s.id AND t.a = b "
+            "WHEN MATCHED THEN UPDATE SET val = s.val"
+        )
+        self.cursor.execute("SELECT id, val FROM db.mt_unq ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 100), (2, 20)])
+
+    def test_merge_with_struct_join_key(self):
+        self.cursor.execute("CREATE TABLE db.m_st (k STRUCT<a: INT>, v INT)")
+        self.cursor.execute("INSERT INTO db.m_st SELECT named_struct('a', 1), 10 UNION ALL SELECT named_struct('a', 2), 20")
+        self.cursor.execute("CREATE TABLE db.m_ss (k STRUCT<a: INT>, v INT)")
+        self.cursor.execute("INSERT INTO db.m_ss SELECT named_struct('a', 1), 100")
+        self.cursor.execute(
+            "MERGE INTO db.m_st t "
+            "USING db.m_ss s "
+            "ON t.k = s.k "
+            "WHEN MATCHED THEN UPDATE SET v = s.v"
+        )
+        self.cursor.execute("SELECT k, v FROM db.m_st ORDER BY v")
+        self.assertEqual(self.cursor.fetchall(), [({"a": 2}, 20), ({"a": 1}, 100)])
+
+    def test_merge_float_nan_ordering_in_when_conditions(self):
+        self.cursor.execute("CREATE TABLE db.m_nan (id INT PRIMARY KEY, score DOUBLE, tag STRING)")
+        self.cursor.execute("INSERT INTO db.m_nan VALUES (1, CAST('NaN' AS DOUBLE), 'init'), (2, 5.0, 'init'), (3, 0.5, 'init')")
+        self.cursor.execute("CREATE TABLE db.m_nans (id INT)")
+        self.cursor.execute("INSERT INTO db.m_nans VALUES (1), (2), (3)")
+
+        self.cursor.execute(
+            "MERGE INTO db.m_nan t "
+            "USING db.m_nans s "
+            "ON t.id = s.id "
+            "WHEN MATCHED AND (t.score > 1.0 OR t.id = 99) THEN UPDATE SET tag = 'gt1'"
+        )
+        self.cursor.execute("SELECT id, tag FROM db.m_nan ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, "init"), (2, "gt1"), (3, "init")])
+
+        self.cursor.execute(
+            "MERGE INTO db.m_nan t "
+            "USING (SELECT 999 AS id) s "
+            "ON t.id = s.id "
+            "WHEN NOT MATCHED BY SOURCE AND (t.score > 1.0 OR t.id = 99) THEN DELETE"
+        )
+        self.cursor.execute("SELECT id FROM db.m_nan ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1,), (3,)])
+
+    def test_merge_does_not_strip_db_qualifier_from_other_schema_table_in_subquery(self):
+        self.catalog.create_namespace("other_db")
+        self.cursor.execute("CREATE TABLE other_db.t (id INT, val STRING)")
+        self.cursor.execute("INSERT INTO other_db.t VALUES (1, 'one'), (2, 'two')")
+        self.cursor.execute("CREATE TABLE db.t (id INT PRIMARY KEY, val STRING)")
+        self.cursor.execute("INSERT INTO db.t VALUES (1, 'orig1'), (2, 'orig2')")
+
+        self.cursor.execute(
+            "MERGE INTO db.t "
+            "USING (SELECT 1 AS id) AS s "
+            "ON db.t.id = s.id "
+            "WHEN MATCHED THEN UPDATE SET val = ("
+            "SELECT MAX(other_db.t.val) FROM other_db.t WHERE other_db.t.id = db.t.id"
+            ")"
+        )
+        self.cursor.execute("SELECT id, val FROM db.t ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, "one"), (2, "orig2")])
+
+    def test_failed_non_native_replace_where_in_transaction_restores_savepoint(self):
+        self.cursor.execute("CREATE TABLE db.rw_atom (id INT PRIMARY KEY, val STRING)")
+        self.cursor.execute("INSERT INTO db.rw_atom VALUES (1, 'a'), (2, 'b')")
+
+        self.cursor.begin()
+        orig_stage = self.cursor._txn.stage
+        call_count = [0]
+
+        def failing_stage(table, op):
+            call_count[0] += 1
+            if call_count[0] == 2:
+                raise RuntimeError("Simulated append failure")
+            return orig_stage(table, op)
+
+        try:
+            self.cursor._txn.stage = failing_stage
+            with self.assertRaises(RuntimeError):
+                self.cursor.execute("INSERT INTO db.rw_atom REPLACE WHERE id % 2 = 1 SELECT 1, 'new_a'")
+        finally:
+            self.cursor._txn.stage = orig_stage
+
+        try:
+            self.cursor.execute("SELECT id, val FROM db.rw_atom ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, "a"), (2, "b")])
+        finally:
+            self.cursor.rollback()
+
+    def test_full_cow_update_correlated_subquery_same_leaf_table_not_corrupted(self):
+        self.catalog.create_namespace("db2")
+        self.cursor.execute("CREATE TABLE db.u_cow (id INT, val INT, meta STRUCT<k: STRING>)")
+        self.cursor.execute("INSERT INTO db.u_cow VALUES (1, 10, STRUCT('a' AS k)), (2, 20, STRUCT('b' AS k))")
+        self.cursor.execute("CREATE TABLE db2.u_cow (id INT, val INT)")
+        self.cursor.execute("INSERT INTO db2.u_cow VALUES (99, 999)")
+
+        self.cursor.execute(
+            """
+            UPDATE db.u_cow
+            SET val = (SELECT db2.u_cow.val FROM db2.u_cow WHERE db2.u_cow.id = db.u_cow.id)
+            WHERE id + 0 = 1
+            """
+        )
+        self.cursor.execute("SELECT id, val FROM db.u_cow ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, None), (2, 20)])
+
+        self.cursor.execute("INSERT INTO db2.u_cow VALUES (1, 100), (2, 200)")
+        self.cursor.execute(
+            """
+            UPDATE db.u_cow
+            SET val = (SELECT db2.u_cow.val FROM db2.u_cow WHERE db2.u_cow.id = db.u_cow.id)
+            WHERE id + 0 = 1
+            """
+        )
+        self.cursor.execute("SELECT id, val FROM db.u_cow ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 100), (2, 20)])
+
+    def test_merge_nested_struct_float_nan_comparison_not_treated_as_true(self):
+        self.cursor.execute("CREATE TABLE db.m_st (id INT, meta STRUCT<score: DOUBLE>, tag STRING)")
+        self.cursor.execute(
+            "INSERT INTO db.m_st VALUES (1, STRUCT(CAST('NaN' AS DOUBLE) AS score), 'old'), (2, STRUCT(5.0 AS score), 'old')"
+        )
+        self.cursor.execute(
+            """
+            MERGE INTO db.m_st AS t
+            USING (SELECT 1 AS id, 1 AS cutoff, 'new' AS tag UNION ALL SELECT 2, 1, 'new') AS s
+            ON t.id = s.id
+            WHEN MATCHED AND t.meta.score > s.cutoff THEN UPDATE SET tag = s.tag
+            """
+        )
+        self.cursor.execute("SELECT id, tag FROM db.m_st ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, "old"), (2, "new")])
+
+    def test_insert_overwrite_static_partition_rejects_mismatched_partition_values(self):
+        self.cursor.execute("CREATE TABLE db.p1 (id INT, p STRING) PARTITIONED BY (p)")
+        self.cursor.execute("INSERT INTO db.p1 VALUES (1, 'a'), (2, 'b')")
+
+        with self.assertRaises(ValueError):
+            self.cursor.execute("INSERT OVERWRITE db.p1 PARTITION (p = 'a') SELECT 10, 'b'")
+
+        with self.assertRaises(ValueError):
+            self.cursor.execute(
+                "INSERT OVERWRITE db.p1 PARTITION (p = 'a')",
+                df=pd.DataFrame({"id": [10], "p": ["b"]}),
+            )
+
+    def test_merge_upsert_on_float_nan_does_not_duplicate_on_mixed_file(self):
+        self.cursor.execute("CREATE TABLE db.m_flt (f DOUBLE, v INT)")
+        self.cursor.execute("INSERT INTO db.m_flt VALUES (1.0, 10), (CAST('NaN' AS DOUBLE), 20)")
+
+        self.cursor.execute(
+            """
+            MERGE INTO db.m_flt t
+            USING (SELECT CAST('NaN' AS DOUBLE) AS f, 99 AS v) s
+            ON t.f = s.f
+            WHEN MATCHED THEN UPDATE SET v = s.v
+            WHEN NOT MATCHED THEN INSERT (f, v) VALUES (s.f, s.v)
+            """
+        )
+        self.cursor.execute("SELECT f, v FROM db.m_flt ORDER BY v")
+        rows = self.cursor.fetchall()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0], (1.0, 10))
+        self.assertTrue(math.isnan(rows[1][0]))
+        self.assertEqual(rows[1][1], 99)
+
+    def test_insert_overwrite_static_timestamptz_partition_with_sql_space_literal(self):
+        self.cursor.execute("CREATE TABLE db.tz_part (id INT, ts TIMESTAMPTZ) PARTITIONED BY (ts)")
+        self.cursor.execute(
+            "INSERT INTO db.tz_part VALUES "
+            "(1, TIMESTAMPTZ '2024-01-01 00:00:00+00:00'), "
+            "(2, TIMESTAMPTZ '2024-01-02 00:00:00+00:00')"
+        )
+        self.cursor.execute("INSERT OVERWRITE db.tz_part PARTITION (ts = '2024-01-01 00:00:00+00:00') VALUES (10)")
+        self.cursor.execute("SELECT id FROM db.tz_part ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(2,), (10,)])
+
+    def test_full_cow_update_with_inner_collision_rewrites_four_part_struct_ref(self):
+        self.cursor.execute("CREATE TABLE db.st_upd (id INT, x INT, a STRUCT<b: STRUCT<c: INT>>)")
+        self.cursor.execute("INSERT INTO db.st_upd SELECT 1, 0, STRUCT(STRUCT(42 AS c) AS b)")
+        self.cursor.execute("CREATE TABLE db.other_u (id INT)")
+        self.cursor.execute("INSERT INTO db.other_u VALUES (1)")
+
+        self.cursor.execute(
+            """
+            UPDATE db.st_upd t
+            SET x = t.a.b.c + (SELECT COUNT(*) FROM db.other_u t WHERE t.id = 1)
+            WHERE t.id + 0 = 1
+            """
+        )
+        self.cursor.execute("SELECT id, x FROM db.st_upd")
+        self.assertEqual(self.cursor.fetchall(), [(1, 43)])
+
+    def test_merge_with_unaliased_using_subquery(self):
+        self.cursor.execute("CREATE TABLE db.m_unaliased (id INT PRIMARY KEY, v INT)")
+        self.cursor.execute("INSERT INTO db.m_unaliased VALUES (1, 10)")
+
+        self.cursor.execute(
+            """
+            MERGE INTO db.m_unaliased t
+            USING (SELECT 1 AS sid, 99 AS sval)
+            ON t.id = sid
+            WHEN MATCHED THEN UPDATE SET v = sval
+            """
+        )
+        self.cursor.execute("SELECT id, v FROM db.m_unaliased")
+        self.assertEqual(self.cursor.fetchall(), [(1, 99)])
+
+    def test_update_and_delete_three_part_qualified_where_pushdown_natively(self):
+        self.cursor.execute("CREATE TABLE db.q3_dml (id INT, v INT)")
+        self.cursor.execute("INSERT INTO db.q3_dml VALUES (1, 10), (2, 20), (3, 30)")
+        with patch.object(
+            self.cursor._dml, "_execute_scoped_cow", side_effect=AssertionError("should push down natively")
+        ), patch.object(
+            self.cursor._dml, "_execute_delete_by_condition", side_effect=AssertionError("should push down natively")
+        ):
+            self.cursor.execute("UPDATE db.q3_dml SET v = 99 WHERE db.q3_dml.id = 2")
+            self.cursor.execute("DELETE FROM db.q3_dml WHERE db.q3_dml.id = 3")
+        self.cursor.execute("SELECT id, v FROM db.q3_dml ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 10), (2, 99)])
+
+    def test_merge_on_three_part_struct_matching_source_alias_does_not_crash_or_drop_rows(self):
+        self.cursor.execute("CREATE TABLE db.m_st1 (id INT PRIMARY KEY, v INT, s STRUCT<x: INT>)")
+        self.cursor.execute("CREATE TABLE db.m_src1 (id INT, v INT)")
+        self.cursor.execute("INSERT INTO db.m_st1 SELECT 1, 10, STRUCT(10 AS x) UNION ALL SELECT 2, 20, STRUCT(99 AS x)")
+        self.cursor.execute("INSERT INTO db.m_src1 VALUES (1, 100), (2, 200)")
+        self.cursor.execute(
+            """
+            MERGE INTO db.m_st1 AS t
+            USING db.m_src1 AS s
+            ON t.id = s.id AND t.s.x = t.v
+            WHEN MATCHED THEN UPDATE SET v = s.v
+            """
+        )
+        self.cursor.execute("SELECT id, v FROM db.m_st1 ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 100), (2, 20)])
+
+        self.cursor.execute("CREATE TABLE db.m_st2 (id INT PRIMARY KEY, v INT, s STRUCT<x: INT>)")
+        self.cursor.execute("CREATE TABLE db.m_src2 (id INT, v INT, x INT)")
+        self.cursor.execute("INSERT INTO db.m_st2 SELECT 1, 10, STRUCT(10 AS x)")
+        self.cursor.execute("INSERT INTO db.m_src2 VALUES (1, 999, 777)")
+        self.cursor.execute(
+            """
+            MERGE INTO db.m_st2 AS t
+            USING db.m_src2 AS s
+            ON t.id = s.id AND t.s.x = t.v
+            WHEN MATCHED THEN UPDATE SET v = s.v
+            """
+        )
+        self.cursor.execute("SELECT id, v FROM db.m_st2 ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 999)])
+
+    def test_insert_overwrite_static_uuid_partition_predicate_succeeds(self):
+        u1 = "550e8400-e29b-41d4-a716-446655440000"
+        u2 = "550e8400-e29b-41d4-a716-446655440001"
+        self.cursor.execute("CREATE TABLE db.sp_uuid_ow (id INT, u UUID)")
+        self.cursor.execute(f"INSERT INTO db.sp_uuid_ow VALUES (1, '{u1}'), (2, '{u2}')")
+        self.cursor.execute(f"INSERT OVERWRITE db.sp_uuid_ow PARTITION (u = '{u1}') VALUES (10)")
+        self.cursor.execute("SELECT id FROM db.sp_uuid_ow ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(2,), (10,)])
+
+    def test_insert_values_default_and_multi_batch_keyed_update_compaction(self):
+        self.cursor.execute("CREATE TABLE db.ins_def (id INT, v INT, note STRING)")
+        self.cursor.execute("ALTER TABLE db.ins_def ADD COLUMN dcol INT DEFAULT 42")
+        self.cursor.execute("INSERT INTO db.ins_def VALUES (1, DEFAULT, 'hi', DEFAULT)")
+        self.cursor.execute("SELECT id, v, note, dcol FROM db.ins_def")
+        self.assertEqual(self.cursor.fetchall(), [(1, None, "hi", 42)])
+
+        self.cursor.execute("CREATE TABLE db.ku_batch (id INT, val STRING, PRIMARY KEY (id) NOT ENFORCED)")
+        vals = ", ".join(f"({i}, 'v{i}')" for i in range(1, 75))
+        self.cursor.execute(f"INSERT INTO db.ku_batch VALUES {vals}")
+        orig_bs = self.cursor._dml.batch_size
+        self.cursor._dml.batch_size = 2
+        try:
+            # Uses keyed update path (NOT wraps float doesn't apply; subquery in WHERE forces Path 3)
+            self.cursor.execute("UPDATE db.ku_batch SET val = 'upd' WHERE id > (SELECT 0)")
+        finally:
+            self.cursor._dml.batch_size = orig_bs
+        self.cursor.execute("SELECT COUNT(*), MIN(val), MAX(val) FROM db.ku_batch")
+        self.assertEqual(self.cursor.fetchall(), [(74, "upd", "upd")])
+
+
+if __name__ == "__main__":
+    unittest.main()

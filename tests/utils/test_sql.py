@@ -191,6 +191,130 @@ class TestSqlUtils(unittest.TestCase):
         second_run = extractor.extract()
         self.assertEqual(second_run[0].condition_sql, "active = TRUE")
 
+    def test_table_pushdown_extractor_case_insensitive_qualifiers(self):
+        ast = parse_one("SELECT T1.id FROM db.t1 WHERE T1.status = 'OK'")
+        extractor = TablePushdownExtractor(ast)
+        results = extractor.extract()
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].condition_sql, "status = 'OK'")
+        col = next(c for c in ast.find_all(exp.Column) if c.name == "id")
+        self.assertIs(extractor.get_table_for_column(col), results[0].table_node)
+
+    def test_table_pushdown_extractor_subquery_and_cte_scopes(self):
+        # Unqualified column in WHERE of physical table joined with subquery must NOT push down
+        ast = parse_one(
+            "SELECT t1.id FROM db.t1 t1 "
+            "JOIN (SELECT id, 999 AS amt FROM db.t2) sub ON t1.id = sub.id "
+            "WHERE amt = 999"
+        )
+        extractor = TablePushdownExtractor(ast)
+        results = {r.table_name: r for r in extractor.extract()}
+        self.assertIsNone(results["t1"].condition_sql)
+        self.assertIsNone(results["t2"].condition_sql)
+
+        # Unqualified column in WHERE of physical table joined with CTE must NOT push down
+        ast_cte = parse_one(
+            "WITH c AS (SELECT id, val FROM db.t2) "
+            "SELECT t1.id FROM db.t1 t1 JOIN c ON t1.id = c.id WHERE val = 'x'"
+        )
+        extractor_cte = TablePushdownExtractor(ast_cte)
+        results_cte = {r.table_name: r for r in extractor_cte.extract()}
+        self.assertIsNone(results_cte["t1"].condition_sql)
+
+        # Subquery selecting from sub2 must not bind outer unqualified column to inner table
+        ast_nested = parse_one("SELECT * FROM (SELECT x FROM db.t2) sub WHERE x = 1")
+        extractor_nested = TablePushdownExtractor(ast_nested)
+        results_nested = {r.table_name: r for r in extractor_nested.extract()}
+        self.assertIsNone(results_nested["t2"].condition_sql)
+
+    def test_table_pushdown_extractor_table_function_and_qualified_cte_shadow(self):
+        # Nameless table-generating function joined with physical table must block unqualified pushdown
+        ast_func = parse_one(
+            "SELECT t1.id FROM db.t1 t1 "
+            "JOIN generate_series(1, 5) gs ON t1.id = gs.generate_series "
+            "WHERE val = 1"
+        )
+        extractor_func = TablePushdownExtractor(ast_func)
+        results_func = {r.table_name: r for r in extractor_func.extract()}
+        self.assertIsNone(results_func["t1"].condition_sql)
+
+        # Qualified physical table with same leaf name as a CTE must still be extracted
+        ast_shadow = parse_one(
+            "WITH orders AS (SELECT * FROM prod.orders WHERE prod.orders.status = 'OPEN') "
+            "SELECT * FROM orders"
+        )
+        extractor_shadow = TablePushdownExtractor(ast_shadow)
+        results_shadow = extractor_shadow.extract()
+        self.assertEqual(len(results_shadow), 1)
+        self.assertEqual(results_shadow[0].table_name, "orders")
+        self.assertEqual(results_shadow[0].condition_sql, "status = 'OPEN'")
+
+    def test_table_pushdown_extractor_outer_join_where_safety(self):
+        # LEFT JOIN: right-side WHERE predicate must NOT be pushed to nullable 'o'
+        ast_left = parse_one(
+            "SELECT * FROM users u "
+            "LEFT JOIN orders o ON u.id = o.user_id "
+            "WHERE o.id IS NULL AND u.age > 21"
+        )
+        res_left = {r.alias: r for r in TablePushdownExtractor(ast_left).extract()}
+        self.assertEqual(res_left["u"].condition_sql, "age > 21")
+        self.assertIsNone(res_left["o"].condition_sql)
+
+        # RIGHT JOIN: left-side WHERE predicate must NOT be pushed to nullable 'u'
+        ast_right = parse_one(
+            "SELECT * FROM users u "
+            "RIGHT JOIN orders o ON u.id = o.user_id "
+            "WHERE u.id IS NULL AND o.amount > 10"
+        )
+        res_right = {r.alias: r for r in TablePushdownExtractor(ast_right).extract()}
+        self.assertIsNone(res_right["u"].condition_sql)
+        self.assertEqual(res_right["o"].condition_sql, "amount > 10")
+
+        # FULL OUTER JOIN: neither side may receive WHERE pushdowns
+        ast_full = parse_one(
+            "SELECT * FROM users u "
+            "FULL OUTER JOIN orders o ON u.id = o.user_id "
+            "WHERE u.id IS NULL OR u.age > 10"
+        )
+        res_full = {r.alias: r for r in TablePushdownExtractor(ast_full).extract()}
+        self.assertIsNone(res_full["u"].condition_sql)
+        self.assertIsNone(res_full["o"].condition_sql)
+
+    def test_table_pushdown_extractor_struct_pushdown_and_qualifier_disambiguation(self):
+        # 3-part struct ref st_join.meta.k must NOT resolve to joined table db.meta
+        ast_join = parse_one("SELECT st_join.meta.k FROM db.st_join JOIN db.meta ON st_join.id = meta.id")
+        ext_join = TablePushdownExtractor(ast_join)
+        col_k = next(c for c in ast_join.find_all(exp.Column) if c.name == "k")
+        self.assertIsNone(ext_join.get_table_for_column(col_k))
+
+        # Single-table nested struct predicates extract cleanly with table qualifiers stripped
+        for sql, expected in [
+            ("SELECT id FROM db.st WHERE meta.k = 'alpha'", "meta.k = 'alpha'"),
+            ("SELECT id FROM db.st t WHERE t.meta.k = 'alpha'", "meta.k = 'alpha'"),
+            ("SELECT id FROM db.st WHERE db.st.meta.k = 'alpha'", "meta.k = 'alpha'"),
+            ("SELECT id FROM db.st t WHERE t.meta.sub.v > 15", "meta.sub.v > 15"),
+        ]:
+            with self.subTest(sql=sql):
+                res = TablePushdownExtractor(parse_one(sql)).extract()
+                self.assertEqual(len(res), 1)
+                self.assertEqual(res[0].condition_sql, expected)
+
+    def test_table_pushdown_extractor_anti_join_and_left_join_subquery_on_safety(self):
+        # ANTI JOIN: left-side ON predicate determines match eligibility; pushing it to left drops unmatched rows
+        ast_anti = parse_one(
+            "SELECT a.id, a.y FROM db.a ANTI JOIN db.b ON a.id = b.id AND a.y = 1 AND b.z = 2"
+        )
+        res_anti = {r.table_name: r for r in TablePushdownExtractor(ast_anti).extract()}
+        self.assertIsNone(res_anti["a"].condition_sql)
+        self.assertEqual(res_anti["b"].condition_sql, "z = 2")
+
+        # LEFT JOIN with non-table RHS (subquery): left-side ON predicate must NOT push to left table
+        ast_left_sub = parse_one(
+            "SELECT a.id, a.y FROM db.a LEFT JOIN (SELECT 1 AS id) sub ON a.id = sub.id AND a.y = 1"
+        )
+        res_left_sub = {r.table_name: r for r in TablePushdownExtractor(ast_left_sub).extract()}
+        self.assertIsNone(res_left_sub["a"].condition_sql)
+
 
 if __name__ == "__main__":
     unittest.main()

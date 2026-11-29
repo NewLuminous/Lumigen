@@ -1,5 +1,6 @@
 import time
 import logging
+import threading
 import unittest
 from unittest.mock import patch
 from utils.decorators import timer_func, TimeoutProxy
@@ -72,6 +73,36 @@ class TestDecorators(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             proxy.failing_method()
         self.assertEqual(str(ctx.exception), "Intentional error inside method")
+
+    def test_timeout_proxy_bypass_methods_and_disabled_timeout(self):
+        service = DummyService()
+        proxy_bypass = TimeoutProxy(service, timeout_seconds=0.05, bypass_methods={"slow_method"})
+        # Bypassed method executes directly without triggering timeout
+        self.assertEqual(proxy_bypass.slow_method(0.15), "done")
+
+        proxy_disabled = TimeoutProxy(service, timeout_seconds=0)
+        self.assertEqual(proxy_disabled.slow_method(0.15), "done")
+        self.assertEqual(proxy_disabled.fast_method(2, y=3), 5)
+
+    def test_timeout_proxy_reuses_worker_thread(self):
+        class ThreadProbeService:
+            def get_tid(self):
+                return threading.get_ident()
+
+            def hang_then_return(self, delay):
+                time.sleep(delay)
+                return "late"
+
+        proxy = TimeoutProxy(ThreadProbeService(), timeout_seconds=0.1)
+        tid1 = proxy.get_tid()
+        tid2 = proxy.get_tid()
+        self.assertEqual(tid1, tid2)
+
+        with self.assertRaises(TimeoutError):
+            proxy.hang_then_return(0.3)
+
+        # A timed-out call must not block subsequent fast calls
+        self.assertIsInstance(proxy.get_tid(), int)
 
 
 if __name__ == "__main__":

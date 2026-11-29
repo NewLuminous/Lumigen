@@ -241,6 +241,34 @@ def split_and_conditions(condition_expr: t.Optional[exp.Expression]) -> t.List[e
     return result
 
 
+def visible_cte_map(node: exp.Expression) -> t.Dict[str, exp.CTE]:
+    """Returns mapping of lowercase lexically visible CTE alias -> exp.CTE (innermost scope wins)."""
+    visible: t.Dict[str, exp.CTE] = {}
+    enclosing_cte_for_with: t.Dict[int, exp.CTE] = {}
+    curr = node.parent
+    while curr is not None:
+        if isinstance(curr, exp.CTE) and isinstance(curr.parent, exp.With):
+            enclosing_cte_for_with[id(curr.parent)] = curr
+        with_exp = curr.args.get("with_")
+        if isinstance(with_exp, exp.With):
+            enclosing = enclosing_cte_for_with.get(id(with_exp))
+            if enclosing is None:
+                for cte in with_exp.expressions:
+                    if cte.alias:
+                        visible.setdefault(cte.alias.lower(), cte)
+            else:
+                is_recursive = bool(with_exp.args.get("recursive"))
+                for cte in with_exp.expressions:
+                    if cte is enclosing:
+                        if is_recursive and cte.alias:
+                            visible.setdefault(cte.alias.lower(), cte)
+                        break
+                    if cte.alias:
+                        visible.setdefault(cte.alias.lower(), cte)
+        curr = curr.parent
+    return visible
+
+
 @dataclass
 class ExtractedTablePushdown:
     """Structured representation of a table and its pushdown conditions."""
@@ -259,18 +287,32 @@ class TablePushdownExtractor:
         self.parsed = parsed_ast
         self.scope_types = (exp.Select, exp.Update, exp.Delete)
         self.tables_by_scope: t.Dict[t.Any, t.List[exp.Table]] = defaultdict(list)
+        self.relation_count_by_scope: t.Dict[t.Any, int] = defaultdict(int)
+        self.non_physical_aliases_by_scope: t.Dict[t.Any, t.Set[str]] = defaultdict(set)
         self.tables_data: t.List[ExtractedTablePushdown] = []
         self.node_to_data: t.Dict[int, ExtractedTablePushdown] = {}
-        self.cte_aliases = {cte.alias for cte in parsed_ast.find_all(exp.CTE)}
-        
+        self.cte_aliases = {cte.alias.lower() for cte in parsed_ast.find_all(exp.CTE) if cte.alias}
+
         # Find all tables and group them by their immediate parent scope
         for table_exp in parsed_ast.find_all(exp.Table):
-            if (not table_exp.name) or table_exp.name in self.cte_aliases:
-                continue
-
             scope = table_exp.find_ancestor(*self.scope_types)
             scope_id = id(scope) if scope else 'root'
+
+            if not table_exp.name:
+                if isinstance(table_exp.parent, (exp.From, exp.Join)):
+                    self.relation_count_by_scope[scope_id] += 1
+                    if table_exp.alias:
+                        self.non_physical_aliases_by_scope[scope_id].add(table_exp.alias.lower())
+                continue
+
+            if not table_exp.db and not table_exp.catalog and table_exp.name.lower() in visible_cte_map(table_exp):
+                if isinstance(table_exp.parent, (exp.From, exp.Join)):
+                    self.relation_count_by_scope[scope_id] += 1
+                    self.non_physical_aliases_by_scope[scope_id].add(table_exp.alias_or_name.lower())
+                continue
+
             self.tables_by_scope[scope_id].append(table_exp)
+            self.relation_count_by_scope[scope_id] += 1
 
             data = ExtractedTablePushdown(
                 table_node=table_exp,
@@ -280,59 +322,180 @@ class TablePushdownExtractor:
             self.tables_data.append(data)
             self.node_to_data[id(table_exp)] = data
 
+        # Track non-physical FROM/JOIN relations (subqueries, VALUES, UNNEST) per scope
+        non_physical_types = tuple(
+            cls for cls in (exp.Subquery, exp.Values, getattr(exp, "Unnest", None)) if cls is not None
+        )
+        for rel_exp in parsed_ast.find_all(*non_physical_types):
+            if isinstance(rel_exp.parent, (exp.From, exp.Join)):
+                scope = rel_exp.find_ancestor(*self.scope_types)
+                scope_id = id(scope) if scope else 'root'
+                self.relation_count_by_scope[scope_id] += 1
+                if rel_exp.alias:
+                    self.non_physical_aliases_by_scope[scope_id].add(rel_exp.alias.lower())
+
+    def _resolve_qualified_in_scope(
+        self,
+        tables_in_scope: t.Sequence[exp.Table],
+        col_table_lower: str,
+        col_db_lower: str,
+        col_cat_lower: str,
+    ) -> t.Optional[exp.Table]:
+        matches = [
+            table_exp
+            for table_exp in tables_in_scope
+            if (
+                col_table_lower == table_exp.name.lower()
+                and not table_exp.alias
+                and col_db_lower == (table_exp.db or "").lower()
+                and (not col_cat_lower or col_cat_lower == (table_exp.catalog or "").lower())
+            )
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        # Distinct catalog qualifiers disambiguate identically named db.table entries
+        distinct = {
+            ((t.catalog or "").lower(), (t.db or "").lower(), t.name.lower())
+            for t in matches
+        }
+        if len(distinct) == 1 and matches:
+            return matches[0]
+        return None
+
     def get_table_for_column(self, column: exp.Column) -> t.Optional[exp.Table]:
         """Resolves the table for a column using the pre-computed scope index."""
         if not isinstance(column, exp.Column):
             return None
 
-        col_table = column.table
+        col_table_lower = column.table.lower() if column.table else ""
+        col_db_lower = column.db.lower() if column.db else ""
+        col_cat_lower = column.catalog.lower() if column.catalog else ""
         current_scope = column.find_ancestor(*self.scope_types)
-        
+
         # Traverse scopes from innermost to outermost
         while True:
             scope_id = id(current_scope) if current_scope else 'root'
             tables_in_scope = self.tables_by_scope.get(scope_id, [])
 
-            if col_table:
-                # CASE 1: Qualified Column (e.g., transactions.amount or t.amount)
-                for table_exp in tables_in_scope:
-                    if col_table == table_exp.alias:
-                        return table_exp
-                    
-                found_results = set()
-                for table_exp in tables_in_scope:
-                    if col_table == table_exp.alias_or_name:
-                        found_results.add((table_exp.catalog, table_exp.db, table_exp.alias_or_name))
-                if len(found_results) > 1 and column.db:
-                    found_results = set()
+            if col_table_lower:
+                if col_db_lower or col_cat_lower:
+                    # Qualified with db/catalog (e.g., db.tbl.col or cat.db.tbl.col): never match an alias or wrong db
+                    matched = self._resolve_qualified_in_scope(
+                        tables_in_scope, col_table_lower, col_db_lower, col_cat_lower
+                    )
+                    if matched is not None:
+                        return matched
+                else:
+                    # CASE 1: Single-qualifier Column (e.g., t.amount or tbl.amount)
                     for table_exp in tables_in_scope:
-                        if col_table == table_exp.alias_or_name and column.db == table_exp.db:
-                            found_results.add((table_exp.catalog, table_exp.db, table_exp.alias_or_name))
-                if len(found_results) > 1 and column.catalog:
-                    found_results = set()
-                    for table_exp in tables_in_scope:
-                        if col_table == table_exp.alias_or_name and column.db == table_exp.db and column.catalog == table_exp.catalog:
-                            found_results.add((table_exp.catalog, table_exp.db, table_exp.alias_or_name))
-                if len(found_results) == 1:
-                    col_catalog, col_db, col_table = found_results.pop()
-                    for table_exp in tables_in_scope:
-                        if table_exp.alias_or_name == col_table and table_exp.db == col_db and table_exp.catalog == col_catalog:
+                        if col_table_lower == (table_exp.alias or "").lower():
                             return table_exp
+
+                    if col_table_lower in self.non_physical_aliases_by_scope.get(scope_id, ()):
+                        return None
+
+                    found_results = {
+                        (
+                            (table_exp.catalog or "").lower(),
+                            (table_exp.db or "").lower(),
+                            table_exp.alias_or_name.lower(),
+                        )
+                        for table_exp in tables_in_scope
+                        if col_table_lower == table_exp.alias_or_name.lower()
+                    }
+                    if len(found_results) == 1:
+                        res_cat, res_db, res_tbl = found_results.pop()
+                        for table_exp in tables_in_scope:
+                            if (
+                                table_exp.alias_or_name.lower() == res_tbl
+                                and (table_exp.db or "").lower() == res_db
+                                and (table_exp.catalog or "").lower() == res_cat
+                            ):
+                                return table_exp
             else:
                 # CASE 2: Unqualified Column (e.g., amount)
-                if len(tables_in_scope) == 1:
+                rel_count = self.relation_count_by_scope.get(scope_id, 0)
+                if len(tables_in_scope) == 1 and rel_count == 1:
                     return tables_in_scope[0]
-                elif len(tables_in_scope) > 1:
-                    # Ambiguous
+                if len(tables_in_scope) > 1 or rel_count >= 1:
+                    # Ambiguous across multiple relations or belongs to a non-physical relation in this scope
                     return None
-                    
+
             # Try Outer Scope (Correlated subqueries)
             if current_scope and current_scope.parent:
                 current_scope = current_scope.parent.find_ancestor(*self.scope_types)
             else:
                 break
-                
+
         return None
+
+    def _has_enclosing_non_physical_alias(self, start_scope: t.Optional[exp.Expression], alias_lower: str) -> bool:
+        curr = start_scope
+        while True:
+            sc_id = id(curr) if curr else 'root'
+            if alias_lower in self.non_physical_aliases_by_scope.get(sc_id, ()):
+                return True
+            if curr and curr.parent:
+                curr = curr.parent.find_ancestor(*self.scope_types)
+            else:
+                return False
+
+    def _resolve_column_target(self, column: exp.Column) -> t.Tuple[t.Optional[exp.Table], str]:
+        """Resolves a column (including nested struct references like `meta.k`, `t.meta.k`, `db.tbl.meta.k`)
+        to its physical `exp.Table` and the qualifier strip mode (`full`, `cat_db`, `cat`, `db`, `none`).
+        """
+        tbl = self.get_table_for_column(column)
+        if tbl is not None:
+            return tbl, "full"
+        if not column.table:
+            return None, "none"
+
+        col_table_lower = column.table.lower()
+        col_db_lower = column.db.lower() if column.db else ""
+        col_cat_lower = column.catalog.lower() if column.catalog else ""
+        current_scope = column.find_ancestor(*self.scope_types)
+
+        while True:
+            scope_id = id(current_scope) if current_scope else 'root'
+            tables_in_scope = self.tables_by_scope.get(scope_id, [])
+            rel_count = self.relation_count_by_scope.get(scope_id, 0)
+
+            if col_cat_lower and col_db_lower:
+                # 4-part: db.tbl.struct.field (cat=db, db=tbl) or 5-part cat.db.tbl.struct.field
+                unaliased_db_matches = [
+                    t for t in tables_in_scope
+                    if not t.alias and (t.db or "").lower() == col_cat_lower and t.name.lower() == col_db_lower
+                ]
+                if len(unaliased_db_matches) == 1:
+                    return unaliased_db_matches[0], "cat_db"
+                leaf_matches = [t for t in tables_in_scope if t.alias_or_name.lower() == col_cat_lower]
+                if len(leaf_matches) == 1:
+                    return leaf_matches[0], "cat"
+            elif col_db_lower and not col_cat_lower:
+                # 3-part: t.struct.field or tbl.struct.field
+                alias_matches = [t for t in tables_in_scope if (t.alias or "").lower() == col_db_lower]
+                if len(alias_matches) == 1:
+                    return alias_matches[0], "db"
+                if col_db_lower in self.non_physical_aliases_by_scope.get(scope_id, ()):
+                    return None, "none"
+                unaliased_matches = [t for t in tables_in_scope if not t.alias and t.name.lower() == col_db_lower]
+                if len(unaliased_matches) == 1:
+                    return unaliased_matches[0], "db"
+            else:
+                # 2-part: struct.field on a single unambiguous table in scope
+                if len(tables_in_scope) == 1 and rel_count == 1:
+                    if not self._has_enclosing_non_physical_alias(current_scope, col_table_lower):
+                        return tables_in_scope[0], "none"
+                    return None, "none"
+                if len(tables_in_scope) > 0 or rel_count > 0:
+                    return None, "none"
+
+            if current_scope and current_scope.parent:
+                current_scope = current_scope.parent.find_ancestor(*self.scope_types)
+            else:
+                break
+
+        return None, "none"
     
     def extract(self) -> t.List[ExtractedTablePushdown]:
         """
@@ -346,39 +509,64 @@ class TablePushdownExtractor:
             data._conditions.clear()
 
         for scope_node in self.parsed.find_all(*self.scope_types):
+            # Track tables on the nullable side of outer joins so WHERE filters never prune away unmatched NULL rows
+            null_producing_ids: t.Set[int] = set()
+            active_table_ids: t.Set[int] = set()
+            from_clause = scope_node.args.get("from_") or scope_node.args.get("from")
+            if isinstance(from_clause, exp.From) and isinstance(from_clause.this, exp.Table) and id(from_clause.this) in self.node_to_data:
+                active_table_ids.add(id(from_clause.this))
+            joins: t.List[exp.Join] = scope_node.args.get("joins") or []
+            for join in joins:
+                side = (join.args.get("side") or "INNER").upper()
+                right_id = id(join.this) if (isinstance(join.this, exp.Table) and id(join.this) in self.node_to_data) else None
+                if side == "LEFT":
+                    if right_id is not None:
+                        null_producing_ids.add(right_id)
+                elif side == "RIGHT":
+                    null_producing_ids.update(active_table_ids)
+                elif side == "FULL":
+                    null_producing_ids.update(active_table_ids)
+                    if right_id is not None:
+                        null_producing_ids.add(right_id)
+                if right_id is not None:
+                    active_table_ids.add(right_id)
+
             # Gather candidate conditions from WHERE and ON clauses
             candidates = []
 
-            # WHERE clause: safe to push to any referenced table in this scope
+            # WHERE clause: safe to push only to non-nullable tables in this scope
             where_clause = scope_node.args.get("where")
             if where_clause:
                 for c in split_and_conditions(where_clause.this):
-                    candidates.append({"condition": c, "allowed_nodes": None})
+                    candidates.append({"condition": c, "allowed_nodes": None, "disallowed_nodes": null_producing_ids})
 
             # JOIN ON clauses: extract conditions, but enforce outer-join safety rules
-            joins: t.List[exp.Join] = scope_node.args.get("joins") or []
             for join in joins:
                 on_clause = join.args.get("on")
                 if on_clause:
                     side = (join.args.get("side") or "INNER").upper()
+                    kind = (join.args.get("kind") or "").upper()
                     allowed_nodes = None
-                    
-                    if side == "LEFT":
-                        # In A LEFT JOIN B, you can only safely push down ON conditions to B.
-                        # Pushing to A restricts the left side, breaking the OUTER JOIN semantics.
+
+                    if side == "LEFT" or kind == "ANTI":
+                        # In A LEFT/ANTI JOIN B, you can only safely push down ON conditions to B.
+                        # Pushing to A restricts the left side, breaking OUTER/ANTI JOIN semantics.
                         if isinstance(join.this, exp.Table):
                             allowed_nodes = {id(join.this)}
+                        else:
+                            continue
                     elif side in ("RIGHT", "FULL"):
                         # Too dangerous/complex to push down ON conditions for RIGHT/FULL blindly.
                         continue
-                        
+
                     for c in split_and_conditions(on_clause):
-                        candidates.append({"condition": c, "allowed_nodes": allowed_nodes})
+                        candidates.append({"condition": c, "allowed_nodes": allowed_nodes, "disallowed_nodes": None})
 
             # Resolve Candidates via the index
             for candidate in candidates:
                 condition: exp.Condition = candidate["condition"]
                 allowed_nodes = candidate["allowed_nodes"]
+                disallowed_nodes = candidate["disallowed_nodes"]
 
                 # Subqueries are inherently multi-table operations; skip them
                 if condition.find((exp.Select, exp.Subquery)):
@@ -389,45 +577,59 @@ class TablePushdownExtractor:
                     continue
 
                 target_table_node = None
+                col_strip_modes: t.List[t.Tuple[int, str]] = []
                 is_pushable = True
-                
+
                 # Check if ALL columns in this condition resolve to the EXACT SAME table
-                for col in columns:
-                    col_table_node = self.get_table_for_column(col)
-                    
+                for idx, col in enumerate(columns):
+                    col_table_node, strip_mode = self._resolve_column_target(col)
+
                     if not col_table_node:
-                        is_pushable = False # Column is ambiguous or untraceable
+                        is_pushable = False  # Column is ambiguous or untraceable
                         break
-                        
+
                     if target_table_node is None:
                         target_table_node = col_table_node
                     elif target_table_node is not col_table_node:
-                        is_pushable = False # Condition references multiple tables (e.g. JOIN)
+                        is_pushable = False  # Condition references multiple tables (e.g. JOIN)
                         break
-                        
-                # If the condition exclusively applies to one table, save it
+
+                    col_strip_modes.append((idx, strip_mode))
+
+                # If the condition exclusively applies to one table, strip table qualifiers per column and save it
                 if is_pushable and target_table_node:
                     if allowed_nodes is not None and id(target_table_node) not in allowed_nodes:
                         continue
-                        
-                    self.node_to_data[id(target_table_node)]._conditions.append(condition)
+                    if disallowed_nodes and id(target_table_node) in disallowed_nodes:
+                        continue
 
-        # Output Formatting & Column prefix stripping
+                    clean_cond = condition.copy()
+                    clean_cols = list(clean_cond.find_all(exp.Column))
+                    for idx, strip_mode in col_strip_modes:
+                        col_node = clean_cols[idx]
+                        if strip_mode == "full":
+                            col_node.set("table", None)
+                            col_node.set("db", None)
+                            col_node.set("catalog", None)
+                        elif strip_mode == "cat_db":
+                            col_node.set("db", None)
+                            col_node.set("catalog", None)
+                        elif strip_mode == "cat":
+                            col_node.set("catalog", None)
+                        elif strip_mode == "db":
+                            col_node.set("db", None)
+
+                    self.node_to_data[id(target_table_node)]._conditions.append(clean_cond)
+
+        # Output Formatting
         for data in self.tables_data:
             conds = data._conditions
             if conds:
-                combined = functools.reduce(lambda x, y: exp.and_(x, y), conds)
-                clean_condition = combined.copy()
-
-                for col in clean_condition.find_all(exp.Column):
-                    col.set("table", None)
-                    col.set("db", None)
-                    col.set("catalog", None)
-                
+                clean_condition = functools.reduce(lambda x, y: exp.and_(x, y), conds)
                 data.condition_sql = clean_condition.sql()
                 data.condition_node = clean_condition
             else:
                 data.condition_sql = None
                 data.condition_node = None
-            
+
         return self.tables_data

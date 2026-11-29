@@ -1,0 +1,835 @@
+import datetime
+import unittest
+from unittest.mock import MagicMock, patch
+from uuid import UUID
+import pandas as pd
+import pyarrow as pa
+from pyiceberg.io import AWS_REGION, S3_REGION
+from pyiceberg.catalog.sql import SqlCatalog
+from pyiceberg.transforms import (
+    BucketTransform,
+    DayTransform,
+    HourTransform,
+    IdentityTransform,
+    MonthTransform,
+    TruncateTransform,
+    YearTransform,
+)
+from pyiceberg.types import DecimalType, DoubleType, LongType
+
+from engines.iceberg.client import connect
+from tests.engines.iceberg.helpers import IcebergTestCase
+
+
+class TestIcebergClientAndConnection(IcebergTestCase):
+    def test_alter_database_not_misrouted(self):
+        # Regression: ALTER DATABASE must NOT match CREATE DATABASE exp.Command branch
+        with self.assertRaises(ValueError) as ctx:
+            self.cursor.execute("ALTER DATABASE db SET DBPROPERTIES ('k'='v')")
+        self.assertIn("Unsupported SQL statement", str(ctx.exception))
+
+    def test_ddl_use_describe_show_alter_and_drop(self):
+        self.cursor.execute("CREATE DATABASE IF NOT EXISTS db_z")
+        self.cursor.execute("CREATE DATABASE IF NOT EXISTS db_a")
+        self.cursor.execute("SHOW DATABASES")
+        dbs = [r[0] for r in self.cursor.fetchall()]
+        self.assertEqual(dbs, sorted(dbs))
+        self.assertIn("db_a", dbs)
+        self.assertIn("db_z", dbs)
+
+        self.cursor.execute("USE db_a")
+        self.cursor.execute("CREATE TABLE items (id INT COMMENT 'pk', price DECIMAL(10, 2))")
+        self.cursor.execute("CREATE VIEW v_items (item_id COMMENT 'aliased') AS SELECT id FROM items")
+
+        self.cursor.execute("SHOW TABLES")
+        self.assertEqual(
+            self.cursor.fetchall(),
+            [("items", "db_a", "TABLE"), ("v_items", "db_a", "VIEW")],
+        )
+
+        self.cursor.execute("DESCRIBE items")
+        desc = self.cursor.fetchall()
+        self.assertEqual(desc[0][0], "id")
+        self.assertEqual(desc[0][4], "pk")
+
+        self.cursor.execute("DESCRIBE VIEW v_items")
+        vdesc = self.cursor.fetchall()
+        self.assertEqual(vdesc[0][0], "item_id")
+        self.assertEqual(vdesc[0][4], "aliased")
+
+        # ALTER TABLE during active uncommitted writes raises RuntimeError
+        self.cursor.begin()
+        self.cursor.execute("INSERT INTO items VALUES (1, 12.50)")
+        with self.assertRaises(RuntimeError):
+            self.cursor.execute("ALTER TABLE items ADD COLUMN note STRING")
+        self.cursor.commit()
+
+        self.cursor.execute("ALTER TABLE items ADD COLUMN note STRING")
+        self.cursor.execute("ALTER TABLE items RENAME TO items_v2")
+        self.cursor.execute("SELECT id, price, note FROM items_v2")
+        self.assertEqual(self.cursor.fetchall(), [(1, 12.50, None)])
+
+        # DROP VIEW / DROP TABLE / DROP IF EXISTS
+        self.cursor.execute("DROP VIEW v_items")
+        self.cursor.execute("DROP TABLE items_v2")
+        self.cursor.execute("DROP TABLE IF EXISTS does_not_exist")
+
+        # Unsupported DROP raises NotImplementedError consistently
+        with patch.object(self.catalog, "drop_namespace", side_effect=NotImplementedError("no drop ns")):
+            with self.assertRaises(NotImplementedError):
+                self.cursor.execute("DROP DATABASE db_a")
+
+    def test_create_or_replace_table_safety_and_inplace_uuid_preservation(self):
+        self.cursor.execute("CREATE TABLE db.t (id INT, name STRING)")
+        self.cursor.execute("INSERT INTO db.t VALUES (1, 'a'), (2, 'b')")
+        tbl_before = self.catalog.load_table("db.t")
+        uuid_before = tbl_before.metadata.table_uuid
+        snap_before = tbl_before.current_snapshot().snapshot_id
+
+        # 1. Identical metadata CTAS preserves Table UUID & snapshot history via atomic in-place overwrite
+        self.cursor.execute("CREATE OR REPLACE TABLE db.t (id INT, name STRING) AS SELECT id, upper(name) FROM db.t")
+        tbl_after_inplace = self.catalog.load_table("db.t")
+        self.assertEqual(tbl_after_inplace.metadata.table_uuid, uuid_before)
+        # Verify snap_before remains in current snapshot's linear parent chain
+        ancestors = []
+        cur_snap = tbl_after_inplace.current_snapshot()
+        while cur_snap is not None and cur_snap.parent_snapshot_id is not None:
+            ancestors.append(cur_snap.parent_snapshot_id)
+            cur_snap = tbl_after_inplace.snapshot_by_id(cur_snap.parent_snapshot_id)
+        self.assertIn(snap_before, ancestors)
+        self.cursor.execute("SELECT id, name FROM db.t ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, "A"), (2, "B")])
+
+        # 2. Failed CREATE OR REPLACE TABLE (changed schema) must NOT drop or corrupt existing db.t
+        with self.assertRaises(Exception):
+            self.cursor.execute(
+                "CREATE OR REPLACE TABLE db.t (id INT, name STRING, extra INT NOT NULL) "
+                "AS SELECT 1 AS id, 'x' AS name, CAST(NULL AS INT) AS extra"
+            )
+        self.cursor.execute("SELECT id, name FROM db.t ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, "A"), (2, "B")])
+
+        # 3. Changed metadata succeeds via staging + swap
+        self.cursor.execute("""
+            CREATE OR REPLACE TABLE db.t (id INT, name STRING, tag STRING)
+            TBLPROPERTIES ('custom.prop'='v2')
+            AS SELECT id, name, 'new' FROM db.t
+        """)
+        tbl_swapped = self.catalog.load_table("db.t")
+        self.assertEqual(tbl_swapped.properties.get("custom.prop"), "v2")
+        self.cursor.execute("SELECT id, name, tag FROM db.t ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, "A", "new"), (2, "B", "new")])
+
+        # 4. Fallback when catalog.rename_table raises NotImplementedError
+        with patch.object(self.catalog, "rename_table", side_effect=NotImplementedError("no rename")):
+            self.cursor.execute("""
+                CREATE OR REPLACE TABLE db.t (id INT, name STRING)
+                AS SELECT id, lower(name) FROM db.t
+            """)
+        self.cursor.execute("SELECT id, name FROM db.t ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, "a"), (2, "b")])
+
+        # 5. Identical metadata non-CTAS clears table cleanly without dropping UUID
+        uuid_pre_empty = self.catalog.load_table("db.t").metadata.table_uuid
+        self.cursor.execute("CREATE OR REPLACE TABLE db.t (id INT, name STRING)")
+        self.assertEqual(self.catalog.load_table("db.t").metadata.table_uuid, uuid_pre_empty)
+        self.cursor.execute("SELECT COUNT(*) FROM db.t")
+        self.assertEqual(self.cursor.fetchone()[0], 0)
+
+    def test_ctas_with_dataframe_single_arrow_conversion(self):
+        df = pd.DataFrame({"id": [1, 2], "name": ["x", "y"]})
+        spy_from_pandas = MagicMock(side_effect=pa.Table.from_pandas)
+
+        class _TableProxy:
+            from_pandas = staticmethod(spy_from_pandas)
+            from_batches = staticmethod(pa.Table.from_batches)
+            from_arrays = staticmethod(pa.Table.from_arrays)
+            from_pylist = staticmethod(pa.Table.from_pylist)
+
+        class _PaProxy:
+            Table = _TableProxy
+
+            def __getattr__(self, name):
+                return getattr(pa, name)
+
+        proxy_pa = _PaProxy()
+        with patch("engines.iceberg.ddl.pa", proxy_pa), patch("engines.iceberg.dml.pa", proxy_pa):
+            self.cursor.execute("CREATE OR REPLACE TABLE db.from_df", df=df)
+        self.assertEqual(spy_from_pandas.call_count, 1)
+        self.cursor.execute("SELECT id, name FROM db.from_df ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, "x"), (2, "y")])
+
+    def test_create_or_replace_view_prevalidation_and_restore(self):
+        self.cursor.execute("CREATE TABLE db.vsrc (id INT, label STRING)")
+        self.cursor.execute("INSERT INTO db.vsrc VALUES (1, 'ok')")
+        self.cursor.execute("CREATE VIEW db.v AS SELECT id, CAST(id AS BIGINT) AS big_id FROM db.vsrc")
+        self.assertEqual(
+            self.catalog.load_view("db.v").current_version().representations[0].root.dialect,
+            "spark",
+        )
+
+        # Invalid query in CREATE OR REPLACE VIEW must preserve the existing view
+        with self.assertRaises(Exception):
+            self.cursor.execute("CREATE OR REPLACE VIEW db.v AS SELECT missing_col FROM db.vsrc")
+        self.assertTrue(self.catalog.view_exists("db.v"))
+
+        # Restore original view if create_view fails after drop
+        orig_create_view = self.catalog.create_view
+        fail_once = {"done": False}
+
+        def _flaky_create_view(*args, **kwargs):
+            if not fail_once["done"]:
+                fail_once["done"] = True
+                raise RuntimeError("boom during create_view")
+            return orig_create_view(*args, **kwargs)
+
+        with patch.object(self.catalog, "create_view", side_effect=_flaky_create_view):
+            with self.assertRaises(RuntimeError):
+                self.cursor.execute("CREATE OR REPLACE VIEW db.v AS SELECT id FROM db.vsrc")
+
+        # Original view must have been restored
+        self.cursor.execute("SELECT id, big_id FROM db.v")
+        self.assertEqual(self.cursor.fetchall(), [(1, 1)])
+
+    def test_connect_and_connection_hardening(self):
+        # Local sqlite/file catalog should NOT inject AWS_REGION
+        conn_local = connect(
+            catalog_type="sql",
+            uri=f"sqlite:///{self.tmpdir}/conn_test.db",
+            warehouse=f"file://{self.tmpdir}/conn_wh",
+            connect_timeout=0,
+            partition_overwrite_mode="dynamic",
+        )
+        try:
+            self.assertNotIn(AWS_REGION, conn_local.catalog_props)
+            self.assertEqual(conn_local.connect_timeout, 0)
+            self.assertEqual(conn_local.partition_overwrite_mode, "dynamic")
+            # connect_timeout=0 bypasses TimeoutProxy completely
+            self.assertIsInstance(conn_local.catalog, SqlCatalog)
+
+            conn_local.catalog.create_namespace("ns1")
+            cur = conn_local.cursor(flush_threshold_bytes=0)
+            try:
+                # Explicit 0 must NOT fall back to DEFAULT_FLUSH_THRESHOLD_BYTES
+                self.assertEqual(cur.flush_threshold_bytes, 0)
+                self.assertEqual(cur.partition_overwrite_mode, "dynamic")
+                cur.execute("CREATE TABLE ns1.t1 (id INT)")
+                self.assertTrue(conn_local.table_exists("t1", namespace=""))
+                self.assertFalse(conn_local.table_exists("missing_ns.t1"))
+                self.assertFalse(conn_local.view_exists("t1", namespace="missing_ns"))
+            finally:
+                cur.close()
+        finally:
+            conn_local.close()
+            self.assertIsNone(conn_local._catalog)
+            self.assertIsNone(conn_local._catalog_proxy)
+
+        # S3 warehouse URL DOES get default AWS_REGION, and TimeoutProxy bypasses static catalog helpers
+        conn_s3 = connect(
+            catalog_type="sql",
+            uri=f"sqlite:///{self.tmpdir}/s3_conn.db",
+            warehouse="s3://my-bucket/warehouse",
+            connect_timeout=5,
+        )
+        try:
+            self.assertEqual(conn_s3.catalog_props.get(AWS_REGION), "us-east-1")
+            self.assertEqual(conn_s3.catalog.namespace_to_string, conn_s3._catalog.namespace_to_string)
+            self.assertEqual(conn_s3.catalog.purge_table, conn_s3._catalog.purge_table)
+            self.assertFalse(hasattr(conn_s3.catalog.purge_table, "__wrapped__"))
+            self.assertTrue(hasattr(conn_s3.catalog.load_table, "__wrapped__"))
+        finally:
+            conn_s3.close()
+
+    def test_spark_ddl_create_ctas_rtas_and_drop_purge(self):
+        # 1. CREATE TABLE ... USING iceberg + NOT NULL + COMMENT + PARTITIONED BY + LOCATION + TBLPROPERTIES
+        loc_s1 = f"file://{self.tmpdir}/custom_s1"
+        self.cursor.execute(
+            f"""
+            CREATE TABLE db.s1 (
+                id BIGINT NOT NULL COMMENT 'unique id',
+                data STRING,
+                category STRING,
+                ts TIMESTAMP_NTZ
+            ) USING iceberg
+            COMMENT 'table comment'
+            PARTITIONED BY (bucket(16, id), days(ts), category)
+            LOCATION '{loc_s1}'
+            TBLPROPERTIES ('read.split.target-size'='268435456')
+            """
+        )
+        tbl_s1 = self.catalog.load_table("db.s1")
+        self.assertEqual(tbl_s1.location().rstrip("/"), loc_s1.rstrip("/"))
+        self.assertEqual(tbl_s1.properties.get("comment"), "table comment")
+        self.assertEqual(tbl_s1.properties.get("read.split.target-size"), "268435456")
+        self.assertTrue(tbl_s1.schema().find_field("id").required)
+        self.assertEqual(tbl_s1.schema().find_field("id").doc, "unique id")
+        self.assertEqual(
+            [type(pf.transform) for pf in tbl_s1.spec().fields],
+            [BucketTransform, DayTransform, IdentityTransform],
+        )
+
+        # Second partitioned table with years / months / hours / truncate
+        self.cursor.execute(
+            """
+            CREATE TABLE db.s2 (ts TIMESTAMP_NTZ, name STRING) USING iceberg
+            PARTITIONED BY (years(ts), months(ts), hours(ts), truncate(4, name))
+            """
+        )
+        self.assertEqual(
+            [type(pf.transform) for pf in self.catalog.load_table("db.s2").spec().fields],
+            [YearTransform, MonthTransform, HourTransform, TruncateTransform],
+        )
+
+        self.cursor.execute("INSERT INTO db.s1 VALUES (10, 'hello', 'cat_a', TIMESTAMP '2026-01-01 12:00:00')")
+        self.cursor.execute("SELECT id, data, category FROM db.s1")
+        self.assertEqual(self.cursor.fetchall(), [(10, "hello", "cat_a")])
+
+        # 2. CREATE TABLE IF NOT EXISTS on existing table is a no-op
+        self.cursor.execute("CREATE TABLE IF NOT EXISTS db.s1 (other INT)")
+        self.assertIsNotNone(self.catalog.load_table("db.s1").schema().find_field("data"))
+
+        # 3. CTAS with USING iceberg + PARTITIONED BY + TBLPROPERTIES
+        self.cursor.execute(
+            """
+            CREATE TABLE db.ctas_p USING iceberg
+            PARTITIONED BY (category)
+            TBLPROPERTIES ('k'='v1')
+            AS SELECT id, data, category FROM db.s1
+            """
+        )
+        ctas_tbl = self.catalog.load_table("db.ctas_p")
+        self.assertEqual(ctas_tbl.properties.get("k"), "v1")
+        self.assertEqual([pf.name for pf in ctas_tbl.spec().fields], ["category"])
+        self.cursor.execute("SELECT id, data, category FROM db.ctas_p")
+        self.assertEqual(self.cursor.fetchall(), [(10, "hello", "cat_a")])
+
+        # 4. CREATE TABLE IF NOT EXISTS ... AS SELECT must fast-exit without altering existing data
+        self.cursor.execute(
+            "CREATE TABLE IF NOT EXISTS db.ctas_p USING iceberg AS SELECT 999 AS id, 'bad' AS data, 'z' AS category"
+        )
+        self.cursor.execute("SELECT id FROM db.ctas_p")
+        self.assertEqual(self.cursor.fetchall(), [(10,)])
+
+        # 5. CREATE OR REPLACE TABLE ... USING iceberg changing partition spec + properties
+        self.cursor.execute(
+            """
+            CREATE OR REPLACE TABLE db.ctas_p USING iceberg
+            PARTITIONED BY (category, bucket(4, id))
+            TBLPROPERTIES ('k'='v2')
+            AS SELECT 20 AS id, 'updated' AS data, 'cat_b' AS category
+            """
+        )
+        replaced_tbl = self.catalog.load_table("db.ctas_p")
+        self.assertEqual(replaced_tbl.properties.get("k"), "v2")
+        self.assertEqual(len(replaced_tbl.spec().fields), 2)
+        self.cursor.execute("SELECT id, data, category FROM db.ctas_p")
+        self.assertEqual(self.cursor.fetchall(), [(20, "updated", "cat_b")])
+
+        # 6. DROP TABLE ... PURGE and DROP TABLE IF EXISTS ... PURGE
+        self.cursor.execute("DROP TABLE db.ctas_p PURGE")
+        self.assertFalse(self.catalog.table_exists("db.ctas_p"))
+        self.cursor.execute("DROP TABLE IF EXISTS db.ctas_p PURGE")
+
+    def test_spark_ddl_alter_table_evolution_end_to_end(self):
+        self.cursor.execute(
+            """
+            CREATE TABLE db.evo (
+                id INT NOT NULL,
+                score FLOAT,
+                amount DECIMAL(10, 2),
+                data STRING,
+                point STRUCT<x: INT, y: DOUBLE>
+            )
+            """
+        )
+        self.cursor.execute("INSERT INTO db.evo VALUES (1, 1.5, 12.34, 'hello', NULL)")
+
+        # SET & UNSET TBLPROPERTIES (including comment)
+        self.cursor.execute(
+            "ALTER TABLE db.evo SET TBLPROPERTIES ('write.format.default'='parquet', 'comment'='evo doc')"
+        )
+        props = self.catalog.load_table("db.evo").properties
+        self.assertEqual(props.get("write.format.default"), "parquet")
+        self.assertEqual(props.get("comment"), "evo doc")
+
+        self.cursor.execute("ALTER TABLE db.evo UNSET TBLPROPERTIES ('write.format.default')")
+        self.cursor.execute("ALTER TABLE db.evo UNSET TBLPROPERTIES IF EXISTS ('comment')")
+        props_after = self.catalog.load_table("db.evo").properties
+        self.assertNotIn("write.format.default", props_after)
+        self.assertNotIn("comment", props_after)
+
+        # ADD COLUMNS (multiple), ADD COLUMN FIRST, ADD COLUMN AFTER
+        self.cursor.execute("ALTER TABLE db.evo ADD COLUMNS (c1 STRING COMMENT 'doc1', c2 INT)")
+        self.cursor.execute("ALTER TABLE db.evo ADD COLUMN c0 INT FIRST")
+        self.cursor.execute("ALTER TABLE db.evo ADD COLUMN c_after BIGINT AFTER id")
+        field_names = [f.name for f in self.catalog.load_table("db.evo").schema().fields]
+        self.assertEqual(field_names[:3], ["c0", "id", "c_after"])
+        self.assertEqual(self.catalog.load_table("db.evo").schema().find_field("c1").doc, "doc1")
+
+        # RENAME COLUMN (top-level + nested struct field)
+        self.cursor.execute("ALTER TABLE db.evo RENAME COLUMN data TO payload")
+        self.cursor.execute("ALTER TABLE db.evo RENAME COLUMN point.x TO px")
+        evo_schema = self.catalog.load_table("db.evo").schema()
+        self.assertIsNotNone(evo_schema.find_field("payload"))
+        self.assertIsNotNone(evo_schema.find_field("point.px"))
+
+        # ALTER COLUMN TYPE widening (int->bigint, float->double, decimal precision), COMMENT, DROP/SET NOT NULL
+        self.cursor.execute("ALTER TABLE db.evo ALTER COLUMN c2 TYPE BIGINT")
+        self.cursor.execute("ALTER TABLE db.evo ALTER COLUMN score TYPE DOUBLE")
+        self.cursor.execute("ALTER TABLE db.evo ALTER COLUMN amount TYPE DECIMAL(18, 2)")
+        self.cursor.execute("ALTER TABLE db.evo ALTER COLUMN payload COMMENT 'payload doc'")
+        self.cursor.execute("ALTER TABLE db.evo ALTER COLUMN id DROP NOT NULL")
+        self.cursor.execute("ALTER TABLE db.evo ALTER COLUMN c0 SET NOT NULL")
+        evo_schema = self.catalog.load_table("db.evo").schema()
+        self.assertEqual(evo_schema.find_field("c2").field_type, LongType())
+        self.assertEqual(evo_schema.find_field("score").field_type, DoubleType())
+        self.assertEqual(evo_schema.find_field("amount").field_type, DecimalType(18, 2))
+        self.assertEqual(evo_schema.find_field("payload").doc, "payload doc")
+        self.assertFalse(evo_schema.find_field("id").required)
+        self.assertTrue(evo_schema.find_field("c0").required)
+
+        # Column reordering FIRST / AFTER (top-level & nested struct)
+        self.cursor.execute("ALTER TABLE db.evo ALTER COLUMN payload FIRST")
+        self.cursor.execute("ALTER TABLE db.evo ALTER COLUMN c1 AFTER id")
+        names_reordered = [f.name for f in self.catalog.load_table("db.evo").schema().fields]
+        self.assertEqual(names_reordered[0], "payload")
+        self.assertEqual(names_reordered[names_reordered.index("id") + 1], "c1")
+
+        self.cursor.execute("ALTER TABLE db.evo ALTER COLUMN point.px AFTER point.y")
+        point_fields = [f.name for f in self.catalog.load_table("db.evo").schema().find_field("point").field_type.fields]
+        self.assertEqual(point_fields, ["y", "px"])
+        self.cursor.execute("ALTER TABLE db.evo ALTER COLUMN point.px FIRST")
+        point_fields_first = [f.name for f in self.catalog.load_table("db.evo").schema().find_field("point").field_type.fields]
+        self.assertEqual(point_fields_first, ["px", "y"])
+
+        # CHANGE COLUMN (rename + type + comment + position)
+        self.cursor.execute("ALTER TABLE db.evo CHANGE COLUMN c2 c2_new BIGINT COMMENT 'changed' AFTER c1")
+        evo_schema = self.catalog.load_table("db.evo").schema()
+        self.assertIsNotNone(evo_schema.find_field("c2_new"))
+        self.assertEqual(evo_schema.find_field("c2_new").doc, "changed")
+        names_after_change = [f.name for f in evo_schema.fields]
+        self.assertEqual(names_after_change[names_after_change.index("c1") + 1], "c2_new")
+
+        # DROP COLUMN (top-level, nested, DROP COLUMNS (...), multi-action DROP COLUMN)
+        self.cursor.execute("ALTER TABLE db.evo DROP COLUMN c0")
+        self.cursor.execute("ALTER TABLE db.evo DROP COLUMN point.px")
+        self.cursor.execute("ALTER TABLE db.evo DROP COLUMNS (c1, c_after)")
+        self.cursor.execute("ALTER TABLE db.evo DROP COLUMN score, DROP COLUMN amount")
+        final_names = [f.name for f in self.catalog.load_table("db.evo").schema().fields]
+        self.assertEqual(final_names, ["payload", "id", "c2_new", "point"])
+        point_after_drop = [f.name for f in self.catalog.load_table("db.evo").schema().find_field("point").field_type.fields]
+        self.assertEqual(point_after_drop, ["y"])
+
+    # ── Replace table & view edge cases ──────────────────────────────────────
+
+    def test_create_or_replace_same_location_schema_change_ctas(self):
+        loc = f"file://{self.tmpdir}/same_loc_ctas"
+        self.cursor.execute(f"CREATE TABLE db.sloc (id INT, a STRING) LOCATION '{loc}'")
+        self.cursor.execute("INSERT INTO db.sloc VALUES (1, 'x')")
+        self.cursor.execute(
+            f"CREATE OR REPLACE TABLE db.sloc (id INT, a STRING, b INT) LOCATION '{loc}' AS SELECT 1, 'x', 2"
+        )
+        self.cursor.execute("SELECT id, a, b FROM db.sloc")
+        self.assertEqual(self.cursor.fetchall(), [(1, "x", 2)])
+
+    def test_create_or_replace_same_location_invalid_df_preserves_existing_table(self):
+        loc = f"file://{self.tmpdir}/same_loc_df"
+        self.cursor.execute(f"CREATE TABLE db.sloc_df (id INT, a STRING) LOCATION '{loc}'")
+        self.cursor.execute("INSERT INTO db.sloc_df VALUES (1, 'precious')")
+        with self.assertRaises(ValueError):
+            self.cursor.execute(
+                f"CREATE OR REPLACE TABLE db.sloc_df (id INT, a STRING, b INT NOT NULL) LOCATION '{loc}'",
+                df=pd.DataFrame({"id": [1], "a": ["x"]}),
+            )
+        self.assertEqual(
+            [f.name for f in self.catalog.load_table("db.sloc_df").schema().fields],
+            ["id", "a"],
+        )
+        self.cursor.execute("SELECT id, a FROM db.sloc_df")
+        self.assertEqual(self.cursor.fetchall(), [(1, "precious")])
+
+    def test_create_view_preserves_time_and_uuid_casts(self):
+        u_str = "550e8400-e29b-41d4-a716-446655440000"
+        self.cursor.execute("CREATE TABLE db.vt (u STRING, tm STRING)")
+        self.cursor.execute(f"INSERT INTO db.vt VALUES ('{u_str}', '12:30:00')")
+        self.cursor.execute("CREATE VIEW db.v_casts AS SELECT CAST(u AS UUID) AS u_col, CAST(tm AS TIME) AS t_col FROM db.vt")
+        self.cursor.execute("SELECT u_col, t_col FROM db.v_casts")
+        self.assertEqual(self.cursor.fetchall(), [(UUID(u_str), datetime.time(12, 30, 0))])
+
+    def test_create_view_uses_session_default_namespace(self):
+        self.catalog.create_namespace("db_src")
+        self.catalog.create_namespace("db_views")
+        cur = self.make_cursor()
+        try:
+            cur.execute("CREATE TABLE db_src.s1 (id INT)")
+            cur.execute("INSERT INTO db_src.s1 VALUES (42)")
+            cur.execute("USE db_src")
+            cur.execute("CREATE VIEW db_views.v1 AS SELECT id FROM s1")
+            cur.execute("SELECT id FROM db_views.v1")
+            self.assertEqual(cur.fetchall(), [(42,)])
+        finally:
+            cur.close()
+
+    def test_create_or_replace_preserves_uuid_with_format_version_property(self):
+        self.cursor.execute("CREATE TABLE db.fv_tbl (id INT) TBLPROPERTIES ('format-version'='2')")
+        self.cursor.execute("INSERT INTO db.fv_tbl VALUES (1)")
+        uuid_before = self.catalog.load_table("db.fv_tbl").metadata.table_uuid
+        self.cursor.execute("CREATE OR REPLACE TABLE db.fv_tbl (id INT) TBLPROPERTIES ('format-version'='2') AS SELECT 2 AS id")
+        self.assertEqual(self.catalog.load_table("db.fv_tbl").metadata.table_uuid, uuid_before)
+
+        self.cursor.execute("ALTER TABLE db.fv_tbl SET TBLPROPERTIES ('catalog.custom.default'='1')")
+        self.cursor.execute("CREATE OR REPLACE TABLE db.fv_tbl (id INT) AS SELECT 3 AS id")
+        self.assertEqual(self.catalog.load_table("db.fv_tbl").metadata.table_uuid, uuid_before)
+
+        self.cursor.execute(
+            "CREATE OR REPLACE TABLE db.fv_tbl (id INT) TBLPROPERTIES ('catalog.custom.default'='2') AS SELECT 4 AS id"
+        )
+        self.assertEqual(self.catalog.load_table("db.fv_tbl").properties.get("catalog.custom.default"), "2")
+
+    def test_connect_respects_s3_region_and_public_exports(self):
+        conn = connect(
+            catalog_type="sql",
+            uri=f"sqlite:///{self.tmpdir}/s3_reg.db",
+            warehouse="s3://bucket/wh",
+            catalog_properties={S3_REGION: "ap-southeast-1"},
+        )
+        try:
+            self.assertEqual(conn.catalog_props.get(S3_REGION), "ap-southeast-1")
+            self.assertNotIn(AWS_REGION, conn.catalog_props)
+        finally:
+            conn.close()
+
+    def test_create_view_properties_staging_purge_and_rowcount(self):
+        self.cursor.execute("CREATE TABLE db.rc_t (id INT, name STRING)")
+        self.cursor.execute("INSERT INTO db.rc_t VALUES (1, 'a'), (2, 'b')")
+        self.assertEqual(self.cursor.rowcount, 2)
+
+        self.cursor.execute("UPDATE db.rc_t SET name = 'x' WHERE id = 1")
+        self.assertEqual(self.cursor.rowcount, 1)
+
+        self.cursor.execute("CREATE VIEW db.v_props COMMENT 'vdoc' TBLPROPERTIES ('k'='v') AS SELECT id FROM db.rc_t")
+        v_props = self.catalog.load_view("db.v_props").properties
+        self.assertEqual(v_props.get("comment"), "vdoc")
+        self.assertEqual(v_props.get("k"), "v")
+
+        purge_calls = []
+        orig_purge = self.catalog.purge_table
+
+        def _spy_purge(ident):
+            purge_calls.append(ident)
+            return orig_purge(ident)
+
+        with patch.object(self.catalog, "purge_table", side_effect=_spy_purge):
+            self.cursor.execute("CREATE OR REPLACE TABLE db.rc_t (id INT, name STRING, extra INT) AS SELECT id, name, 1 FROM db.rc_t")
+        self.assertTrue(any("__iceberg_backup_" in str(c) for c in purge_calls))
+
+        self.cursor.execute("TRUNCATE TABLE db.rc_t")
+        self.assertEqual(self.cursor.rowcount, -1)
+
+    def test_create_table_as_values(self):
+        self.cursor.execute("CREATE TABLE db.ctas_vals AS VALUES (1, 'a'), (2, 'b')")
+        self.cursor.execute("SELECT * FROM db.ctas_vals ORDER BY 1")
+        self.assertEqual(self.cursor.fetchall(), [(1, "a"), (2, "b")])
+
+    def test_show_tables_in_nested_namespace(self):
+        self.catalog.create_namespace(("ns1", "ns2"))
+        self.cursor.execute("CREATE TABLE ns1.ns2.nested_t (id INT)")
+        self.cursor.execute("SHOW TABLES IN ns1.ns2")
+        self.assertEqual(self.cursor.fetchall(), [("nested_t", "ns1.ns2", "TABLE")])
+
+    def test_create_or_replace_ctas_rowcount_on_schema_change(self):
+        self.cursor.execute("CREATE TABLE db.rc_crt (id INT)")
+        self.cursor.execute(
+            "CREATE OR REPLACE TABLE db.rc_crt (id INT, extra STRING) "
+            "AS SELECT 1 AS id, 'a' AS extra UNION ALL SELECT 2, 'b'"
+        )
+        self.assertEqual(self.cursor.rowcount, 2)
+
+    def test_cursor_close_still_closes_query_engine_when_rollback_fails(self):
+        cur = self.make_cursor()
+        cur.begin()
+        with patch.object(cur, "rollback", side_effect=RuntimeError("rollback boom")), patch.object(
+            cur._query, "close", wraps=cur._query.close
+        ) as close_spy:
+            with self.assertRaises(RuntimeError):
+                cur.close()
+        self.assertEqual(close_spy.call_count, 1)
+
+    def test_create_or_replace_preserves_uuid_between_plural_and_singular_partition_transforms(self):
+        self.cursor.execute("CREATE TABLE db.p_uuid (ts TIMESTAMP_NTZ) PARTITIONED BY (days(ts))")
+        uuid_before = self.catalog.load_table("db.p_uuid").metadata.table_uuid
+        self.cursor.execute("CREATE OR REPLACE TABLE db.p_uuid (ts TIMESTAMP_NTZ) PARTITIONED BY (day(ts))")
+        self.assertEqual(self.catalog.load_table("db.p_uuid").metadata.table_uuid, uuid_before)
+
+    def test_connection_object_exists_case_insensitive_fallback(self):
+        conn = connect(
+            catalog_type="sql",
+            uri=f"sqlite:///{self.tmpdir}/ci_fallback.db",
+            warehouse=f"file://{self.tmpdir}/ci_wh",
+            connect_timeout=0,
+            lowercase_identifiers=False,
+        )
+        try:
+            conn.catalog.create_namespace("db")
+            cur = conn.cursor()
+            try:
+                cur.execute("CREATE TABLE db.lower_tbl (id INT)")
+            finally:
+                cur.close()
+            self.assertTrue(conn.table_exists("DB.LOWER_TBL"))
+            self.assertTrue(conn.table_exists("LOWER_TBL", namespace="DB"))
+        finally:
+            conn.close()
+
+    def test_connection_and_cursor_context_managers(self):
+        with connect(
+            catalog_type="sql",
+            uri=f"sqlite:///{self.tmpdir}/ctx_mgr.db",
+            warehouse=f"file://{self.tmpdir}/ctx_wh",
+            connect_timeout=0,
+        ) as conn:
+            conn.catalog.create_namespace("db")
+            with conn.cursor() as cur:
+                cur.execute("CREATE TABLE db.ctx_t (id INT)")
+                cur.execute("INSERT INTO db.ctx_t VALUES (1)")
+                cur.execute("SELECT id FROM db.ctx_t")
+                self.assertEqual(cur.fetchall(), [(1,)])
+            self.assertIsNone(cur._last_df)
+        self.assertIsNone(conn._catalog)
+
+    def test_failed_ctas_does_not_leave_orphaned_table(self):
+        with self.assertRaises(ValueError):
+            self.cursor.execute("CREATE TABLE db.orphan (id INT, name STRING) AS SELECT 1")
+        self.assertFalse(self.catalog.table_exists("db.orphan"))
+
+        with self.assertRaises(ValueError):
+            self.cursor.execute(
+                "CREATE TABLE db.orphan_df (id INT, name STRING NOT NULL)",
+                df=pd.DataFrame({"id": [1]}),
+            )
+        self.assertFalse(self.catalog.table_exists("db.orphan_df"))
+
+    def test_alter_table_rename_preserves_target_namespace_under_use(self):
+        self.cursor.execute("CREATE DATABASE db_ren_a")
+        self.cursor.execute("CREATE DATABASE db_ren_b")
+        self.cursor.execute("CREATE TABLE db_ren_b.old_t (id INT)")
+        self.cursor.execute("USE db_ren_a")
+        self.cursor.execute("ALTER TABLE db_ren_b.old_t RENAME TO new_t")
+        self.assertTrue(self.catalog.table_exists("db_ren_b.new_t"))
+        self.assertFalse(self.catalog.table_exists("db_ren_a.new_t"))
+
+    def test_connect_applies_default_aws_region_when_passed_as_none(self):
+        conn = connect(
+            catalog_type="sql",
+            uri=f"sqlite:///{self.tmpdir}/none_reg.db",
+            warehouse="s3://my-bucket/wh",
+            catalog_properties={AWS_REGION: None},
+        )
+        try:
+            self.assertEqual(conn.catalog_props.get(AWS_REGION), "us-east-1")
+        finally:
+            conn.close()
+
+    def test_alter_table_drop_column_if_exists_and_add_column_if_not_exists(self):
+        self.cursor.execute("CREATE TABLE db.alt_if (id INT)")
+        self.cursor.execute("ALTER TABLE db.alt_if DROP COLUMN IF EXISTS missing_col")
+        self.cursor.execute("ALTER TABLE db.alt_if ADD COLUMN IF NOT EXISTS id INT")
+        self.assertEqual([f.name for f in self.catalog.load_table("db.alt_if").schema().fields], ["id"])
+
+    def test_failed_multibatch_ctas_in_transaction_does_not_poison_commit(self):
+        self.cursor.execute("CREATE TABLE db.good_t (id INT)")
+        self.cursor.execute("INSERT INTO db.good_t VALUES (1)")
+        self.cursor.begin()
+        self.cursor.execute("INSERT INTO db.good_t VALUES (2)")
+        with self.assertRaises(Exception):
+            self.cursor.execute(
+                "CREATE TABLE db.bad_ctas (id INT) AS "
+                "SELECT CASE WHEN i = 9000 THEN 'bad' ELSE CAST(i AS VARCHAR) END AS v "
+                "FROM range(9100) AS r(i)"
+            )
+        self.assertFalse(self.catalog.table_exists("db.bad_ctas"))
+        self.cursor.commit()
+        self.cursor.execute("SELECT id FROM db.good_t ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+
+    def test_alter_table_add_column_if_not_exists_with_position_is_noop(self):
+        self.cursor.execute("CREATE TABLE db.alt_pos (id INT, a INT)")
+        self.cursor.execute("ALTER TABLE db.alt_pos ADD COLUMN IF NOT EXISTS a INT FIRST")
+        self.assertEqual([f.name for f in self.catalog.load_table("db.alt_pos").schema().fields], ["id", "a"])
+
+    def test_ctas_from_pandas_dataframe_with_nanosecond_timestamps(self):
+        df_ns = pd.DataFrame({"id": [1, 2], "ts": pd.to_datetime(["2024-01-01", "2024-01-02"])})
+        self.cursor.execute("CREATE TABLE db.ctas_pd_ns", df=df_ns)
+        self.cursor.execute("SELECT id FROM db.ctas_pd_ns ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+
+    def test_show_commands_respect_double_quoted_column_identifiers_in_where(self):
+        self.cursor.execute("CREATE TABLE db.t_show (id INT)")
+        self.cursor.execute('SHOW TABLES IN db WHERE "table_name" = \'t_show\'')
+        self.assertEqual(self.cursor.fetchall(), [("t_show", "db", "TABLE")])
+        self.cursor.execute('SHOW DATABASES WHERE "database" = \'db\'')
+        self.assertEqual(self.cursor.fetchall(), [("db",)])
+
+    def test_alter_table_if_exists_on_missing_table_is_noop(self):
+        self.cursor.execute("ALTER TABLE IF EXISTS db.does_not_exist ADD COLUMN a INT")
+        self.cursor.execute("ALTER TABLE IF EXISTS db.does_not_exist RENAME TO db.still_missing")
+        self.assertFalse(self.catalog.table_exists("db.does_not_exist"))
+        self.assertFalse(self.catalog.table_exists("db.still_missing"))
+
+    def test_ctas_and_create_view_with_non_utc_session_timezone(self):
+        self.cursor.execute("CREATE TABLE db.src_tz (id INT, ts TIMESTAMP)")
+        self.cursor.execute("INSERT INTO db.src_tz VALUES (1, TIMESTAMP '2024-01-01 00:00:00+00:00')")
+        self.cursor._query.conn.execute("SET TimeZone = 'America/New_York'")
+
+        self.cursor.execute("CREATE TABLE db.ctas_tz AS SELECT * FROM db.src_tz")
+        self.cursor.execute("CREATE VIEW db.v_tz AS SELECT * FROM db.src_tz")
+
+        self.cursor.execute("SELECT id FROM db.ctas_tz")
+        self.assertEqual(self.cursor.fetchall(), [(1,)])
+        self.cursor.execute("SELECT id FROM db.v_tz")
+        self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+    def test_ctas_with_leading_cte(self):
+        self.cursor.execute("CREATE TABLE db.nums (id INT)")
+        self.cursor.execute("INSERT INTO db.nums VALUES (1), (2)")
+        self.cursor.execute("WITH c AS (SELECT id FROM db.nums) CREATE TABLE db.ctas_w AS SELECT * FROM c")
+        self.cursor.execute("SELECT id FROM db.ctas_w ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+
+    def test_alter_table_add_if_not_exists_does_not_suppress_independent_alter_move(self):
+        self.cursor.execute("CREATE TABLE db.alt_move (a INT, b INT, c INT)")
+        self.cursor.execute("ALTER TABLE db.alt_move ADD COLUMN IF NOT EXISTS b INT, ALTER COLUMN b FIRST")
+        self.assertEqual(
+            [f.name for f in self.catalog.load_table("db.alt_move").schema().fields],
+            ["b", "a", "c"],
+        )
+
+    def test_alter_table_rename_then_move_in_single_statement(self):
+        self.cursor.execute("CREATE TABLE db.alt_rn (a INT, b INT, c INT)")
+        self.cursor.execute("ALTER TABLE db.alt_rn RENAME COLUMN a TO a2, ALTER COLUMN a2 FIRST")
+        self.assertEqual(
+            [f.name for f in self.catalog.load_table("db.alt_rn").schema().fields],
+            ["a2", "b", "c"],
+        )
+
+    def test_create_or_replace_table_clears_removed_properties_and_comment(self):
+        self.cursor.execute("CREATE TABLE db.rep_props (id INT) COMMENT 'old_comment' TBLPROPERTIES ('owner'='alice')")
+        self.cursor.execute("CREATE OR REPLACE TABLE db.rep_props (id INT)")
+        props = self.catalog.load_table("db.rep_props").properties
+        self.assertNotIn("comment", props)
+        self.assertNotIn("owner", props)
+
+    def test_alter_table_move_after_column_then_drop_that_column(self):
+        self.cursor.execute("CREATE TABLE db.alt_mv_drop (a INT, b INT, c INT)")
+        self.cursor.execute("ALTER TABLE db.alt_mv_drop ALTER COLUMN c AFTER a, DROP COLUMN a")
+        self.assertEqual(
+            [f.name for f in self.catalog.load_table("db.alt_mv_drop").schema().fields],
+            ["c", "b"],
+        )
+
+    def test_create_or_replace_failed_ctas_preserves_existing_properties(self):
+        self.cursor.execute(
+            "CREATE TABLE db.rep_fail (id INT NOT NULL) COMMENT 'keep_doc' TBLPROPERTIES ('owner'='alice')"
+        )
+        self.cursor.execute("INSERT INTO db.rep_fail VALUES (1)")
+        with self.assertRaises(Exception):
+            self.cursor.execute("CREATE OR REPLACE TABLE db.rep_fail (id INT NOT NULL) AS SELECT CAST(NULL AS INT) AS id")
+        props = self.catalog.load_table("db.rep_fail").properties
+        self.assertEqual(props.get("comment"), "keep_doc")
+        self.assertEqual(props.get("owner"), "alice")
+        self.cursor.execute("SELECT id FROM db.rep_fail")
+        self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+    def test_replace_table_via_staging_rename_fallback_partitioned_and_unpartitioned(self):
+        self.cursor.execute("CREATE TABLE db.stg_fb (id INT, p STRING) PARTITIONED BY (p)")
+        self.cursor.execute("INSERT INTO db.stg_fb VALUES (1, 'a')")
+        with patch.object(self.catalog, "rename_table", side_effect=NotImplementedError("no rename")):
+            self.cursor.execute(
+                "CREATE OR REPLACE TABLE db.stg_fb (id INT, p STRING, extra STRING) "
+                "PARTITIONED BY (p) AS SELECT id, p, 'x' FROM db.stg_fb"
+            )
+            self.cursor.execute("SELECT id, p, extra FROM db.stg_fb")
+            self.assertEqual(self.cursor.fetchall(), [(1, "a", "x")])
+
+            self.cursor.execute(
+                "CREATE OR REPLACE TABLE db.stg_fb (id INT, p STRING) AS SELECT id, p FROM db.stg_fb"
+            )
+            self.cursor.execute("SELECT id, p FROM db.stg_fb")
+            self.assertEqual(self.cursor.fetchall(), [(1, "a")])
+
+    def test_alter_table_change_column_nested_struct_executes_via_cursor(self):
+        self.cursor.execute("CREATE TABLE db.alt_ch_nested (id INT, s STRUCT<a: INT, b: STRING>)")
+        self.cursor.execute("ALTER TABLE db.alt_ch_nested CHANGE COLUMN s.a a_new BIGINT AFTER s.b")
+        s_field = self.catalog.load_table("db.alt_ch_nested").schema().find_field("s")
+        self.assertEqual(
+            [(f.name, str(f.field_type)) for f in s_field.field_type.fields],
+            [("b", "string"), ("a_new", "long")],
+        )
+
+    def test_alter_table_multi_action_add_then_mutate_and_rename_then_readd(self):
+        self.cursor.execute("CREATE TABLE db.alt_ra (id INT, a INT)")
+        self.cursor.execute("ALTER TABLE db.alt_ra RENAME COLUMN a TO b, ADD COLUMN a STRING")
+        self.assertEqual(
+            [(f.name, str(f.field_type)) for f in self.catalog.load_table("db.alt_ra").schema().fields],
+            [("id", "int"), ("b", "int"), ("a", "string")],
+        )
+
+        self.cursor.execute("CREATE TABLE db.alt_ar (id INT)")
+        self.cursor.execute("ALTER TABLE db.alt_ar ADD COLUMN b INT, RENAME COLUMN b TO c")
+        self.assertEqual(
+            [f.name for f in self.catalog.load_table("db.alt_ar").schema().fields],
+            ["id", "c"],
+        )
+
+        self.cursor.execute("CREATE TABLE db.alt_ac (id INT)")
+        self.cursor.execute("ALTER TABLE db.alt_ac ADD COLUMN b INT, ALTER COLUMN b COMMENT 'added_doc'")
+        b_field = self.catalog.load_table("db.alt_ac").schema().find_field("b")
+        self.assertEqual(b_field.doc, "added_doc")
+
+        self.cursor.execute("CREATE TABLE db.alt_ad (id INT)")
+        self.cursor.execute("ALTER TABLE db.alt_ad ADD COLUMN b INT, DROP COLUMN b")
+        self.assertEqual(
+            [f.name for f in self.catalog.load_table("db.alt_ad").schema().fields],
+            ["id"],
+        )
+
+    def test_alter_table_unset_tblproperties_if_exists_ignores_missing_keys(self):
+        self.cursor.execute("CREATE TABLE db.alt_unset_ie (id INT) TBLPROPERTIES ('k1'='1', 'k2'='2')")
+        self.cursor.execute("ALTER TABLE db.alt_unset_ie UNSET TBLPROPERTIES IF EXISTS ('missing_key', 'k2')")
+        props = self.catalog.load_table("db.alt_unset_ie").properties
+        self.assertNotIn("k2", props)
+        self.assertEqual(props.get("k1"), "1")
+
+    def test_create_or_replace_in_transaction_rollback_preserves_properties(self):
+        self.cursor.execute("CREATE TABLE db.rep_txn_props (id INT, v STRING) TBLPROPERTIES ('k1'='v1')")
+        self.cursor.execute("INSERT INTO db.rep_txn_props VALUES (1, 'orig')")
+        self.cursor.begin()
+        self.cursor.execute(
+            "CREATE OR REPLACE TABLE db.rep_txn_props (id INT, v STRING) TBLPROPERTIES ('k2'='v2') AS SELECT 2, 'new'"
+        )
+        self.cursor.rollback()
+        self.cursor.execute("SELECT id, v FROM db.rep_txn_props")
+        self.assertEqual(self.cursor.fetchall(), [(1, "orig")])
+        props = self.catalog.load_table("db.rep_txn_props").properties
+        self.assertEqual(props.get("k1"), "v1")
+        self.assertNotIn("k2", props)
+
+    def test_three_part_default_catalog_prefix_and_ddl_replace_rollback(self):
+        self.cursor.execute("CREATE TABLE default.db.cat3 (id INT, v STRING) TBLPROPERTIES ('k1'='v1')")
+        self.cursor.execute("INSERT INTO default.db.cat3 VALUES (1, 'one')")
+        self.cursor.execute("SELECT id, v FROM default.db.cat3")
+        self.assertEqual(self.cursor.fetchall(), [(1, "one")])
+
+        self.cursor.begin()
+        self.cursor.execute("CREATE OR REPLACE TABLE default.db.cat3 (id INT, v STRING) TBLPROPERTIES ('k2'='v2')")
+        self.cursor.rollback()
+        self.cursor.execute("SELECT id, v FROM default.db.cat3")
+        self.assertEqual(self.cursor.fetchall(), [(1, "one")])
+        props = self.catalog.load_table("db.cat3").properties
+        self.assertEqual(props.get("k1"), "v1")
+        self.assertNotIn("k2", props)
+        self.cursor.execute("DROP TABLE default.db.cat3")
+
+
+if __name__ == "__main__":
+    unittest.main()

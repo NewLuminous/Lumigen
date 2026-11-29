@@ -1,0 +1,1113 @@
+from __future__ import annotations
+from dataclasses import dataclass, field
+import logging
+import typing as t
+import uuid
+import pyarrow as pa
+from sqlglot import exp, parse_one
+from sqlglot.dialects.dialect import Dialects
+from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError, NoSuchViewError
+from pyiceberg.io.pyarrow import _pyarrow_to_schema_without_ids
+from pyiceberg.schema import Schema, assign_fresh_schema_ids
+from pyiceberg.table import ALWAYS_TRUE
+from pyiceberg.types import IcebergType, ListType, MapType, NestedField, StructType
+from pyiceberg.view.metadata import SQLViewRepresentation, ViewRepresentation, ViewVersion
+
+if t.TYPE_CHECKING:
+    from duckdb import DuckDBPyConnection
+    from pandas import DataFrame
+    from pyiceberg.catalog import Catalog
+    from pyiceberg.partitioning import PartitionSpec
+    from pyiceberg.table import Table as PyIcebergTable
+    from sqlglot import DialectType
+    from engines.iceberg.query import DuckDBQueryEngine
+    from engines.iceberg.transaction import WAPTransactionManager
+
+from engines.iceberg.arrow import (
+    align_arrow_table_to_schema,
+    build_aligned_record_batch_reader,
+    normalize_arrow_schema_for_iceberg,
+    validate_arrow_schema,
+)
+from engines.iceberg.parser import (
+    AddColumnAction,
+    CreateTableMetadata,
+    DeleteColumnAction,
+    IcebergSQLParser,
+    MoveColumnAction,
+    RenameColumnAction,
+    UpdateColumnAction,
+)
+from engines.iceberg.transaction import DMLOperation, StagedOperation
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class CreateTableResult:
+    """Outcome of executing a CREATE TABLE / CTAS statement."""
+    reader: t.Optional[pa.RecordBatchReader] = None
+    pa_table: t.Optional[pa.Table] = None
+    already_populated: bool = False
+    rowcount: int = -1
+    created_new_table: t.Optional[str] = None
+    props_sync_table: t.Optional[str] = None
+    props_to_set: t.Dict[str, str] = field(default_factory=dict)
+    props_to_remove: t.List[str] = field(default_factory=list)
+
+
+def _iceberg_types_match(t1: IcebergType, t2: IcebergType) -> bool:
+    if type(t1) is not type(t2):
+        return False
+    if isinstance(t1, StructType):
+        t2_struct = t.cast(StructType, t2)
+        if len(t1.fields) != len(t2_struct.fields):
+            return False
+        return all(_nested_fields_match(f1, f2) for f1, f2 in zip(t1.fields, t2_struct.fields))
+    if isinstance(t1, ListType):
+        t2_list = t.cast(ListType, t2)
+        return (
+            t1.element_required == t2_list.element_required
+            and _iceberg_types_match(t1.element_type, t2_list.element_type)
+        )
+    if isinstance(t1, MapType):
+        t2_map = t.cast(MapType, t2)
+        return (
+            t1.value_required == t2_map.value_required
+            and _iceberg_types_match(t1.key_type, t2_map.key_type)
+            and _iceberg_types_match(t1.value_type, t2_map.value_type)
+        )
+    return t1 == t2
+
+
+def _nested_fields_match(f1: NestedField, f2: NestedField) -> bool:
+    return (
+        f1.name == f2.name
+        and f1.required == f2.required
+        and (f1.doc or None) == (f2.doc or None)
+        and f1.initial_default == f2.initial_default
+        and f1.write_default == f2.write_default
+        and _iceberg_types_match(f1.field_type, f2.field_type)
+    )
+
+
+def _normalize_spec_fields(schema: Schema, spec: PartitionSpec) -> t.List[t.Tuple[t.Optional[str], t.Any, str]]:
+    return [
+        (schema.find_column_name(pf.source_id), pf.transform, pf.name)
+        for pf in spec.fields
+    ]
+
+
+def _table_metadata_matches(existing_tbl: PyIcebergTable, create_meta: CreateTableMetadata) -> bool:
+    existing_schema = existing_tbl.schema()
+    requested_schema = create_meta.schema
+    if len(existing_schema.fields) != len(requested_schema.fields):
+        return False
+    if not all(_nested_fields_match(f1, f2) for f1, f2 in zip(existing_schema.fields, requested_schema.fields)):
+        return False
+
+    existing_pks = {existing_schema.find_column_name(fid) for fid in existing_schema.identifier_field_ids}
+    requested_pks = {requested_schema.find_column_name(fid) for fid in requested_schema.identifier_field_ids}
+    if existing_pks != requested_pks:
+        return False
+
+    if _normalize_spec_fields(existing_schema, existing_tbl.spec()) != _normalize_spec_fields(
+        requested_schema, create_meta.partition_spec
+    ):
+        return False
+
+    if create_meta.location is not None and existing_tbl.location().rstrip("/") != create_meta.location.rstrip("/"):
+        return False
+
+    requested_props = {str(k): str(v) for k, v in (create_meta.properties or {}).items()}
+    req_fv = requested_props.get("format-version")
+    if req_fv is not None and str(existing_tbl.metadata.format_version) != req_fv:
+        return False
+    return True
+
+
+def _compute_property_diff(
+    existing_tbl: PyIcebergTable, create_meta: CreateTableMetadata
+) -> t.Tuple[t.Dict[str, str], t.List[str]]:
+    existing_props = {str(k): str(v) for k, v in existing_tbl.properties.items()}
+    requested_props = {str(k): str(v) for k, v in (create_meta.properties or {}).items()}
+    existing_props.pop("format-version", None)
+    requested_props.pop("format-version", None)
+    to_set = {k: v for k, v in requested_props.items() if existing_props.get(k) != v}
+    to_remove = [k for k in existing_props if k not in requested_props]
+    return to_set, to_remove
+
+
+def _collect_schema_paths(schema: Schema) -> t.Set[t.Tuple[str, ...]]:
+    paths: t.Set[t.Tuple[str, ...]] = set()
+
+    def _walk(fields: t.Sequence[NestedField], prefix: t.Tuple[str, ...]) -> None:
+        for f in fields:
+            cur = (*prefix, f.name.lower())
+            paths.add(cur)
+            if isinstance(f.field_type, StructType):
+                _walk(f.field_type.fields, cur)
+
+    _walk(schema.fields, ())
+    return paths
+
+
+def _norm_col_path(path: t.Union[str, t.Tuple[str, ...]]) -> t.Tuple[str, ...]:
+    return tuple(p.lower() for p in path) if isinstance(path, tuple) else (path.lower(),)
+
+
+def _referenced_norm_paths(action: t.Any) -> t.List[t.Tuple[str, ...]]:
+    if isinstance(action, RenameColumnAction):
+        return [_norm_col_path(action.from_path)]
+    if isinstance(action, MoveColumnAction):
+        paths = [_norm_col_path(action.path)]
+        if action.after_path is not None:
+            paths.append(_norm_col_path(action.after_path))
+        return paths
+    if hasattr(action, "path"):
+        return [_norm_col_path(action.path)]
+    return []
+
+
+def _paths_overlap(a: t.Tuple[str, ...], b: t.Tuple[str, ...]) -> bool:
+    return a[: len(b)] == b or b[: len(a)] == a
+
+
+def _filter_conditional_alter_actions(
+    actions: t.List[t.Any],
+    schema: Schema,
+) -> t.List[t.Any]:
+    """Filters IF NOT EXISTS / IF EXISTS column actions against live schema state."""
+    if not any(
+        (isinstance(a, AddColumnAction) and a.if_not_exists)
+        or (isinstance(a, DeleteColumnAction) and a.if_exists)
+        for a in actions
+    ):
+        return list(actions)
+
+    known_paths = _collect_schema_paths(schema)
+    filtered: t.List[t.Any] = []
+    skipped_add_path: t.Optional[t.Tuple[str, ...]] = None
+
+    def _add_struct_paths(st: StructType, prefix: t.Tuple[str, ...]) -> None:
+        for sf in st.fields:
+            sp = (*prefix, sf.name.lower())
+            known_paths.add(sp)
+            if isinstance(sf.field_type, StructType):
+                _add_struct_paths(sf.field_type, sp)
+
+    for action in actions:
+        if isinstance(action, AddColumnAction):
+            np = _norm_col_path(action.path)
+            if action.if_not_exists and np in known_paths:
+                skipped_add_path = np
+                continue
+            skipped_add_path = None
+            known_paths.add(np)
+            if isinstance(action.field_type, StructType):
+                _add_struct_paths(action.field_type, np)
+            filtered.append(action)
+        elif isinstance(action, MoveColumnAction):
+            if (
+                action.from_add_column
+                and skipped_add_path is not None
+                and _norm_col_path(action.path) == skipped_add_path
+            ):
+                skipped_add_path = None
+                continue
+            skipped_add_path = None
+            filtered.append(action)
+        elif isinstance(action, DeleteColumnAction):
+            skipped_add_path = None
+            np = _norm_col_path(action.path)
+            if action.if_exists and np not in known_paths:
+                continue
+            known_paths = {p for p in known_paths if p[: len(np)] != np}
+            filtered.append(action)
+        elif isinstance(action, RenameColumnAction):
+            skipped_add_path = None
+            fp = _norm_col_path(action.from_path)
+            tp = (*fp[:-1], action.to_name.lower())
+            known_paths = {
+                (*tp, *p[len(fp) :]) if p[: len(fp)] == fp else p
+                for p in known_paths
+            }
+            filtered.append(action)
+        else:
+            skipped_add_path = None
+            filtered.append(action)
+
+    return filtered
+
+
+def _split_alter_action_batches(actions: t.List[t.Any]) -> t.List[t.List[t.Any]]:
+    """Splits ALTER schema actions into sequential `update_schema` commits when paths depend on prior edits."""
+    action_batches: t.List[t.List[t.Any]] = [[]]
+    renamed_targets: t.Set[t.Tuple[str, ...]] = set()
+    renamed_sources: t.Set[t.Tuple[str, ...]] = set()
+    moved_paths: t.Set[t.Tuple[str, ...]] = set()
+    added_paths: t.Set[t.Tuple[str, ...]] = set()
+
+    for action in actions:
+        refs = _referenced_norm_paths(action)
+        need_split = bool(
+            renamed_targets
+            and any(_paths_overlap(np, rt) for np in refs for rt in renamed_targets)
+        )
+        if (
+            not need_split
+            and moved_paths
+            and isinstance(action, (DeleteColumnAction, RenameColumnAction))
+            and any(_paths_overlap(np, mp) for np in refs for mp in moved_paths)
+        ):
+            need_split = True
+        if (
+            not need_split
+            and renamed_sources
+            and isinstance(action, AddColumnAction)
+            and any(_paths_overlap(np, rs) for np in refs for rs in renamed_sources)
+        ):
+            need_split = True
+        if not need_split and added_paths:
+            if isinstance(action, (RenameColumnAction, UpdateColumnAction, DeleteColumnAction)) or (
+                isinstance(action, MoveColumnAction) and not action.from_add_column
+            ):
+                if any(_paths_overlap(np, ap) for np in refs for ap in added_paths):
+                    need_split = True
+            elif isinstance(action, AddColumnAction):
+                if any(np != ap and np[: len(ap)] == ap for np in refs for ap in added_paths):
+                    need_split = True
+
+        if need_split:
+            action_batches.append([])
+            renamed_targets.clear()
+            renamed_sources.clear()
+            moved_paths.clear()
+            added_paths.clear()
+
+        action_batches[-1].append(action)
+        if isinstance(action, RenameColumnAction):
+            fp = _norm_col_path(action.from_path)
+            renamed_sources.add(fp)
+            renamed_targets.add((*fp[:-1], action.to_name.lower()))
+        elif isinstance(action, AddColumnAction):
+            added_paths.add(_norm_col_path(action.path))
+        elif isinstance(action, MoveColumnAction):
+            moved_paths.add(_norm_col_path(action.path))
+            if action.after_path is not None:
+                moved_paths.add(_norm_col_path(action.after_path))
+
+    return action_batches
+
+
+class DDLExecutor:
+    """Executes Iceberg DDL & metadata commands (CREATE, DROP, ALTER, DESCRIBE, SHOW)."""
+
+    def __init__(
+        self,
+        catalog: Catalog,
+        query_engine: DuckDBQueryEngine,
+        txn: WAPTransactionManager,
+        dialect: DialectType,
+        lowercase_identifiers: bool = False,
+        batch_size: int = 8192,
+    ):
+        self._catalog = catalog
+        self._query = query_engine
+        self._txn = txn
+        self.dialect = dialect
+        self._lowercase_identifiers = lowercase_identifiers
+        self._batch_size = batch_size
+
+    def qualify_identifier(self, name: str) -> str:
+        name = self._query.strip_catalog_prefix(name)
+        if "." not in name and self._query.default_namespace:
+            return f"{self._query.default_namespace}.{name}"
+        return name
+
+    def drop_temp_table(self, table_name: str, label: str = "temporary table") -> None:
+        try:
+            try:
+                self._catalog.purge_table(table_name)
+            except (NotImplementedError, AttributeError):
+                self._catalog.drop_table(table_name)
+        except Exception as drop_err:
+            logger.warning(f"Failed to clean up {label} '{table_name}': {drop_err}")
+
+    def execute_create_database(self, query: str) -> None:
+        create_meta = IcebergSQLParser.parse_create_database(
+            query, self.dialect, lowercase=self._lowercase_identifiers
+        )
+        if create_meta.if_not_exists:
+            self._catalog.create_namespace_if_not_exists(
+                create_meta.namespace, properties=create_meta.properties
+            )
+        else:
+            self._catalog.create_namespace(
+                create_meta.namespace, properties=create_meta.properties
+            )
+
+    def _populate_table_from_source(
+        self,
+        target_tbl: PyIcebergTable,
+        target_name: str,
+        *,
+        is_positional: bool,
+        reader: t.Optional[pa.RecordBatchReader] = None,
+        pa_table: t.Optional[pa.Table] = None,
+    ) -> int:
+        iceberg_schema = target_tbl.schema()
+        arrow_schema = iceberg_schema.as_arrow()
+        rows_written = 0
+        if reader is not None:
+            try:
+                validate_arrow_schema(
+                    target_tbl,
+                    target_name,
+                    reader.schema,
+                    is_positional_insert=is_positional,
+                )
+                if target_tbl.spec().is_unpartitioned():
+                    rows_counter = [0]
+
+                    def _prep(b: pa.RecordBatch) -> pa.Table:
+                        aligned = align_arrow_table_to_schema(
+                            pa.Table.from_batches([b]),
+                            target_tbl,
+                            is_positional_insert=is_positional,
+                            arrow_schema=arrow_schema,
+                            iceberg_schema=iceberg_schema,
+                        )
+                        rows_counter[0] += aligned.num_rows
+                        return aligned
+
+                    first_aligned, stream_reader = build_aligned_record_batch_reader(reader, _prep)
+                    if first_aligned is not None and stream_reader is not None:
+                        target_tbl.append(stream_reader)
+                    rows_written = rows_counter[0]
+                else:
+                    chunks: t.List[pa.Table] = []
+                    for batch in reader:
+                        if batch.num_rows == 0:
+                            continue
+                        aligned = align_arrow_table_to_schema(
+                            pa.Table.from_batches([batch]),
+                            target_tbl,
+                            is_positional_insert=is_positional,
+                            arrow_schema=arrow_schema,
+                            iceberg_schema=iceberg_schema,
+                        )
+                        if aligned.num_rows > 0:
+                            chunks.append(aligned)
+                    if chunks:
+                        full_tbl = chunks[0] if len(chunks) == 1 else pa.concat_tables(chunks)
+                        target_tbl.append(full_tbl)
+                        rows_written = full_tbl.num_rows
+            finally:
+                self._query.clear_registered_tables()
+        elif pa_table is not None:
+            validate_arrow_schema(
+                target_tbl,
+                target_name,
+                pa_table,
+                is_positional_insert=is_positional,
+            )
+            aligned = align_arrow_table_to_schema(
+                pa_table,
+                target_tbl,
+                is_positional_insert=is_positional,
+                arrow_schema=arrow_schema,
+                iceberg_schema=iceberg_schema,
+            )
+            if aligned.num_rows > 0:
+                target_tbl.append(aligned)
+            rows_written = aligned.num_rows
+        return rows_written
+
+    def _replace_table_via_staging(
+        self,
+        create_meta: CreateTableMetadata,
+        namespace_tuple: t.Any,
+        *,
+        is_ctas: bool,
+        is_positional: bool,
+        reader: t.Optional[pa.RecordBatchReader],
+        pa_table: t.Optional[pa.Table],
+    ) -> int:
+        ns_prefix = f"{self._catalog.namespace_to_string(namespace_tuple)}." if namespace_tuple else ""
+        staging_name = f"{ns_prefix}__iceberg_stage_{uuid.uuid4().hex}"
+        staging_tbl = self._catalog.create_table(
+            staging_name,
+            create_meta.schema,
+            location=create_meta.location,
+            partition_spec=create_meta.partition_spec,
+            properties=create_meta.properties,
+        )
+        rows_written = -1
+        try:
+            if is_ctas:
+                rows_written = self._populate_table_from_source(
+                    staging_tbl,
+                    staging_name,
+                    is_positional=is_positional,
+                    reader=reader,
+                    pa_table=pa_table,
+                )
+        except Exception:
+            self.drop_temp_table(staging_name, "staging table")
+            raise
+
+        backup_name = f"{ns_prefix}__iceberg_backup_{uuid.uuid4().hex}"
+        try:
+            self._catalog.rename_table(create_meta.table_name, backup_name)
+        except NotImplementedError:
+            try:
+                self._catalog.drop_table(create_meta.table_name)
+                new_tbl = self._catalog.create_table(
+                    create_meta.table_name,
+                    create_meta.schema,
+                    location=create_meta.location,
+                    partition_spec=create_meta.partition_spec,
+                    properties=create_meta.properties,
+                )
+                if is_ctas and staging_tbl.current_snapshot() is not None:
+                    scan = staging_tbl.scan()
+                    if create_meta.partition_spec.is_unpartitioned():
+                        new_tbl.append(scan.to_arrow_batch_reader())
+                    else:
+                        staged_data = scan.to_arrow()
+                        if staged_data.num_rows > 0:
+                            new_tbl.append(staged_data)
+            finally:
+                self.drop_temp_table(staging_name, "temporary staging table")
+        except Exception:
+            self.drop_temp_table(staging_name, "staging table")
+            raise
+        else:
+            try:
+                self._catalog.rename_table(staging_name, create_meta.table_name)
+            except Exception:
+                try:
+                    self._catalog.rename_table(backup_name, create_meta.table_name)
+                except Exception as restore_err:
+                    logger.error(
+                        f"CRITICAL: Failed to restore backup '{backup_name}' to '{create_meta.table_name}': {restore_err}"
+                    )
+                self.drop_temp_table(staging_name, "staging table")
+                raise
+            self.drop_temp_table(backup_name, "backup table")
+        return rows_written
+
+    def _replace_table_same_location(
+        self,
+        create_meta: CreateTableMetadata,
+        *,
+        is_ctas: bool,
+        is_positional: bool,
+        reader: t.Optional[pa.RecordBatchReader],
+        pa_table: t.Optional[pa.Table],
+    ) -> int:
+        # Explicit identical location cannot coexist with staging table; validate & align BEFORE drop
+        target_arrow_schema = create_meta.schema.as_arrow()
+        materialized_data: t.Optional[pa.Table] = None
+        if is_ctas:
+            raw_data: t.Optional[pa.Table] = None
+            if reader is not None:
+                try:
+                    validate_arrow_schema(
+                        create_meta.schema,
+                        create_meta.table_name,
+                        reader.schema,
+                        is_positional_insert=is_positional,
+                    )
+                    chunks = [
+                        pa.Table.from_batches([batch])
+                        for batch in reader
+                        if batch.num_rows > 0
+                    ]
+                    raw_data = (
+                        chunks[0]
+                        if len(chunks) == 1
+                        else (pa.concat_tables(chunks) if chunks else pa.Table.from_pylist([], schema=target_arrow_schema))
+                    )
+                finally:
+                    self._query.clear_registered_tables()
+            elif pa_table is not None:
+                validate_arrow_schema(
+                    create_meta.schema,
+                    create_meta.table_name,
+                    pa_table,
+                    is_positional_insert=is_positional,
+                )
+                raw_data = pa_table
+
+            if raw_data is not None:
+                materialized_data = align_arrow_table_to_schema(
+                    raw_data,
+                    None,
+                    is_positional_insert=is_positional,
+                    arrow_schema=target_arrow_schema,
+                    iceberg_schema=create_meta.schema,
+                )
+
+        self._catalog.drop_table(create_meta.table_name)
+        new_tbl = self._catalog.create_table(
+            create_meta.table_name,
+            create_meta.schema,
+            location=create_meta.location,
+            partition_spec=create_meta.partition_spec,
+            properties=create_meta.properties,
+        )
+        if materialized_data is not None and materialized_data.num_rows > 0:
+            new_tbl.append(materialized_data)
+            return materialized_data.num_rows
+        return 0 if is_ctas else -1
+
+    def execute_create_table(
+        self,
+        create_exp: exp.Create,
+        *,
+        is_ctas: bool,
+        df: t.Optional[DataFrame] = None,
+    ) -> CreateTableResult:
+        reader: t.Optional[pa.RecordBatchReader] = None
+        pa_table: t.Optional[pa.Table] = None
+        inferred_schema = None
+
+        if is_ctas:
+            pa_schema = None
+            if isinstance(create_exp.expression, (exp.Query, exp.Values)):
+                query_src = (
+                    exp.select("*").from_(exp.Subquery(this=create_exp.expression.copy()))
+                    if isinstance(create_exp.expression, exp.Values)
+                    else create_exp.expression.copy()
+                )
+                IcebergSQLParser.propagate_create_with(query_src, create_exp)
+                rel = self._query.build_select_relation(query_src)
+                if create_exp.args.get("replace"):
+                    target_name = self.qualify_identifier(
+                        IcebergSQLParser.extract_table_name(create_exp, self.dialect, lowercase=self._lowercase_identifiers)
+                    )
+                    if self._query.has_cached_table(target_name):
+                        # Materialize before replacing target (works even for views referencing target)
+                        materialized = rel.to_arrow_table()
+                        reader = pa.RecordBatchReader.from_batches(
+                            materialized.schema, materialized.to_batches(max_chunksize=self._batch_size)
+                        )
+                    else:
+                        reader = rel.to_arrow_reader(self._batch_size)
+                else:
+                    reader = rel.to_arrow_reader(self._batch_size)
+                pa_schema = reader.schema
+            elif df is not None:
+                pa_table = pa.Table.from_pandas(df, preserve_index=False)
+                pa_schema = pa_table.schema
+
+            if pa_schema and not isinstance(create_exp.this, exp.Schema):
+                raw_schema = _pyarrow_to_schema_without_ids(normalize_arrow_schema_for_iceberg(pa_schema))
+                inferred_schema = assign_fresh_schema_ids(raw_schema)
+
+        create_meta = IcebergSQLParser.parse_create_table(
+            create_exp, self.dialect, inferred_schema=inferred_schema, lowercase=self._lowercase_identifiers
+        )
+        create_meta.table_name = self.qualify_identifier(create_meta.table_name)
+        namespace_tuple = self._catalog.namespace_from(create_meta.table_name)
+        if namespace_tuple and not self._catalog.namespace_exists(namespace_tuple):
+            namespace_str = self._catalog.namespace_to_string(namespace_tuple)
+            raise NoSuchNamespaceError(
+                f"Cannot create table '{create_meta.table_name}'. "
+                f"Namespace '{namespace_str}' does not exist."
+            )
+
+        # CREATE OR REPLACE TABLE
+        if create_exp.args.get("replace"):
+            existing_tbl: t.Optional[PyIcebergTable] = None
+            try:
+                existing_tbl = self._query.load_table(create_meta.table_name)
+            except NoSuchTableError:
+                existing_tbl = None
+
+            if existing_tbl is not None:
+                canonical_old_id = self._query.canonical_table_id(existing_tbl)
+                if _table_metadata_matches(existing_tbl, create_meta):
+                    # Preserve Table UUID & snapshot history via in-place overwrite/truncate and property sync
+                    to_set, to_remove = _compute_property_diff(existing_tbl, create_meta)
+                    if is_ctas:
+                        return CreateTableResult(
+                            reader=reader,
+                            pa_table=pa_table,
+                            already_populated=False,
+                            props_sync_table=canonical_old_id if (to_set or to_remove) else None,
+                            props_to_set=to_set,
+                            props_to_remove=to_remove,
+                        )
+                    if self._txn.is_active:
+                        self._txn.ensure_table(canonical_old_id, existing_tbl)
+                        if to_set or to_remove:
+                            self._txn.stage_property_updates(canonical_old_id, to_set, to_remove)
+                        self._txn.stage(canonical_old_id, StagedOperation(action=DMLOperation.TRUNCATE, table=canonical_old_id))
+                    else:
+                        has_snap = existing_tbl.current_snapshot() is not None
+                        if to_set or to_remove or has_snap:
+                            with existing_tbl.transaction() as txn:
+                                if to_set:
+                                    txn.set_properties(to_set)
+                                if to_remove:
+                                    txn.remove_properties(*to_remove)
+                                if has_snap:
+                                    txn.delete(delete_filter=ALWAYS_TRUE)
+                            self._query.evict_table_cache(create_meta.table_name)
+                    return CreateTableResult(already_populated=True, rowcount=-1)
+
+                is_positional = isinstance(create_exp.expression, (exp.Query, exp.Values))
+                same_explicit_location = (
+                    create_meta.location is not None
+                    and create_meta.location.rstrip("/") == existing_tbl.location().rstrip("/")
+                )
+                if not same_explicit_location:
+                    replaced_rows = self._replace_table_via_staging(
+                        create_meta,
+                        namespace_tuple,
+                        is_ctas=is_ctas,
+                        is_positional=is_positional,
+                        reader=reader,
+                        pa_table=pa_table,
+                    )
+                else:
+                    replaced_rows = self._replace_table_same_location(
+                        create_meta,
+                        is_ctas=is_ctas,
+                        is_positional=is_positional,
+                        reader=reader,
+                        pa_table=pa_table,
+                    )
+
+                self._txn.drop_table_state(canonical_old_id)
+                self._query.evict_table_cache(create_meta.table_name)
+                return CreateTableResult(already_populated=True, rowcount=replaced_rows)
+
+        if is_ctas:
+            is_positional = isinstance(create_exp.expression, (exp.Query, exp.Values))
+            if reader is not None:
+                validate_arrow_schema(
+                    create_meta.schema,
+                    create_meta.table_name,
+                    reader.schema,
+                    is_positional_insert=is_positional,
+                )
+            elif pa_table is not None:
+                validate_arrow_schema(
+                    create_meta.schema,
+                    create_meta.table_name,
+                    pa_table,
+                    is_positional_insert=is_positional,
+                )
+
+        if create_meta.if_not_exists:
+            self._catalog.create_table_if_not_exists(
+                create_meta.table_name,
+                create_meta.schema,
+                location=create_meta.location,
+                partition_spec=create_meta.partition_spec,
+                properties=create_meta.properties,
+            )
+        else:
+            self._catalog.create_table(
+                create_meta.table_name,
+                create_meta.schema,
+                location=create_meta.location,
+                partition_spec=create_meta.partition_spec,
+                properties=create_meta.properties,
+            )
+        self._query.evict_table_cache(create_meta.table_name)
+        return CreateTableResult(
+            reader=reader,
+            pa_table=pa_table,
+            already_populated=False,
+            created_new_table=create_meta.table_name if is_ctas else None,
+        )
+
+    def execute_create_view(self, create_exp: exp.Create) -> None:
+        if not isinstance(create_exp.expression, exp.Query):
+            raise ValueError("CREATE VIEW requires a SELECT query.")
+
+        view_name = self.qualify_identifier(
+            IcebergSQLParser.extract_table_name(create_exp, self.dialect, lowercase=self._lowercase_identifiers)
+        )
+        if_not_exists = bool(create_exp.args.get("exists"))
+        replace = bool(create_exp.args.get("replace"))
+
+        if if_not_exists and not replace:
+            try:
+                if self._catalog.view_exists(view_name):
+                    return
+            except (NoSuchNamespaceError, ValueError):
+                pass
+
+        # Support optional header aliases & comments: CREATE VIEW db.v (col_a COMMENT '...', col_b) AS SELECT ...
+        view_query = create_exp.expression.copy()
+        col_comments: t.Dict[str, str] = {}
+        if isinstance(create_exp.this, exp.Schema) and create_exp.this.expressions:
+            col_aliases: t.List[exp.Identifier] = []
+            for col_node in create_exp.this.expressions:
+                if isinstance(col_node, (exp.ColumnDef, exp.Identifier, exp.Column)):
+                    col_aliases.append(exp.Identifier(this=col_node.name, quoted=True))
+                    if isinstance(col_node, exp.ColumnDef):
+                        for constr in col_node.constraints:
+                            if isinstance(constr.kind, exp.CommentColumnConstraint):
+                                col_comments[col_node.name] = IcebergSQLParser.extract_property_str(constr.kind.this)
+            if col_aliases:
+                view_query = exp.select(*[exp.column(c.name, quoted=True) for c in col_aliases]).from_(
+                    exp.Subquery(
+                        this=view_query,
+                        alias=exp.TableAlias(this=exp.Identifier(this="_v", quoted=False), columns=col_aliases),
+                    )
+                )
+
+        IcebergSQLParser.propagate_create_with(view_query, create_exp)
+
+        try:
+            pa_schema = self._query.build_select_relation(view_query, schema_only=True).to_arrow_reader(1).schema
+        finally:
+            self._query.clear_registered_tables()
+
+        raw_schema = _pyarrow_to_schema_without_ids(normalize_arrow_schema_for_iceberg(pa_schema))
+        view_schema = assign_fresh_schema_ids(raw_schema)
+        if col_comments:
+            view_schema = Schema(*[
+                NestedField(
+                    field_id=f.field_id,
+                    name=f.name,
+                    field_type=f.field_type,
+                    required=f.required,
+                    doc=col_comments.get(f.name, f.doc),
+                )
+                for f in view_schema.fields
+            ])
+
+        namespace_tuple = self._catalog.namespace_from(view_name)
+        if namespace_tuple and not self._catalog.namespace_exists(namespace_tuple):
+            raise NoSuchNamespaceError(
+                f"Cannot create view '{view_name}'. Namespace '{self._catalog.namespace_to_string(namespace_tuple)}' does not exist."
+            )
+
+        view_props: t.Dict[str, str] = {}
+        props_exp = t.cast("t.Optional[exp.Properties]", create_exp.args.get("properties"))
+        if props_exp:
+            for prop_exp in props_exp.expressions:
+                if isinstance(prop_exp, exp.SchemaCommentProperty):
+                    view_props["comment"] = IcebergSQLParser.extract_property_str(prop_exp.this)
+                elif "value" in prop_exp.args:
+                    key = IcebergSQLParser.extract_property_str(prop_exp.this)
+                    view_props[key] = IcebergSQLParser.extract_property_str(prop_exp.args["value"])
+
+        view_sql = view_query.sql(dialect=self.dialect)
+        if self._query.default_namespace:
+            default_ns = self._catalog.identifier_to_tuple(self._query.default_namespace)
+        else:
+            default_ns = tuple(namespace_tuple) if namespace_tuple else ()
+
+        view_version = ViewVersion(
+            schema_id=view_schema.schema_id,
+            summary={"engine-name": "pyiceberg-duckdb"},
+            representations=[
+                ViewRepresentation(
+                    root=SQLViewRepresentation(type="sql", sql=view_sql, dialect=Dialects.SPARK)
+                ),
+            ],
+            default_namespace=default_ns,
+        )
+
+        old_view = None
+        if replace:
+            old_view = self._query.try_load_view(view_name)
+            if old_view is not None:
+                try:
+                    self._catalog.drop_view(view_name)
+                except NoSuchViewError:
+                    old_view = None
+
+        try:
+            self._catalog.create_view(
+                identifier=view_name,
+                schema=view_schema,
+                view_version=view_version,
+                properties=view_props,
+            )
+        except Exception:
+            if old_view is not None:
+                try:
+                    self._catalog.create_view(
+                        identifier=view_name,
+                        schema=old_view.schema(),
+                        view_version=old_view.current_version(),
+                        location=old_view.location(),
+                        properties=dict(old_view.properties),
+                    )
+                except Exception as restore_err:
+                    logger.error(f"CRITICAL: Failed to restore replaced view '{view_name}': {restore_err}")
+            raise
+        self._query.evict_view_cache(view_name)
+
+    def execute_drop(self, drop_exp: exp.Drop) -> None:
+        target_table = IcebergSQLParser.extract_table_name(drop_exp, self.dialect, lowercase=self._lowercase_identifiers)
+        kind = (drop_exp.kind or "").upper()
+        is_table_drop = bool(drop_exp.args.get("purge")) or kind == "TABLE"
+        if is_table_drop or kind == "VIEW":
+            target_table = self.qualify_identifier(target_table)
+
+        if drop_exp.args.get("purge"):
+            drop_func = self._catalog.purge_table
+        elif kind == "TABLE":
+            drop_func = self._catalog.drop_table
+        elif kind == "VIEW":
+            drop_func = self._catalog.drop_view
+        elif kind in ("DATABASE", "SCHEMA"):
+            drop_func = self._catalog.drop_namespace
+        else:
+            raise NotImplementedError(f"DROP {kind} unsupported.")
+
+        canonical_to_pop: t.Optional[str] = None
+        if self._txn.has_any_tables() and is_table_drop:
+            if self._txn.has_table(target_table):
+                canonical_to_pop = target_table
+            elif self._txn.has_table(target_table.lower()):
+                canonical_to_pop = target_table.lower()
+            else:
+                try:
+                    canonical_to_pop = self._query.canonical_table_id(self._query.load_table(target_table))
+                except NoSuchTableError:
+                    pass
+
+        try:
+            if drop_exp.args.get("exists"):
+                try:
+                    drop_func(target_table)
+                except (NoSuchTableError, NoSuchViewError, NoSuchNamespaceError):
+                    pass
+            else:
+                drop_func(target_table)
+        except NotImplementedError as e:
+            raise NotImplementedError(f"DROP {kind} unsupported.") from e
+
+        if canonical_to_pop is not None:
+            self._txn.drop_table_state(canonical_to_pop)
+
+        if is_table_drop:
+            self._query.evict_table_cache(target_table)
+        elif kind == "VIEW":
+            self._query.evict_view_cache(target_table)
+        else:
+            self._query.clear_caches()
+
+    def execute_alter(self, query: str) -> None:
+        alter_meta = IcebergSQLParser.parse_alter_table(query, dialect=self.dialect, lowercase=self._lowercase_identifiers)
+        alter_meta.target_table = self.qualify_identifier(alter_meta.target_table)
+        if alter_meta.rename_table_to is not None and "." not in alter_meta.rename_table_to:
+            ns = (
+                alter_meta.target_table.rsplit(".", 1)[0]
+                if "." in alter_meta.target_table
+                else self._query.default_namespace
+            )
+            if ns:
+                alter_meta.rename_table_to = f"{ns}.{alter_meta.rename_table_to}"
+        has_table_updates = bool(
+            alter_meta.schema_actions
+            or alter_meta.properties_to_set
+            or alter_meta.properties_to_remove
+        )
+
+        iceberg_tbl = None
+        if has_table_updates or self._txn.has_any_tables():
+            try:
+                iceberg_tbl = self._query.load_table(alter_meta.target_table)
+            except NoSuchTableError:
+                if alter_meta.if_exists:
+                    return
+                raise
+            canonical_id = self._query.canonical_table_id(iceberg_tbl)
+            if self._txn.has_table(canonical_id):
+                raise RuntimeError(
+                    f"Cannot ALTER TABLE '{alter_meta.target_table}' while uncommitted writes exist "
+                    f"in the current transaction. Commit or roll back first."
+                )
+
+        if has_table_updates and iceberg_tbl is not None:
+            effective_actions = _filter_conditional_alter_actions(alter_meta.schema_actions, iceberg_tbl.schema())
+            existing_prop_keys = set(iceberg_tbl.properties.keys()) | set(alter_meta.properties_to_set.keys())
+            effective_props_to_remove = [
+                k for k in alter_meta.properties_to_remove
+                if k not in alter_meta.properties_to_remove_if_exists or k in existing_prop_keys
+            ]
+
+            if effective_actions or alter_meta.properties_to_set or effective_props_to_remove:
+                with iceberg_tbl.transaction() as txn:
+                    if effective_actions:
+                        for batch in _split_alter_action_batches(effective_actions):
+                            with txn.update_schema(allow_incompatible_changes=True) as st:
+                                for action in batch:
+                                    if isinstance(action, AddColumnAction):
+                                        st.add_column(
+                                            path=action.path,
+                                            field_type=action.field_type,
+                                            doc=action.doc,
+                                            required=action.required,
+                                            default_value=action.default_value,
+                                        )
+                                    elif isinstance(action, RenameColumnAction):
+                                        st.rename_column(action.from_path, action.to_name)
+                                    elif isinstance(action, UpdateColumnAction):
+                                        st.update_column(
+                                            path=action.path,
+                                            field_type=action.field_type,
+                                            required=action.required,
+                                            doc=action.doc,
+                                        )
+                                    elif isinstance(action, DeleteColumnAction):
+                                        st.delete_column(action.path)
+                                    elif isinstance(action, MoveColumnAction):
+                                        if action.first:
+                                            st.move_first(action.path)
+                                        elif action.after_path is not None:
+                                            st.move_after(action.path, action.after_path)
+
+                    if alter_meta.properties_to_set:
+                        txn.set_properties(alter_meta.properties_to_set)
+                    if effective_props_to_remove:
+                        txn.remove_properties(*effective_props_to_remove)
+
+                self._query.evict_table_cache(alter_meta.target_table)
+
+        if alter_meta.rename_table_to is not None:
+            try:
+                self._catalog.rename_table(alter_meta.target_table, alter_meta.rename_table_to)
+            except NoSuchTableError:
+                if alter_meta.if_exists:
+                    return
+                raise
+            self._query.evict_table_cache(alter_meta.target_table)
+            self._query.evict_table_cache(alter_meta.rename_table_to)
+
+    def execute_describe(self, describe_exp: exp.Describe) -> DuckDBPyConnection:
+        kind = (describe_exp.args.get("kind") or "").upper()
+        if kind and kind not in ("TABLE", "VIEW"):
+            raise NotImplementedError(f"DESCRIBE {kind} unsupported.")
+
+        target_name = IcebergSQLParser.extract_table_name(describe_exp, dialect=self.dialect, lowercase=self._lowercase_identifiers)
+        if kind == "VIEW":
+            view = self._query.try_load_view(target_name)
+            if view is None:
+                raise NoSuchViewError(f"View does not exist: {target_name}")
+            schema = view.schema()
+        else:
+            try:
+                schema = self._query.load_table(target_name).schema()
+            except NoSuchTableError:
+                view = self._query.try_load_view(target_name)
+                if view is None:
+                    raise
+                schema = view.schema()
+
+        records = [
+            (
+                field.name,
+                str(field.field_type),
+                "NO" if field.required else "YES",
+                str(field.write_default) if field.write_default is not None else None,
+                field.doc or "",
+                str(field.initial_default) if field.initial_default is not None else None,
+            )
+            for field in schema.fields
+        ]
+        pa_table = pa.Table.from_arrays(
+            [
+                pa.array([r[0] for r in records], type=pa.string()),
+                pa.array([r[1] for r in records], type=pa.string()),
+                pa.array([r[2] for r in records], type=pa.string()),
+                pa.array([r[3] for r in records], type=pa.string()),
+                pa.array([r[4] for r in records], type=pa.string()),
+                pa.array([r[5] for r in records], type=pa.string()),
+            ],
+            names=["field", "type", "nullable", "write_default", "comment", "initial_default"],
+        )
+
+        temp_view = "__iceberg_describe_table"
+        self._query.register_temp_table(temp_view, pa_table)
+        return self._query.conn.execute(exp.select("*").from_(exp.table_(temp_view)).sql(Dialects.DUCKDB))
+
+    def execute_show(self, query: str) -> DuckDBPyConnection:
+        show_header, where_cond = IcebergSQLParser.split_show_where(query)
+        # Fallback to MySQL dialect for consistent SHOW command parsing
+        parsed_exp = parse_one(IcebergSQLParser.normalize_show_query(show_header), dialect=Dialects.MYSQL)
+        if isinstance(parsed_exp, exp.Show):
+            if str(parsed_exp.this).upper() in ("DATABASES", "SCHEMAS"):
+                namespaces = sorted(self._catalog.namespace_to_string(ns) for ns in self._catalog.list_namespaces() if ns)
+                arrow_df = pa.Table.from_arrays([
+                    pa.array(namespaces, type=pa.string())
+                ], names=["database"])
+
+                temp_view = "__iceberg_show_databases"
+                self._query.register_temp_table(temp_view, arrow_df)
+
+                select_exp = exp.select("*").from_(exp.table_(temp_view))
+                like_lit = parsed_exp.args.get("like")
+                if like_lit:
+                    select_exp = select_exp.where(exp.column("database").ilike(like_lit))
+                if where_cond is not None:
+                    select_exp = select_exp.where(where_cond)
+                else:
+                    where_exp = parsed_exp.args.get("where")
+                    if where_exp:
+                        select_exp = select_exp.where(where_exp.this)
+
+                return self._query.conn.execute(select_exp.sql(Dialects.DUCKDB))
+            elif str(parsed_exp.this).upper() == "TABLES":
+                namespaces = set()
+                db_lit: t.Optional[exp.Expression] = parsed_exp.args.get("db")
+                if db_lit:
+                    db_lit.set("quoted", False)
+                    db_name = db_lit.name or db_lit.sql()
+                    namespaces.add(db_name.lower() if self._lowercase_identifiers else db_name)
+                elif self._query.default_namespace:
+                    namespaces.add(self._query.default_namespace)
+                else:
+                    namespaces.update(self._query.get_namespaces())
+
+                table_names = []
+                table_schemas = []
+                table_types = []
+                for ns in sorted(namespaces):
+                    for table in sorted(self._catalog.list_tables(ns)):
+                        table_names.append(table[-1])
+                        table_schemas.append(".".join(table[:-1]))
+                        table_types.append("TABLE")
+                    try:
+                        for view in sorted(self._catalog.list_views(ns)):
+                            table_names.append(view[-1])
+                            table_schemas.append(".".join(view[:-1]))
+                            table_types.append("VIEW")
+                    except (NotImplementedError, AttributeError):
+                        pass
+                arrow_df = pa.Table.from_arrays([
+                    pa.array(table_names, type=pa.string()),
+                    pa.array(table_schemas, type=pa.string()),
+                    pa.array(table_types, type=pa.string()),
+                ], names=["table_name", "table_schema", "table_type"])
+
+                temp_view = "__iceberg_show_tables"
+                self._query.register_temp_table(temp_view, arrow_df)
+
+                select_exp = exp.select("*").from_(exp.table_(temp_view))
+                like_lit = parsed_exp.args.get("like")
+                if like_lit:
+                    select_exp = select_exp.where(exp.column("table_name").ilike(like_lit))
+                if where_cond is not None:
+                    select_exp = select_exp.where(where_cond)
+                else:
+                    where_exp = parsed_exp.args.get("where")
+                    if where_exp:
+                        select_exp = select_exp.where(where_exp.this)
+
+                return self._query.conn.execute(select_exp.sql(Dialects.DUCKDB))
+
+        raise ValueError(f"Unsupported SHOW command: {query}")

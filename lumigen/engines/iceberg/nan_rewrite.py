@@ -1,0 +1,1199 @@
+from __future__ import annotations
+import typing as t
+import pyarrow as pa
+from sqlglot import exp
+from pyiceberg.types import (
+    DecimalType,
+    DoubleType,
+    FloatType,
+    IntegerType,
+    LongType,
+    StructType,
+)
+
+if t.TYPE_CHECKING:
+    from utils.sql import TablePushdownExtractor
+
+from engines.iceberg.parser import IcebergSQLParser
+from utils.sql import visible_cte_map
+
+
+_SCOPE_TYPES = (exp.Select, exp.Update, exp.Delete)
+
+_UNARY_FLOAT_EXPRS = tuple(
+    cls
+    for cls in (
+        exp.Neg,
+        exp.Abs,
+        exp.Round,
+        getattr(exp, "Floor", None),
+        getattr(exp, "Ceil", None),
+        getattr(exp, "Trunc", None),
+        getattr(exp, "Sqrt", None),
+        getattr(exp, "Cbrt", None),
+        getattr(exp, "Exp", None),
+        getattr(exp, "Ln", None),
+        getattr(exp, "Sin", None),
+        getattr(exp, "Cos", None),
+        getattr(exp, "Tan", None),
+        getattr(exp, "Asin", None),
+        getattr(exp, "Acos", None),
+        getattr(exp, "Atan", None),
+        getattr(exp, "Sinh", None),
+        getattr(exp, "Cosh", None),
+        getattr(exp, "Tanh", None),
+        getattr(exp, "FirstValue", None),
+        getattr(exp, "LastValue", None),
+        getattr(exp, "NthValue", None),
+        exp.Filter,
+        exp.Window,
+        exp.Order,
+        exp.WithinGroup,
+        exp.IgnoreNulls,
+        exp.RespectNulls,
+        exp.Min,
+        exp.Max,
+        exp.Sum,
+        exp.Avg,
+        exp.First,
+        exp.Last,
+        exp.AnyValue,
+        exp.Stddev,
+        exp.StddevPop,
+        exp.StddevSamp,
+        exp.Variance,
+        exp.VariancePop,
+        exp.Median,
+        exp.Quantile,
+        exp.PercentileCont,
+        exp.PercentileDisc,
+        exp.ArgMax,
+        exp.ArgMin,
+    )
+    if cls is not None
+)
+
+_BINARY_FLOAT_EXPRS = tuple(
+    cls
+    for cls in (
+        exp.Corr,
+        getattr(exp, "Pow", None),
+        getattr(exp, "Log", None),
+        getattr(exp, "Atan2", None),
+    )
+    if cls is not None
+)
+
+_LAG_LEAD_EXPRS = tuple(
+    cls for cls in (getattr(exp, "Lag", None), getattr(exp, "Lead", None)) if cls is not None
+)
+
+OrderedColInfo = t.Tuple[t.Optional[str], str, t.Set[str], t.Set[str], t.Set[str]]
+
+
+def collect_float_paths(fields: t.Iterable[t.Any], prefix: str = "") -> t.Set[str]:
+    paths: t.Set[str] = set()
+    for f in fields:
+        fpath = f"{prefix}.{f.name.lower()}" if prefix else f.name.lower()
+        if isinstance(f.field_type, (FloatType, DoubleType)):
+            paths.add(fpath)
+        elif isinstance(f.field_type, StructType):
+            paths.update(collect_float_paths(f.field_type.fields, fpath))
+    return paths
+
+
+def collect_non_numeric_paths(fields: t.Iterable[t.Any], prefix: str = "") -> t.Set[str]:
+    paths: t.Set[str] = set()
+    for f in fields:
+        fpath = f"{prefix}.{f.name.lower()}" if prefix else f.name.lower()
+        if isinstance(f.field_type, StructType):
+            paths.add(fpath)
+            paths.update(collect_non_numeric_paths(f.field_type.fields, fpath))
+        elif not isinstance(f.field_type, (IntegerType, LongType, FloatType, DoubleType, DecimalType)):
+            paths.add(fpath)
+    return paths
+
+
+def collect_all_paths(fields: t.Iterable[t.Any], prefix: str = "") -> t.Set[str]:
+    paths: t.Set[str] = set()
+    for f in fields:
+        fpath = f"{prefix}.{f.name.lower()}" if prefix else f.name.lower()
+        paths.add(fpath)
+        if isinstance(f.field_type, StructType):
+            paths.update(collect_all_paths(f.field_type.fields, fpath))
+    return paths
+
+
+def collect_ordered_cols(fields: t.Iterable[t.Any]) -> t.List[OrderedColInfo]:
+    ordered: t.List[OrderedColInfo] = []
+    for f in fields:
+        cname = f.name.lower()
+        if isinstance(f.field_type, (FloatType, DoubleType)):
+            kind = "float"
+            sub_f, sub_nn, sub_a = set(), set(), set()
+        elif isinstance(f.field_type, (IntegerType, LongType, DecimalType)):
+            kind = "numeric"
+            sub_f, sub_nn, sub_a = set(), set(), set()
+        elif isinstance(f.field_type, StructType):
+            kind = "other"
+            sub_f = collect_float_paths(f.field_type.fields)
+            sub_nn = collect_non_numeric_paths(f.field_type.fields)
+            sub_a = collect_all_paths(f.field_type.fields)
+        else:
+            kind = "other"
+            sub_f, sub_nn, sub_a = set(), set(), set()
+        ordered.append((cname, kind, sub_f, sub_nn, sub_a))
+    return ordered
+
+
+def collect_arrow_paths(fields: t.Iterable[pa.Field], prefix: str = "") -> t.Tuple[t.Set[str], t.Set[str], t.Set[str]]:
+    float_paths: t.Set[str] = set()
+    non_num_paths: t.Set[str] = set()
+    all_paths: t.Set[str] = set()
+    for f in fields:
+        fpath = f"{prefix}.{f.name.lower()}" if prefix else f.name.lower()
+        all_paths.add(fpath)
+        if pa.types.is_floating(f.type):
+            float_paths.add(fpath)
+        elif pa.types.is_struct(f.type):
+            non_num_paths.add(fpath)
+            sub_f, sub_nn, sub_a = collect_arrow_paths(f.type, fpath)
+            float_paths.update(sub_f)
+            non_num_paths.update(sub_nn)
+            all_paths.update(sub_a)
+        elif not (pa.types.is_integer(f.type) or pa.types.is_decimal(f.type)):
+            non_num_paths.add(fpath)
+    return float_paths, non_num_paths, all_paths
+
+
+def has_unsafe_negated_float_pred(where_cond: exp.Expression, float_cols: t.Set[str]) -> bool:
+    if not float_cols or not any(c.name.lower() in float_cols for c in where_cond.find_all(exp.Column)):
+        return False
+    for not_node in where_cond.find_all(exp.Not):
+        if any(c.name.lower() in float_cols for c in not_node.find_all(exp.Column)):
+            inner = IcebergSQLParser.unwrap_parens(not_node.this)
+            if not isinstance(inner, (exp.In, exp.EQ, exp.NEQ)):
+                return True
+    return False
+
+
+def guard_duckdb_float_nan(
+    where_cond: exp.Expression,
+    float_cols: t.Set[str],
+) -> t.Optional[exp.Expression]:
+    """Aligns DuckDB's UPDATE SELECT with PyIceberg's IEEE 754 NaN filter to prevent duplicate rows.
+    Returns None if NOT wraps a float column (caller falls back to PK/CoW).
+    """
+    if not float_cols:
+        return where_cond.copy()
+
+    if not any(c.name.lower() in float_cols for c in where_cond.find_all(exp.Column)):
+        return where_cond.copy()
+
+    if has_unsafe_negated_float_pred(where_cond, float_cols):
+        return None
+
+    guarded = where_cond.copy()
+    for cmp_node in list(guarded.find_all(exp.GT, exp.GTE, exp.LT, exp.LTE)):
+        float_ref = None
+        for side in (cmp_node.left, cmp_node.right):
+            unwrapped = IcebergSQLParser.unwrap_parens(side)
+            if isinstance(unwrapped, exp.Column) and unwrapped.name.lower() in float_cols:
+                float_ref = unwrapped
+                break
+        if float_ref is not None:
+            not_nan = exp.not_(exp.Is(this=exp.Anonymous(this="isnan", expressions=[float_ref.copy()]), expression=exp.true()))
+            replacement = exp.Paren(this=exp.and_(cmp_node.copy(), not_nan))
+            if cmp_node is guarded:
+                guarded = replacement
+            else:
+                cmp_node.replace(replacement)
+    return guarded
+
+
+def _merge_kinds(k1: str, k2: str) -> str:
+    if k1 == "other" or k2 == "other":
+        return "other"
+    if k1 == "float" or k2 == "float":
+        return "float"
+    if k1 == "numeric" or k2 == "numeric":
+        return "numeric"
+    return "null"
+
+
+def _is_non_null_literal(node: exp.Expression) -> bool:
+    unwrapped = IcebergSQLParser.unwrap_parens(node)
+    if isinstance(unwrapped, exp.Neg):
+        unwrapped = IcebergSQLParser.unwrap_parens(unwrapped.this)
+    return isinstance(unwrapped, exp.Literal)
+
+
+def _is_scientific_float_literal(node: exp.Expression) -> bool:
+    unwrapped = IcebergSQLParser.unwrap_parens(node)
+    if isinstance(unwrapped, exp.Neg):
+        unwrapped = IcebergSQLParser.unwrap_parens(unwrapped.this)
+    return (
+        isinstance(unwrapped, exp.Literal)
+        and not unwrapped.is_string
+        and bool(unwrapped.is_number)
+        and ("e" in unwrapped.this or "E" in unwrapped.this)
+    )
+
+
+def _is_float_cast(node: exp.Expression) -> bool:
+    if not isinstance(node, (exp.Cast, exp.TryCast)) or not isinstance(node.to, exp.DataType):
+        return False
+    t_type = node.to.this
+    if t_type in (exp.DataType.Type.FLOAT, exp.DataType.Type.DOUBLE):
+        return True
+    t_name = (t_type.value if hasattr(t_type, "value") else str(t_type)).upper()
+    return t_name in ("FLOAT", "DOUBLE", "REAL")
+
+
+def _ancestor_depth(node: exp.Expression) -> int:
+    d = 0
+    p = node.parent
+    while p is not None:
+        d += 1
+        p = p.parent
+    return d
+
+
+def _extract_col_parts(node: exp.Expression) -> t.Optional[t.List[str]]:
+    node = IcebergSQLParser.unwrap_parens(node)
+    if isinstance(node, exp.Dot):
+        prefix = _extract_col_parts(node.this)
+        rhs = node.expression
+        if prefix is not None and isinstance(rhs, (exp.Identifier, exp.Var, exp.Literal)):
+            return [*prefix, rhs.name]
+        return None
+    if isinstance(node, exp.Column) and not isinstance(node.this, exp.Star):
+        parts = [
+            p.name if isinstance(p, exp.Expression) else str(p)
+            for p in (node.args.get("catalog"), node.args.get("db"), node.args.get("table"), node.this)
+            if p
+        ]
+        return parts or None
+    return None
+
+
+def _candidate_rel_paths(
+    parts_lower: t.List[str],
+    tbl_node: t.Optional[exp.Table],
+    rel_alias: t.Optional[str],
+) -> t.Tuple[t.List[str], str]:
+    qualified: t.List[str] = []
+    if len(parts_lower) >= 2:
+        if tbl_node is not None:
+            if tbl_node.alias:
+                if parts_lower[0] == tbl_node.alias.lower():
+                    qualified.append(".".join(parts_lower[1:]))
+            else:
+                if (
+                    len(parts_lower) >= 4
+                    and (tbl_node.catalog or "").lower() == parts_lower[0]
+                    and (tbl_node.db or "").lower() == parts_lower[1]
+                    and tbl_node.name.lower() == parts_lower[2]
+                ):
+                    qualified.append(".".join(parts_lower[3:]))
+                if (
+                    len(parts_lower) >= 3
+                    and (tbl_node.db or "").lower() == parts_lower[0]
+                    and tbl_node.name.lower() == parts_lower[1]
+                ):
+                    qualified.append(".".join(parts_lower[2:]))
+                if tbl_node.name.lower() == parts_lower[0]:
+                    qualified.append(".".join(parts_lower[1:]))
+        if rel_alias and parts_lower[0] == rel_alias:
+            rel_path = ".".join(parts_lower[1:])
+            if rel_path not in qualified:
+                qualified.append(rel_path)
+    return qualified, ".".join(parts_lower)
+
+
+def _pos_to_col_sets(
+    pos_list: t.List[OrderedColInfo],
+) -> t.Tuple[t.Set[str], t.Set[str], t.Set[str]]:
+    out_f: t.Set[str] = set()
+    out_nn: t.Set[str] = set()
+    out_a: t.Set[str] = set()
+    for cname, kind, sub_f, sub_nn, sub_a in pos_list:
+        if cname:
+            out_a.add(cname)
+            if kind == "float":
+                out_f.add(cname)
+            elif kind == "other":
+                out_nn.add(cname)
+            for sp in sub_f:
+                out_f.add(f"{cname}.{sp}")
+            for sp in sub_nn:
+                out_nn.add(f"{cname}.{sp}")
+            for sp in sub_a:
+                out_a.add(f"{cname}.{sp}")
+    return out_f, out_nn, out_a
+
+
+class _FloatNaNRewriter:
+    """Rewrites DuckDB float/double ordering predicates to preserve IEEE-754 + SQL 3VL NaN rules."""
+
+    def __init__(
+        self,
+        parsed_ast: exp.Expression,
+        extractor: t.Optional[TablePushdownExtractor] = None,
+        float_cols_by_tid: t.Optional[t.Dict[int, t.Set[str]]] = None,
+        float_cols_by_alias: t.Optional[t.Dict[str, t.Set[str]]] = None,
+        all_cols_by_tid: t.Optional[t.Dict[int, t.Set[str]]] = None,
+        all_cols_by_alias: t.Optional[t.Dict[str, t.Set[str]]] = None,
+        non_numeric_cols_by_tid: t.Optional[t.Dict[int, t.Set[str]]] = None,
+        non_numeric_cols_by_alias: t.Optional[t.Dict[str, t.Set[str]]] = None,
+        ordered_cols_by_tid: t.Optional[t.Dict[int, t.List[OrderedColInfo]]] = None,
+    ) -> None:
+        self.parsed_ast = parsed_ast
+        self.extractor = extractor
+        self.tid_floats = float_cols_by_tid or {}
+        self.alias_floats = float_cols_by_alias or {}
+        self.tid_all = all_cols_by_tid or {}
+        self.alias_all = all_cols_by_alias or {}
+        self.tid_non_num = non_numeric_cols_by_tid or {}
+        self.alias_non_num = non_numeric_cols_by_alias or {}
+        self.ord_tid = ordered_cols_by_tid or {}
+
+        self.query_float_cols: t.Dict[int, t.Set[str]] = {}
+        self.query_non_num_cols: t.Dict[int, t.Set[str]] = {}
+        self.query_all_cols: t.Dict[int, t.Set[str]] = {}
+        self.query_pos_cols: t.Dict[int, t.Optional[t.List[OrderedColInfo]]] = {}
+        self.select_alias_floats: t.Dict[int, t.Set[str]] = {}
+        self.select_alias_non_num: t.Dict[int, t.Set[str]] = {}
+        self.select_alias_all: t.Dict[int, t.Set[str]] = {}
+        self.subquery_float_cols: t.Dict[int, t.Set[str]] = {}
+        self.subquery_non_num_cols: t.Dict[int, t.Set[str]] = {}
+        self.subquery_all_cols: t.Dict[int, t.Set[str]] = {}
+        self.subquery_pos_cols: t.Dict[int, t.Optional[t.List[OrderedColInfo]]] = {}
+        self.cte_float_cols: t.Dict[int, t.Set[str]] = {}
+        self.cte_non_num_cols: t.Dict[int, t.Set[str]] = {}
+        self.cte_all_cols: t.Dict[int, t.Set[str]] = {}
+        self.cte_pos_cols: t.Dict[int, t.Optional[t.List[OrderedColInfo]]] = {}
+        self.subq_by_scope: t.Dict[t.Any, t.Dict[str, t.Set[str]]] = {}
+        self.subq_nn_by_scope: t.Dict[t.Any, t.Dict[str, t.Set[str]]] = {}
+        self.subq_all_by_scope: t.Dict[t.Any, t.Dict[str, t.Set[str]]] = {}
+        self.resolved_nodes: t.Set[int] = set()
+
+    def rewrite(self) -> None:
+        has_float_cast = any(
+            isinstance(c.to, exp.DataType)
+            and (
+                c.to.this in (exp.DataType.Type.FLOAT, exp.DataType.Type.DOUBLE)
+                or (
+                    (c.to.this.value if hasattr(c.to.this, "value") else str(c.to.this)).upper()
+                    in ("FLOAT", "DOUBLE", "REAL")
+                )
+            )
+            for c in self.parsed_ast.find_all(exp.Cast, exp.TryCast)
+        )
+        has_sci_float_lit = any(_is_scientific_float_literal(lit) for lit in self.parsed_ast.find_all(exp.Literal))
+        if not self.tid_floats and not self.alias_floats and not has_float_cast and not has_sci_float_lit:
+            return
+
+        self._resolve_query_node(self.parsed_ast)
+        self._rewrite_between_nodes()
+        self._rewrite_comparisons()
+
+    def _direct_relation_sources(
+        self,
+        sel: exp.Select,
+        rel_alias_lower: t.Optional[str],
+    ) -> t.List[
+        t.Tuple[
+            t.Optional[exp.Table],
+            t.Optional[str],
+            t.Set[str],
+            t.Set[str],
+            t.Set[str],
+            t.Optional[t.List[OrderedColInfo]],
+        ]
+    ]:
+        from_exp = sel.args.get("from_") or sel.args.get("from")
+        sources: t.List[exp.Expression] = [from_exp.this] if isinstance(from_exp, exp.From) else []
+        sources.extend(j.this for j in (sel.args.get("joins") or []))
+        matched = []
+        for src in sources:
+            src_alias_l = src.alias_or_name.lower() if src.alias_or_name else None
+            if rel_alias_lower is not None and src_alias_l != rel_alias_lower:
+                continue
+            if isinstance(src, exp.Subquery):
+                matched.append((
+                    None,
+                    src_alias_l,
+                    self.subquery_float_cols.get(id(src), set()),
+                    self.subquery_non_num_cols.get(id(src), set()),
+                    self.subquery_all_cols.get(id(src), set()),
+                    self.subquery_pos_cols.get(id(src)),
+                ))
+            elif isinstance(src, exp.Values):
+                matched.append((
+                    None,
+                    src_alias_l,
+                    self.query_float_cols.get(id(src), set()),
+                    self.query_non_num_cols.get(id(src), set()),
+                    self.query_all_cols.get(id(src), set()),
+                    self.query_pos_cols.get(id(src)),
+                ))
+            elif isinstance(src, exp.Table):
+                if id(src) in self.tid_floats or id(src) in self.tid_all or id(src) in self.tid_non_num:
+                    matched.append((
+                        src,
+                        src_alias_l,
+                        self.tid_floats.get(id(src), set()),
+                        self.tid_non_num.get(id(src), set()),
+                        self.tid_all.get(id(src), set()),
+                        self.ord_tid.get(id(src)),
+                    ))
+                elif src_alias_l and (
+                    src_alias_l in self.alias_floats or src_alias_l in self.alias_all or src_alias_l in self.alias_non_num
+                ):
+                    matched.append((
+                        src,
+                        src_alias_l,
+                        self.alias_floats.get(src_alias_l, set()),
+                        self.alias_non_num.get(src_alias_l, set()),
+                        self.alias_all.get(src_alias_l, set()),
+                        None,
+                    ))
+                elif not src.db and not src.catalog and src.name:
+                    cte_node = visible_cte_map(src).get(src.name.lower())
+                    if cte_node is not None:
+                        matched.append((
+                            src,
+                            src_alias_l,
+                            self.cte_float_cols.get(id(cte_node), set()),
+                            self.cte_non_num_cols.get(id(cte_node), set()),
+                            self.cte_all_cols.get(id(cte_node), set()),
+                            self.cte_pos_cols.get(id(cte_node)),
+                        ))
+        return matched
+
+    def _is_having_select_alias_ref(self, node: exp.Expression, sel: exp.Select, name_lower: str) -> bool:
+        if name_lower not in self.select_alias_all.get(id(sel), ()):
+            return False
+        having_exp = sel.args.get("having")
+        if having_exp is None:
+            return False
+        if node.find_ancestor(exp.Having) is not having_exp or node.find_ancestor(*_SCOPE_TYPES) is not sel:
+            return False
+        agg = node.find_ancestor(exp.AggFunc)
+        if agg is not None and agg.find_ancestor(exp.Having) is having_exp:
+            return False
+        group_exp = sel.args.get("group")
+        if isinstance(group_exp, exp.Group):
+            for g_expr in group_exp.expressions:
+                ug = IcebergSQLParser.unwrap_parens(g_expr)
+                if isinstance(ug, exp.Column) and not isinstance(ug.this, exp.Star) and ug.name.lower() == name_lower:
+                    return False
+        return True
+
+    def _col_kind_in_scope(self, node: exp.Expression, start_scope: t.Optional[exp.Expression]) -> str:
+        parts = _extract_col_parts(node)
+        if not parts:
+            return "other"
+        parts_lower = [p.lower() for p in parts]
+        if (
+            len(parts_lower) == 1
+            and isinstance(start_scope, exp.Select)
+            and self._is_having_select_alias_ref(node, start_scope, parts_lower[0])
+        ):
+            if parts_lower[0] in self.select_alias_floats.get(id(start_scope), ()):
+                return "float"
+            if parts_lower[0] in self.select_alias_non_num.get(id(start_scope), ()):
+                return "other"
+            return "numeric"
+
+        if len(parts_lower) == 1 and isinstance(node, exp.Column) and self.extractor is not None:
+            tbl = self.extractor.get_table_for_column(node)
+            if tbl is not None and (id(tbl) in self.tid_floats or id(tbl) in self.tid_all or id(tbl) in self.tid_non_num):
+                if parts_lower[0] in self.tid_floats.get(id(tbl), ()):
+                    return "float"
+                if parts_lower[0] in self.tid_non_num.get(id(tbl), ()):
+                    return "other"
+                return "numeric"
+
+        curr = start_scope
+        while True:
+            sc_id = id(curr) if curr else "root"
+            if isinstance(curr, exp.Select):
+                rel_sources = self._direct_relation_sources(curr, None)
+                # Prioritize explicit relation-qualified matches over unprefixed struct fields
+                if len(parts_lower) >= 2:
+                    qual_float = False
+                    qual_nn = False
+                    qual_any = False
+                    for tbl_node, rel_alias, fset, nnset, aset, _ in rel_sources:
+                        qual_cands, _ = _candidate_rel_paths(parts_lower, tbl_node, rel_alias)
+                        for cand in qual_cands:
+                            if cand in fset:
+                                qual_float = True
+                            if cand in nnset:
+                                qual_nn = True
+                            if cand in aset or cand in fset or cand in nnset:
+                                qual_any = True
+                    if qual_float:
+                        return "float"
+                    if qual_nn:
+                        return "other"
+                    if qual_any:
+                        return "numeric"
+
+                unp_float = False
+                unp_nn = False
+                unp_any = False
+                full_path = ".".join(parts_lower)
+                for _, _, fset, nnset, aset, _ in rel_sources:
+                    if full_path in fset:
+                        unp_float = True
+                    if full_path in nnset:
+                        unp_nn = True
+                    if full_path in aset or full_path in fset or full_path in nnset:
+                        unp_any = True
+                if unp_float:
+                    return "float"
+                if unp_nn:
+                    return "other"
+                if unp_any:
+                    return "numeric"
+
+                if full_path in self.select_alias_floats.get(id(curr), ()):
+                    return "float"
+                if full_path in self.select_alias_non_num.get(id(curr), ()):
+                    return "other"
+                if full_path in self.select_alias_all.get(id(curr), ()):
+                    return "numeric"
+
+            subq_qual_f = False
+            subq_qual_nn = False
+            subq_qual_any = False
+            subq_unp_f = False
+            subq_unp_nn = False
+            subq_unp_any = False
+            for alias_name, fset in self.subq_by_scope.get(sc_id, {}).items():
+                nnset = self.subq_nn_by_scope.get(sc_id, {}).get(alias_name, ())
+                aset = self.subq_all_by_scope.get(sc_id, {}).get(alias_name, ())
+                qual_cands, full_cand = _candidate_rel_paths(parts_lower, None, alias_name)
+                for cand in qual_cands:
+                    if cand in fset:
+                        subq_qual_f = True
+                    if cand in nnset:
+                        subq_qual_nn = True
+                    if cand in aset or cand in fset or cand in nnset:
+                        subq_qual_any = True
+                if full_cand in fset:
+                    subq_unp_f = True
+                if full_cand in nnset:
+                    subq_unp_nn = True
+                if full_cand in aset or full_cand in fset or full_cand in nnset:
+                    subq_unp_any = True
+            if subq_qual_f:
+                return "float"
+            if subq_qual_nn:
+                return "other"
+            if subq_qual_any:
+                return "numeric"
+            if subq_unp_f:
+                return "float"
+            if subq_unp_nn:
+                return "other"
+            if subq_unp_any:
+                return "numeric"
+
+            if curr and curr.parent:
+                curr = curr.parent.find_ancestor(*_SCOPE_TYPES)
+            else:
+                break
+
+        if self.alias_floats or self.alias_non_num or self.alias_all:
+            if len(parts_lower) >= 2:
+                subpath = ".".join(parts_lower[1:])
+                if subpath in self.alias_floats.get(parts_lower[0], ()):
+                    return "float"
+                if subpath in self.alias_non_num.get(parts_lower[0], ()):
+                    return "other"
+                if subpath in self.alias_all.get(parts_lower[0], ()):
+                    return "numeric"
+            full_path = ".".join(parts_lower)
+            if any(full_path in cols for cols in self.alias_floats.values()):
+                return "float"
+            if any(full_path in cols for cols in self.alias_non_num.values()):
+                return "other"
+        return "other"
+
+    def _is_float_col_in_scope(self, node: exp.Expression, start_scope: t.Optional[exp.Expression]) -> bool:
+        return self._col_kind_in_scope(node, start_scope) == "float"
+
+    def _expr_struct_subpaths(
+        self,
+        node: exp.Expression,
+        start_scope: t.Optional[exp.Expression],
+    ) -> t.Tuple[t.Set[str], t.Set[str], t.Set[str]]:
+        parts = _extract_col_parts(node)
+        if not parts:
+            return set(), set(), set()
+        parts_lower = [p.lower() for p in parts]
+        float_subpaths: t.Set[str] = set()
+        nn_subpaths: t.Set[str] = set()
+        all_subpaths: t.Set[str] = set()
+        curr = start_scope
+        while True:
+            if isinstance(curr, exp.Select):
+                rel_sources = self._direct_relation_sources(curr, None)
+                matched_qual = False
+                if len(parts_lower) >= 2:
+                    for tbl_node, rel_alias, fset, nnset, aset, _ in rel_sources:
+                        qual_cands, _ = _candidate_rel_paths(parts_lower, tbl_node, rel_alias)
+                        for cand in qual_cands:
+                            prefix = f"{cand}."
+                            if any(p.startswith(prefix) for p in aset) or any(p.startswith(prefix) for p in fset):
+                                matched_qual = True
+                                for p in fset:
+                                    if p.startswith(prefix):
+                                        float_subpaths.add(p[len(prefix):])
+                                for p in nnset:
+                                    if p.startswith(prefix):
+                                        nn_subpaths.add(p[len(prefix):])
+                                for p in aset:
+                                    if p.startswith(prefix):
+                                        all_subpaths.add(p[len(prefix):])
+                if not matched_qual:
+                    cand = ".".join(parts_lower)
+                    prefix = f"{cand}."
+                    for _, _, fset, nnset, aset, _ in rel_sources:
+                        for p in fset:
+                            if p.startswith(prefix):
+                                float_subpaths.add(p[len(prefix):])
+                        for p in nnset:
+                            if p.startswith(prefix):
+                                nn_subpaths.add(p[len(prefix):])
+                        for p in aset:
+                            if p.startswith(prefix):
+                                all_subpaths.add(p[len(prefix):])
+                if float_subpaths or nn_subpaths or all_subpaths:
+                    break
+            if curr and curr.parent:
+                curr = curr.parent.find_ancestor(*_SCOPE_TYPES)
+            else:
+                break
+        return float_subpaths, nn_subpaths, all_subpaths
+
+    def _expr_type_kind(
+        self,
+        node: t.Optional[exp.Expression],
+        start_scope: t.Optional[exp.Expression] = None,
+    ) -> str:
+        if node is None:
+            return "null"
+        unwrapped = IcebergSQLParser.unwrap_parens(node)
+        if isinstance(unwrapped, exp.Null):
+            return "null"
+        if _is_float_cast(unwrapped) or _is_scientific_float_literal(unwrapped):
+            return "float"
+        if isinstance(unwrapped, (exp.Cast, exp.TryCast)) and isinstance(unwrapped.to, exp.DataType):
+            t_name = (unwrapped.to.this.value if hasattr(unwrapped.to.this, "value") else str(unwrapped.to.this)).upper()
+            if t_name in (
+                "INT", "INTEGER", "BIGINT", "LONG", "SMALLINT", "TINYINT",
+                "UTINYINT", "USMALLINT", "UINT", "UBIGINT", "HUGEINT", "DECIMAL", "NUMERIC",
+            ):
+                return "numeric"
+            return "other"
+        if isinstance(unwrapped, exp.Boolean):
+            return "other"
+        if isinstance(unwrapped, exp.Literal):
+            return "other" if unwrapped.is_string else "numeric"
+        if isinstance(unwrapped, exp.Neg) and isinstance(IcebergSQLParser.unwrap_parens(unwrapped.this), exp.Literal):
+            lit = IcebergSQLParser.unwrap_parens(unwrapped.this)
+            return "other" if lit.is_string else "numeric"
+        if isinstance(unwrapped, (exp.Column, exp.Dot)):
+            sc = start_scope if start_scope is not None else unwrapped.find_ancestor(*_SCOPE_TYPES)
+            return self._col_kind_in_scope(unwrapped, sc)
+        if isinstance(unwrapped, (exp.Subquery, exp.Select, exp.SetOperation, exp.Values)):
+            qid = id(unwrapped.this) if isinstance(unwrapped, exp.Subquery) else id(unwrapped)
+            pos = self.query_pos_cols.get(qid)
+            if pos:
+                return pos[0][1]
+            top_all = {c for c in self.query_all_cols.get(qid, ()) if "." not in c}
+            if len(top_all) == 1:
+                col0 = next(iter(top_all))
+                if col0 in self.query_float_cols.get(qid, ()):
+                    return "float"
+                if col0 in self.query_non_num_cols.get(qid, ()):
+                    return "other"
+                return "numeric"
+            top_f = {c for c in self.query_float_cols.get(qid, ()) if "." not in c}
+            if top_f:
+                return "float"
+            return "other"
+        if isinstance(unwrapped, _UNARY_FLOAT_EXPRS):
+            return self._expr_type_kind(unwrapped.this, start_scope)
+        if _LAG_LEAD_EXPRS and isinstance(unwrapped, _LAG_LEAD_EXPRS):
+            kinds = [self._expr_type_kind(unwrapped.this, start_scope)]
+            if unwrapped.args.get("default") is not None:
+                kinds.append(self._expr_type_kind(unwrapped.args.get("default"), start_scope))
+            k = kinds[0]
+            for extra_k in kinds[1:]:
+                k = _merge_kinds(k, extra_k)
+            return k
+        if _BINARY_FLOAT_EXPRS and isinstance(unwrapped, _BINARY_FLOAT_EXPRS):
+            return (
+                "float"
+                if (self._is_float_expr(unwrapped.this, start_scope) or self._is_float_expr(unwrapped.expression, start_scope))
+                else "numeric"
+            )
+        if isinstance(unwrapped, exp.Anonymous):
+            fname = (unwrapped.name or "").upper()
+            if fname.startswith(
+                ("STDDEV", "VARIANCE", "VAR_", "MEDIAN", "QUANTILE", "PERCENTILE", "ARG_MAX", "ARG_MIN", "CORR")
+            ):
+                args_to_check = unwrapped.expressions[:2] if fname.startswith("CORR") else unwrapped.expressions[:1]
+                return "float" if any(self._is_float_expr(arg, start_scope) for arg in args_to_check) else "numeric"
+            if fname in (
+                "FLOOR", "CEIL", "CEILING", "TRUNC", "TRUNCATE",
+                "SQRT", "CBRT", "EXP", "LN", "LOG", "LOG2", "LOG10",
+                "POW", "POWER", "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN", "ATAN2",
+                "SINH", "COSH", "TANH", "HYPOT", "FMOD",
+                "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE", "LAG", "LEAD",
+            ):
+                return "float" if any(self._is_float_expr(arg, start_scope) for arg in unwrapped.expressions) else "numeric"
+            return "other"
+        if isinstance(unwrapped, (exp.Least, exp.Greatest, exp.Coalesce)):
+            args = [unwrapped.this, *(unwrapped.expressions or [])]
+            kinds = [self._expr_type_kind(a, start_scope) for a in args if a is not None]
+            if not kinds:
+                return "null"
+            res = kinds[0]
+            for ek in kinds[1:]:
+                res = _merge_kinds(res, ek)
+            return res
+        if isinstance(unwrapped, exp.If):
+            branches = [unwrapped.args.get("true"), unwrapped.args.get("false")]
+            kinds = [self._expr_type_kind(b, start_scope) for b in branches if b is not None]
+            if not kinds:
+                return "null"
+            res = kinds[0]
+            for ek in kinds[1:]:
+                res = _merge_kinds(res, ek)
+            return res
+        if isinstance(unwrapped, exp.Nullif):
+            return self._expr_type_kind(unwrapped.this, start_scope)
+        if isinstance(unwrapped, exp.Case):
+            branches = [if_node.args.get("true") for if_node in (unwrapped.args.get("ifs") or [])]
+            if unwrapped.args.get("default") is not None:
+                branches.append(unwrapped.args.get("default"))
+            kinds = [self._expr_type_kind(b, start_scope) for b in branches if b is not None]
+            if not kinds:
+                return "null"
+            res = kinds[0]
+            for ek in kinds[1:]:
+                res = _merge_kinds(res, ek)
+            return res
+        if isinstance(unwrapped, (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod)):
+            if self._is_float_expr(unwrapped.left, start_scope) or self._is_float_expr(unwrapped.right, start_scope):
+                return "float"
+            return "numeric"
+        return "other"
+
+    def _is_float_expr(self, node: t.Optional[exp.Expression], start_scope: t.Optional[exp.Expression] = None) -> bool:
+        return self._expr_type_kind(node, start_scope) == "float"
+
+    def _resolve_values(self, node: exp.Values) -> None:
+        col_kinds: t.List[str] = []
+        val_scope = node.find_ancestor(*_SCOPE_TYPES)
+        for row_expr in node.expressions:
+            elems = row_expr.expressions if isinstance(row_expr, exp.Tuple) else [row_expr]
+            for idx, elem in enumerate(elems):
+                ek = self._expr_type_kind(elem, val_scope)
+                if idx < len(col_kinds):
+                    col_kinds[idx] = _merge_kinds(col_kinds[idx], ek)
+                else:
+                    col_kinds.append(ek)
+        alias_node = node.args.get("alias")
+        alias_cols = alias_node.columns if isinstance(alias_node, exp.TableAlias) and alias_node.columns else []
+        pos_list: t.List[OrderedColInfo] = [
+            (
+                alias_cols[i].name.lower() if i < len(alias_cols) and alias_cols[i].name else f"col{i}",
+                k,
+                set(),
+                set(),
+                set(),
+            )
+            for i, k in enumerate(col_kinds)
+        ]
+        self.query_pos_cols[id(node)] = pos_list
+        out_f, out_nn, out_a = _pos_to_col_sets(pos_list)
+        self.query_float_cols[id(node)] = out_f
+        self.query_non_num_cols[id(node)] = out_nn
+        self.query_all_cols[id(node)] = out_a
+
+    def _resolve_cte(self, node: exp.CTE) -> None:
+        self._resolve_query_node(node.this)
+        inner_id = id(node.this)
+        out_set = set(self.query_float_cols.get(inner_id, ()))
+        out_nn = set(self.query_non_num_cols.get(inner_id, ()))
+        out_all = set(self.query_all_cols.get(inner_id, ()))
+        inner_pos = self.query_pos_cols.get(inner_id)
+        out_pos = list(inner_pos) if inner_pos is not None else None
+        alias_node = node.args.get("alias")
+        if isinstance(alias_node, exp.TableAlias) and alias_node.columns:
+            if inner_pos is not None and len(alias_node.columns) == len(inner_pos):
+                out_pos = [
+                    (col_id.name.lower() if col_id.name else None, kind, sub_f, sub_nn, sub_a)
+                    for col_id, (_, kind, sub_f, sub_nn, sub_a) in zip(alias_node.columns, inner_pos)
+                ]
+                out_set, out_nn, out_all = _pos_to_col_sets(out_pos)
+            elif isinstance(node.this, exp.Values):
+                out_all = {col_id.name.lower() for col_id in alias_node.columns if col_id.name}
+        self.cte_float_cols[id(node)] = out_set
+        self.cte_non_num_cols[id(node)] = out_nn
+        self.cte_all_cols[id(node)] = out_all
+        self.cte_pos_cols[id(node)] = out_pos
+
+    def _resolve_subquery(self, node: exp.Subquery) -> None:
+        self._resolve_query_node(node.this)
+        inner_id = id(node.this)
+        out_set = set(self.query_float_cols.get(inner_id, ()))
+        out_nn = set(self.query_non_num_cols.get(inner_id, ()))
+        out_all = set(self.query_all_cols.get(inner_id, ()))
+        inner_pos = self.query_pos_cols.get(inner_id)
+        out_pos = list(inner_pos) if inner_pos is not None else None
+        alias_node = node.args.get("alias")
+        if isinstance(alias_node, exp.TableAlias) and alias_node.columns:
+            if inner_pos is not None and len(alias_node.columns) == len(inner_pos):
+                out_pos = [
+                    (col_id.name.lower() if col_id.name else None, kind, sub_f, sub_nn, sub_a)
+                    for col_id, (_, kind, sub_f, sub_nn, sub_a) in zip(alias_node.columns, inner_pos)
+                ]
+                out_set, out_nn, out_all = _pos_to_col_sets(out_pos)
+            elif isinstance(node.this, exp.Values):
+                out_all = {col_id.name.lower() for col_id in alias_node.columns if col_id.name}
+        self.subquery_float_cols[id(node)] = out_set
+        self.subquery_non_num_cols[id(node)] = out_nn
+        self.subquery_all_cols[id(node)] = out_all
+        self.subquery_pos_cols[id(node)] = out_pos
+        if node.alias:
+            sc = node.find_ancestor(*_SCOPE_TYPES)
+            sc_id = id(sc) if sc else "root"
+            self.subq_by_scope.setdefault(sc_id, {})[node.alias.lower()] = out_set
+            self.subq_nn_by_scope.setdefault(sc_id, {})[node.alias.lower()] = out_nn
+            self.subq_all_by_scope.setdefault(sc_id, {})[node.alias.lower()] = out_all
+
+    def _resolve_set_operation(self, node: exp.SetOperation, with_exp: t.Any) -> None:
+        for child_q in node.find_all(exp.Subquery, exp.Select, exp.SetOperation, exp.Values):
+            if child_q is node:
+                continue
+            if isinstance(with_exp, exp.With) and child_q.find_ancestor(exp.With) is with_exp:
+                continue
+            if child_q.find_ancestor(exp.Select, exp.SetOperation) is node:
+                self._resolve_query_node(child_q)
+        self._resolve_query_node(node.left)
+        self._resolve_query_node(node.right)
+        left_id, right_id = id(node.left), id(node.right)
+        lpos = self.query_pos_cols.get(left_id)
+        rpos = self.query_pos_cols.get(right_id)
+        if lpos is not None and rpos is not None and len(lpos) == len(rpos):
+            merged_pos = []
+            for l_entry, r_entry in zip(lpos, rpos):
+                merged_nn_sub = l_entry[3] | r_entry[3]
+                merged_f_sub = (l_entry[2] | r_entry[2]) - merged_nn_sub
+                merged_pos.append((
+                    l_entry[0],
+                    _merge_kinds(l_entry[1], r_entry[1]),
+                    merged_f_sub,
+                    merged_nn_sub,
+                    l_entry[4] | r_entry[4],
+                ))
+            self.query_pos_cols[id(node)] = merged_pos
+            out_f, out_nn, out_a = _pos_to_col_sets(merged_pos)
+            self.query_float_cols[id(node)] = out_f
+            self.query_non_num_cols[id(node)] = out_nn
+            self.query_all_cols[id(node)] = out_a
+        else:
+            merged_nn = self.query_non_num_cols.get(left_id, set()) | self.query_non_num_cols.get(right_id, set())
+            self.query_non_num_cols[id(node)] = merged_nn
+            self.query_float_cols[id(node)] = (
+                self.query_float_cols.get(left_id, set()) | self.query_float_cols.get(right_id, set())
+            ) - merged_nn
+            self.query_all_cols[id(node)] = self.query_all_cols.get(left_id, set()) | self.query_all_cols.get(right_id, set())
+            self.query_pos_cols[id(node)] = None
+
+    def _resolve_select(self, node: exp.Select, with_exp: t.Any) -> None:
+        for child_q in node.find_all(exp.Subquery, exp.Select, exp.SetOperation, exp.Values):
+            if child_q is node:
+                continue
+            if isinstance(with_exp, exp.With) and child_q.find_ancestor(exp.With) is with_exp:
+                continue
+            if child_q.find_ancestor(exp.Select, exp.SetOperation) is node:
+                self._resolve_query_node(child_q)
+
+        out_set: t.Set[str] = set()
+        out_nn: t.Set[str] = set()
+        out_all: t.Set[str] = set()
+        pos_list: t.Optional[t.List[OrderedColInfo]] = []
+        alias_set: t.Set[str] = set()
+        alias_nn_set: t.Set[str] = set()
+        alias_all_set: t.Set[str] = set()
+        for proj in node.expressions:
+            if isinstance(proj, exp.Star) or (isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star)):
+                rel_l = proj.table.lower() if isinstance(proj, exp.Column) and proj.table else None
+                direct = self._direct_relation_sources(node, rel_l)
+                for _, _, fset, nnset, aset, src_pos in direct:
+                    out_set.update(fset)
+                    out_nn.update(nnset)
+                    out_all.update(aset)
+                    if pos_list is not None:
+                        if src_pos is not None:
+                            pos_list.extend(src_pos)
+                        else:
+                            pos_list = None
+                if not direct:
+                    pos_list = None
+            elif isinstance(proj, exp.Alias):
+                kind = self._expr_type_kind(proj.this, node)
+                sub_f, sub_nn, sub_a = self._expr_struct_subpaths(proj.this, node)
+                aname = proj.alias.lower() if proj.alias else None
+                if aname:
+                    out_all.add(aname)
+                    alias_all_set.add(aname)
+                    if kind == "float":
+                        out_set.add(aname)
+                        alias_set.add(aname)
+                    elif kind == "other":
+                        out_nn.add(aname)
+                        alias_nn_set.add(aname)
+                    for sp in sub_f:
+                        path = f"{aname}.{sp}"
+                        out_set.add(path)
+                        alias_set.add(path)
+                    for sp in sub_nn:
+                        path = f"{aname}.{sp}"
+                        out_nn.add(path)
+                        alias_nn_set.add(path)
+                    for sp in sub_a:
+                        path = f"{aname}.{sp}"
+                        out_all.add(path)
+                        alias_all_set.add(path)
+                if pos_list is not None:
+                    pos_list.append((aname, kind, sub_f, sub_nn, sub_a))
+            elif isinstance(proj, (exp.Column, exp.Dot)):
+                kind = self._expr_type_kind(proj, node)
+                sub_f, sub_nn, sub_a = self._expr_struct_subpaths(proj, node)
+                parts = _extract_col_parts(proj)
+                cname = parts[-1].lower() if parts else None
+                if cname:
+                    out_all.add(cname)
+                    if kind == "float":
+                        out_set.add(cname)
+                    elif kind == "other":
+                        out_nn.add(cname)
+                    for sp in sub_f:
+                        out_set.add(f"{cname}.{sp}")
+                    for sp in sub_nn:
+                        out_nn.add(f"{cname}.{sp}")
+                    for sp in sub_a:
+                        out_all.add(f"{cname}.{sp}")
+                if pos_list is not None:
+                    pos_list.append((cname, kind, sub_f, sub_nn, sub_a))
+            else:
+                if pos_list is not None:
+                    pos_list.append((None, self._expr_type_kind(proj, node), set(), set(), set()))
+        self.query_float_cols[id(node)] = out_set
+        self.query_non_num_cols[id(node)] = out_nn
+        self.query_all_cols[id(node)] = out_all
+        self.query_pos_cols[id(node)] = pos_list
+        self.select_alias_floats[id(node)] = alias_set
+        self.select_alias_non_num[id(node)] = alias_nn_set
+        self.select_alias_all[id(node)] = alias_all_set
+
+    def _resolve_query_node(self, node: t.Optional[exp.Expression]) -> None:
+        if node is None or id(node) in self.resolved_nodes:
+            return
+        self.resolved_nodes.add(id(node))
+
+        with_exp = node.args.get("with_") if isinstance(node, (exp.Select, exp.SetOperation, exp.Update, exp.Delete)) else None
+        if isinstance(with_exp, exp.With):
+            for cte in with_exp.expressions:
+                self._resolve_query_node(cte)
+
+        if isinstance(node, exp.Values):
+            self._resolve_values(node)
+        elif isinstance(node, exp.CTE):
+            self._resolve_cte(node)
+        elif isinstance(node, exp.Subquery):
+            self._resolve_subquery(node)
+        elif isinstance(node, exp.SetOperation):
+            self._resolve_set_operation(node, with_exp)
+        elif isinstance(node, exp.Select):
+            self._resolve_select(node, with_exp)
+        else:
+            for child_q in node.find_all(exp.Select, exp.SetOperation, exp.Subquery, exp.CTE, exp.Values):
+                self._resolve_query_node(child_q)
+
+    def _rewrite_between_nodes(self) -> None:
+        for bet_node in sorted(
+            self.parsed_ast.find_all(exp.Between),
+            key=_ancestor_depth,
+            reverse=True,
+        ):
+            if bet_node.find(exp.Any, exp.All) is not None:
+                continue
+            bet_scope = bet_node.find_ancestor(*_SCOPE_TYPES)
+            if (
+                self._is_float_expr(bet_node.this, bet_scope)
+                or self._is_float_expr(bet_node.args["low"], bet_scope)
+                or self._is_float_expr(bet_node.args["high"], bet_scope)
+            ):
+                if bet_node.args.get("symmetric"):
+                    replacement = exp.Paren(
+                        this=exp.or_(
+                            exp.Paren(
+                                this=exp.and_(
+                                    exp.GTE(this=bet_node.this.copy(), expression=bet_node.args["low"].copy()),
+                                    exp.LTE(this=bet_node.this.copy(), expression=bet_node.args["high"].copy()),
+                                )
+                            ),
+                            exp.Paren(
+                                this=exp.and_(
+                                    exp.GTE(this=bet_node.this.copy(), expression=bet_node.args["high"].copy()),
+                                    exp.LTE(this=bet_node.this.copy(), expression=bet_node.args["low"].copy()),
+                                )
+                            ),
+                        )
+                    )
+                else:
+                    replacement = exp.Paren(
+                        this=exp.and_(
+                            exp.GTE(this=bet_node.this.copy(), expression=bet_node.args["low"].copy()),
+                            exp.LTE(this=bet_node.this.copy(), expression=bet_node.args["high"].copy()),
+                        )
+                    )
+                bet_node.replace(replacement)
+
+    def _rewrite_quantified_comparison(
+        self,
+        cmp_node: exp.Expression,
+        cmp_scope: t.Optional[exp.Expression],
+        quant_idx: int,
+    ) -> bool:
+        if cmp_node.this.find(exp.Any, exp.All) is not None:
+            return False
+        quant = cmp_node.expression
+        is_all = isinstance(quant, exp.All)
+        inner = quant.this
+        rhs_inner = inner.this if isinstance(inner, exp.Subquery) else inner
+        lhs_is_float = self._is_float_expr(cmp_node.this, cmp_scope)
+        if isinstance(rhs_inner, (exp.Select, exp.SetOperation, exp.Values)):
+            rhs_is_float = self._is_float_expr(rhs_inner, cmp_scope)
+        else:
+            rhs_elems = getattr(rhs_inner, "expressions", None)
+            rhs_is_float = (
+                any(self._is_float_expr(e, cmp_scope) for e in rhs_elems)
+                if rhs_elems
+                else self._is_float_expr(rhs_inner, cmp_scope)
+            )
+        if not lhs_is_float and not rhs_is_float:
+            return False
+
+        q_alias = f"__nan_q{quant_idx}"
+        v_alias = f"__nan_v{quant_idx}"
+        v_col = exp.column(v_alias, table=q_alias)
+        table_alias = exp.TableAlias(
+            this=exp.to_identifier(q_alias),
+            columns=[exp.to_identifier(v_alias)],
+        )
+        if isinstance(rhs_inner, (exp.Select, exp.SetOperation, exp.Values)):
+            from_src: exp.Expression = exp.Subquery(this=rhs_inner.copy(), alias=table_alias)
+        else:
+            from_src = exp.Unnest(expressions=[rhs_inner.copy()], alias=table_alias)
+
+        q_null_checks: t.List[exp.Expression] = []
+        if not _is_non_null_literal(cmp_node.this):
+            q_null_checks.append(exp.Is(this=exp.Paren(this=cmp_node.this.copy()), expression=exp.Null()))
+        q_null_checks.append(exp.Is(this=exp.Paren(this=v_col.copy()), expression=exp.Null()))
+        q_null_cond = exp.or_(*q_null_checks) if len(q_null_checks) > 1 else q_null_checks[0]
+
+        q_nan_checks: t.List[exp.Expression] = []
+        if lhs_is_float and not _is_non_null_literal(cmp_node.this):
+            q_nan_checks.append(exp.Anonymous(this="isnan", expressions=[exp.Paren(this=cmp_node.this.copy())]))
+        if rhs_is_float:
+            q_nan_checks.append(exp.Anonymous(this="isnan", expressions=[exp.Paren(this=v_col.copy())]))
+        if not q_nan_checks:
+            return False
+        q_nan_cond = exp.or_(*q_nan_checks) if len(q_nan_checks) > 1 else q_nan_checks[0]
+
+        else_cmp = type(cmp_node)(this=exp.Paren(this=cmp_node.this.copy()), expression=v_col.copy())
+        inner_case = (
+            exp.Case()
+            .when(q_null_cond, exp.Null())
+            .when(q_nan_cond, exp.false())
+            .else_(else_cmp)
+        )
+        inner_sel = exp.select(inner_case).from_(from_src)
+        quant_wrapped = exp.All(this=inner_sel) if is_all else exp.Any(this=exp.Subquery(this=inner_sel))
+        cmp_node.replace(exp.Paren(this=exp.EQ(this=exp.true(), expression=quant_wrapped)))
+        return True
+
+    def _rewrite_comparisons(self) -> None:
+        quant_counter = 0
+        for cmp_node in sorted(
+            self.parsed_ast.find_all(exp.LT, exp.LTE, exp.GT, exp.GTE),
+            key=_ancestor_depth,
+            reverse=True,
+        ):
+            cmp_scope = cmp_node.find_ancestor(*_SCOPE_TYPES)
+            if isinstance(cmp_node.expression, (exp.All, exp.Any)):
+                if self._rewrite_quantified_comparison(cmp_node, cmp_scope, quant_counter + 1):
+                    quant_counter += 1
+                continue
+
+            if cmp_node.find(exp.Any, exp.All) is not None:
+                continue
+            if not (self._is_float_expr(cmp_node.this, cmp_scope) or self._is_float_expr(cmp_node.expression, cmp_scope)):
+                continue
+
+            null_checks: t.List[exp.Expression] = []
+            nan_checks: t.List[exp.Expression] = []
+            for side in (cmp_node.this, cmp_node.expression):
+                if not _is_non_null_literal(side):
+                    null_checks.append(exp.Is(this=exp.Paren(this=side.copy()), expression=exp.Null()))
+                    if self._is_float_expr(side, cmp_scope):
+                        nan_checks.append(exp.Anonymous(this="isnan", expressions=[exp.Paren(this=side.copy())]))
+
+            if not nan_checks:
+                continue
+            nan_cond = exp.or_(*nan_checks) if len(nan_checks) > 1 else nan_checks[0]
+
+            case_node = exp.Case()
+            if null_checks:
+                null_cond = exp.or_(*null_checks) if len(null_checks) > 1 else null_checks[0]
+                case_node = case_node.when(null_cond, exp.Null())
+            case_node = case_node.when(nan_cond, exp.false()).else_(cmp_node.copy())
+            cmp_node.replace(exp.Paren(this=case_node))
+
+
+def rewrite_float_nan_comparisons(
+    parsed_ast: exp.Expression,
+    extractor: t.Optional[TablePushdownExtractor] = None,
+    float_cols_by_tid: t.Optional[t.Dict[int, t.Set[str]]] = None,
+    float_cols_by_alias: t.Optional[t.Dict[str, t.Set[str]]] = None,
+    all_cols_by_tid: t.Optional[t.Dict[int, t.Set[str]]] = None,
+    all_cols_by_alias: t.Optional[t.Dict[str, t.Set[str]]] = None,
+    non_numeric_cols_by_tid: t.Optional[t.Dict[int, t.Set[str]]] = None,
+    non_numeric_cols_by_alias: t.Optional[t.Dict[str, t.Set[str]]] = None,
+    ordered_cols_by_tid: t.Optional[t.Dict[int, t.List[OrderedColInfo]]] = None,
+) -> None:
+    """Aligns DuckDB float/double ordering (`<`, `<=`, `>`, `>=`, `BETWEEN`) with IEEE-754 + SQL 3VL NaN semantics."""
+    _FloatNaNRewriter(
+        parsed_ast=parsed_ast,
+        extractor=extractor,
+        float_cols_by_tid=float_cols_by_tid,
+        float_cols_by_alias=float_cols_by_alias,
+        all_cols_by_tid=all_cols_by_tid,
+        all_cols_by_alias=all_cols_by_alias,
+        non_numeric_cols_by_tid=non_numeric_cols_by_tid,
+        non_numeric_cols_by_alias=non_numeric_cols_by_alias,
+        ordered_cols_by_tid=ordered_cols_by_tid,
+    ).rewrite()
