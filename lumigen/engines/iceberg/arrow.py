@@ -33,6 +33,16 @@ def _format_uuid_bytes(b: bytes) -> str:
     return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
 
 
+def _parse_iso_time(val: str) -> datetime.time:
+    """Parses an ISO-8601 time string, padding or truncating fractional seconds to microseconds."""
+    s = val.strip()
+    if "." in s:
+        hhmmss, frac = s.split(".", 1)
+        if frac.isdigit():
+            s = f"{hhmmss}.{(frac + '000000')[:6]}"
+    return datetime.time.fromisoformat(s)
+
+
 def _contains_extension_type(dtype: pa.DataType) -> bool:
     if isinstance(dtype, pa.BaseExtensionType):
         return True
@@ -516,7 +526,7 @@ def cast_array_to_type(
         pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type) or pa.types.is_string_view(arr.type)
     ):
         return pa.array(
-            [datetime.time.fromisoformat(v.strip()) if v is not None else None for v in arr.to_pylist()],
+            [_parse_iso_time(v) if v is not None else None for v in arr.to_pylist()],
             type=target_type,
         )
     if pa.types.is_timestamp(arr.type) and pa.types.is_timestamp(target_type):
@@ -546,6 +556,13 @@ def cast_array_to_type(
             else:
                 child_arrays.append(_nulls_for_type(len(arr), target_field.type))
         return pa.StructArray.from_arrays(child_arrays, fields=list(target_type), mask=mask)
+    if pa.types.is_fixed_size_list(arr.type) and pa.types.is_fixed_size_list(target_type):
+        if arr.type.list_size == target_type.list_size:
+            list_size = arr.type.list_size
+            values = arr.values.slice(arr.offset * list_size, len(arr) * list_size)
+            cast_values = cast_array_to_type(values, target_type.value_type)
+            mask = arr.is_null() if arr.null_count > 0 else None
+            return pa.FixedSizeListArray.from_arrays(cast_values, type=target_type, mask=mask)
     if pa.types.is_fixed_size_list(arr.type) and (
         pa.types.is_list(target_type) or pa.types.is_large_list(target_type)
     ):
@@ -617,7 +634,7 @@ def repeat_arrow_scalar(val: t.Any, num_rows: int, target_type: pa.DataType) -> 
     if isinstance(val, UUID):
         val = val.bytes if (pa.types.is_fixed_size_binary(target_type) or pa.types.is_binary(target_type)) else str(val)
     elif isinstance(val, str) and pa.types.is_time(target_type):
-        val = datetime.time.fromisoformat(val.strip())
+        val = _parse_iso_time(val)
     typed_scalar = cast_array_to_type(pa.array([val]), target_type)[0]
     return pa.repeat(typed_scalar, num_rows)
 

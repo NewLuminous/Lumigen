@@ -4,10 +4,11 @@ import datetime
 import math
 import typing as t
 import uuid
+import duckdb
 import pyarrow as pa
 import pyarrow.compute as pc
 from sqlglot import exp
-from pyiceberg.expressions import AlwaysFalse, And, BooleanExpression, EqualTo, IsNull
+from pyiceberg.expressions import AlwaysFalse, And, BooleanExpression, EqualTo, IsNull, NotNaN
 from pyiceberg.table import ALWAYS_TRUE
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.types import (
@@ -28,10 +29,8 @@ if t.TYPE_CHECKING:
 
 from engines.iceberg.dialect import IcebergDuckDB
 from engines.iceberg.nan_rewrite import (
-    collect_all_paths,
     collect_arrow_paths,
-    collect_float_paths,
-    collect_non_numeric_paths,
+    collect_schema_path_info,
     has_unsafe_negated_float_pred,
     rewrite_float_nan_comparisons,
 )
@@ -108,6 +107,18 @@ class _MergeContext:
     rows_to_write: t.List[pa.Table] = field(default_factory=list)
     mutated_rows: int = 0
     deleted_rows: int = 0
+
+
+@dataclass
+class _ParsedMergeBranch:
+    branch_id: int
+    is_matched: bool
+    by_source: bool
+    condition: t.Optional[exp.Condition]
+    action_kind: str
+    then_node: t.Optional[exp.Expression]
+    assignments: t.Optional[t.Dict[str, exp.Expression]] = None
+    insert_exprs: t.Optional[t.Dict[str, exp.Expression]] = None
 
 
 class DMLExecutor:
@@ -265,18 +276,32 @@ class DMLExecutor:
                     and math.isnan(val)
                 )
                 is_non_native_part = isinstance(field.field_type, UUIDType) or is_nan_part
+                is_finite_float_part = (
+                    isinstance(field.field_type, (FloatType, DoubleType))
+                    and val is not None
+                    and not is_nan_part
+                )
                 if is_non_native_part:
                     has_non_native_static_part = True
                 if val is None:
                     preds.append(IsNull(field.name))
                     static_sql_preds.append(exp.Is(this=_qcol(field.name), expression=exp.Null()))
                 else:
-                    if not is_non_native_part:
-                        preds.append(EqualTo(field.name, val))
-                    if is_nan_part:
-                        static_sql_preds.append(exp.Anonymous(this="isnan", expressions=[_qcol(field.name)]))
+                    if is_finite_float_part:
+                        preds.append(And(NotNaN(field.name), EqualTo(field.name, val)))
+                        static_sql_preds.append(
+                            exp.and_(
+                                exp.Not(this=exp.Anonymous(this="isnan", expressions=[_qcol(field.name)])),
+                                exp.EQ(this=_qcol(field.name), expression=p_val_expr.copy()),
+                            )
+                        )
                     else:
-                        static_sql_preds.append(exp.EQ(this=_qcol(field.name), expression=p_val_expr.copy()))
+                        if not is_non_native_part:
+                            preds.append(EqualTo(field.name, val))
+                        if is_nan_part:
+                            static_sql_preds.append(exp.Anonymous(this="isnan", expressions=[_qcol(field.name)]))
+                        else:
+                            static_sql_preds.append(exp.EQ(this=_qcol(field.name), expression=p_val_expr.copy()))
 
             has_dynamic_partition_col = bool(dynamic_partition_cols) and is_overwrite
             if has_dynamic_partition_col and not is_partitioned:
@@ -426,9 +451,8 @@ class DMLExecutor:
                 query_src = exp.select("*").from_(exp.Subquery(this=values_exp.copy()))
         else:
             query_src = parsed_exp.expression
-        if with_exp is not None and isinstance(query_src, exp.Query) and not query_src.args.get("with_"):
-            query_src = query_src.copy()
-            query_src.set("with_", with_exp.copy())
+        if with_exp is not None and isinstance(query_src, exp.Query):
+            query_src = IcebergSQLParser.merge_with_clauses(with_exp, query_src)
         rel = self._query.build_select_relation(query_src)
         return rel.to_arrow_reader(self.batch_size)
 
@@ -502,13 +526,14 @@ class DMLExecutor:
             )
         ):
             first_aligned, stream_reader = build_aligned_record_batch_reader(reader, prep_batch)
+            is_always_false = clauses.overwrite_filter == AlwaysFalse()
             if has_props:
                 props_remove_set = set(props_to_remove or ())
                 with iceberg_tbl.transaction() as tx:
                     if first_aligned is None or stream_reader is None:
-                        if clauses.is_overwrite and iceberg_tbl.current_snapshot() is not None:
+                        if clauses.is_overwrite and not is_always_false and iceberg_tbl.current_snapshot() is not None:
                             tx.delete(delete_filter=clauses.overwrite_filter, case_sensitive=False)
-                    elif clauses.is_overwrite and iceberg_tbl.current_snapshot() is not None:
+                    elif clauses.is_overwrite and not is_always_false and iceberg_tbl.current_snapshot() is not None:
                         tx.overwrite(stream_reader, overwrite_filter=clauses.overwrite_filter, case_sensitive=False)
                     else:
                         tx.append(stream_reader)
@@ -517,11 +542,11 @@ class DMLExecutor:
                 return 0 if (first_aligned is None or stream_reader is None) else rows_counter[0]
 
             if first_aligned is None or stream_reader is None:
-                if clauses.is_overwrite and iceberg_tbl.current_snapshot() is not None:
+                if clauses.is_overwrite and not is_always_false and iceberg_tbl.current_snapshot() is not None:
                     iceberg_tbl.delete(delete_filter=clauses.overwrite_filter, case_sensitive=False)
                 return 0
 
-            if clauses.is_overwrite and iceberg_tbl.current_snapshot() is not None:
+            if clauses.is_overwrite and not is_always_false and iceberg_tbl.current_snapshot() is not None:
                 iceberg_tbl.overwrite(stream_reader, overwrite_filter=clauses.overwrite_filter, case_sensitive=False)
             else:
                 iceberg_tbl.append(stream_reader)
@@ -1595,25 +1620,34 @@ class DMLExecutor:
             self._txn.restore_table_state(target_table, savepoint)
             raise
 
-    def _materialize_merge_source(
+    def _register_merge_source(
         self,
         merge_exp: exp.Merge,
         source_node: exp.Expression,
         df: t.Optional[DataFrame],
-    ) -> pa.Table:
-        if df is None:
-            source_query = exp.select("*").from_(source_node.copy())
-            if merge_exp.args.get("with_"):
-                source_query.set("with_", merge_exp.args["with_"].copy())
-            source_df = self._query.build_select_relation(source_query).to_arrow_table()
-            self._query.clear_registered_tables()
-            return source_df
-        return pa.Table.from_pandas(df, preserve_index=False)
+        source_temp_table: str,
+    ) -> t.Tuple[pa.Schema, bool]:
+        if df is not None:
+            source_df = pa.Table.from_pandas(df, preserve_index=False)
+            self._query.register_temp_table(source_temp_table, source_df)
+            return source_df.schema, source_df.num_rows > 0
+
+        source_query = exp.select("*").from_(source_node.copy())
+        if merge_exp.args.get("with_"):
+            source_query.set("with_", merge_exp.args["with_"].copy())
+        rel = self._query.build_select_relation(source_query)
+        reader = rel.to_arrow_reader(self.batch_size)
+        source_schema = reader.schema
+        self._query.register_batch_stream(source_temp_table, source_schema, reader)
+        self._query.clear_registered_tables(exclude=(source_temp_table,))
+        qsrc = source_temp_table.replace('"', '""')
+        has_rows = self._query.conn.execute(f'SELECT 1 FROM "{qsrc}" LIMIT 1').fetchone() is not None
+        return source_schema, has_rows
 
     def _build_merge_target_pushdown_filter(
         self,
         iceberg_schema: t.Any,
-        source_df: pa.Table,
+        source_temp_table: str,
         resolved_target_join_cols: t.List[str],
         resolved_source_join_cols: t.List[str],
         has_and_join_keys: bool,
@@ -1630,18 +1664,32 @@ class DMLExecutor:
         )
         if has_unpushable_join_col:
             return None
-        src_keys = source_df.select(resolved_source_join_cols).rename_columns(resolved_target_join_cols)
+        num_cols = len(resolved_target_join_cols)
+        cap = self.max_single_key_rows if num_cols == 1 else self.max_composite_rows
+        sel_cols = [_qalias(_qcol(sc), tc) for sc, tc in zip(resolved_source_join_cols, resolved_target_join_cols)]
         # SQL '=' never matches NULLs; drop rows with any NULL join key before pushdown
-        non_null_keys = src_keys.drop_null()
-        if len(non_null_keys) == 0:
+        non_null_preds = [
+            exp.Not(this=exp.Is(this=_qcol(sc), expression=exp.Null()))
+            for sc in resolved_source_join_cols
+        ]
+        sel_keys = (
+            exp.select(*sel_cols)
+            .distinct()
+            .from_(_qtable(source_temp_table))
+            .where(exp.and_(*non_null_preds) if len(non_null_preds) > 1 else non_null_preds[0])
+            .limit(cap + 1)
+        )
+        unique_src_keys = self._query.conn.sql(sel_keys.sql(IcebergDuckDB)).to_arrow_table()
+        if len(unique_src_keys) == 0:
             return AlwaysFalse()
-        unique_src_keys = deduplicate_keys(non_null_keys, resolved_target_join_cols)
+        if self._exceeds_key_filter_cap(len(unique_src_keys), num_cols):
+            return None
         has_nan_join_key = any(
             pa.types.is_floating(unique_src_keys.schema.field(c).type)
             and bool(pc.any(pc.is_nan(unique_src_keys.column(c))).as_py())
             for c in resolved_target_join_cols
         )
-        if not has_nan_join_key and not self._exceeds_key_filter_cap(len(unique_src_keys), len(resolved_target_join_cols)):
+        if not has_nan_join_key:
             return build_null_safe_match_filter(unique_src_keys, resolved_target_join_cols, deduplicated=True)
         return None
 
@@ -1752,15 +1800,11 @@ class DMLExecutor:
             ctx.deleted_rows += len(deleted_df)
             ctx.keys_to_overwrite.append(deleted_df.select(ctx.overwrite_key_cols))
 
-    def _execute_merge_update_branch(
+    def _parse_merge_update_assignments(
         self,
         ctx: _MergeContext,
         then_node: exp.Expression,
-        by_source: bool,
-        final_condition: t.Optional[exp.Expression],
-        include_rid: bool,
-        check_matched_cardinality: bool,
-    ) -> None:
+    ) -> t.Dict[str, exp.Expression]:
         update_assignments: t.Dict[str, exp.Expression] = {}
         for assignment in then_node.expressions:
             if isinstance(assignment, exp.Star):
@@ -1786,6 +1830,24 @@ class DMLExecutor:
                     )
                 else:
                     update_assignments[col] = assignment.expression
+        return update_assignments
+
+    def _execute_merge_update_branch(
+        self,
+        ctx: _MergeContext,
+        then_node: exp.Expression,
+        by_source: bool,
+        final_condition: t.Optional[exp.Expression],
+        include_rid: bool,
+        check_matched_cardinality: bool,
+        *,
+        parsed_assignments: t.Optional[t.Dict[str, exp.Expression]] = None,
+    ) -> None:
+        update_assignments = (
+            parsed_assignments
+            if parsed_assignments is not None
+            else self._parse_merge_update_assignments(ctx, then_node)
+        )
 
         select_exprs = []
         old_key_aliases = []
@@ -1825,12 +1887,11 @@ class DMLExecutor:
             ctx.mutated_rows += aligned_upd.num_rows
             ctx.rows_to_write.append(aligned_upd)
 
-    def _execute_merge_insert_branch(
+    def _parse_merge_insert_exprs(
         self,
         ctx: _MergeContext,
         then_node: exp.Expression,
-        final_condition: t.Optional[exp.Expression],
-    ) -> None:
+    ) -> t.Dict[str, exp.Expression]:
         if isinstance(then_node.this, (exp.Tuple, exp.Schema)):
             # INSERT (column1 [, ...] ) VALUES ( expr | DEFAULT )
             insert_cols = []
@@ -1869,13 +1930,26 @@ class DMLExecutor:
         else:
             raise ValueError(f"Unsupported INSERT expression in MERGE: {then_node.expression}")
 
-        insert_col_set = SQLIdentifierSet(insert_cols)
-        select_exprs = [_qalias(val.copy(), col) for col, val in zip(insert_cols, insert_vals)]
+        expr_map = {col: val for col, val in zip(insert_cols, insert_vals)}
         for col in ctx.target_columns:
-            if col not in insert_col_set:
-                select_exprs.append(
-                    _qalias(_default_expr_for_col(ctx.iceberg_tbl, col, iceberg_schema=ctx.iceberg_schema), col)
-                )
+            if col not in expr_map:
+                expr_map[col] = _default_expr_for_col(ctx.iceberg_tbl, col, iceberg_schema=ctx.iceberg_schema)
+        return expr_map
+
+    def _execute_merge_insert_branch(
+        self,
+        ctx: _MergeContext,
+        then_node: exp.Expression,
+        final_condition: t.Optional[exp.Expression],
+        *,
+        parsed_insert_exprs: t.Optional[t.Dict[str, exp.Expression]] = None,
+    ) -> None:
+        expr_map = (
+            parsed_insert_exprs
+            if parsed_insert_exprs is not None
+            else self._parse_merge_insert_exprs(ctx, then_node)
+        )
+        select_exprs = [_qalias(expr_map[col].copy(), col) for col in ctx.target_columns]
 
         join_exp = exp.Join(this=ctx.target_ref_node.copy(), on=ctx.on_condition.copy(), kind="ANTI")
         select_exp = exp.select(*select_exprs).from_(ctx.source_ref_node.copy()).join(join_exp)
@@ -1893,6 +1967,213 @@ class DMLExecutor:
             )
             ctx.mutated_rows += aligned_ins.num_rows
             ctx.rows_to_write.append(aligned_ins)
+
+    def _execute_merge_group_per_branch(
+        self,
+        ctx: _MergeContext,
+        branches: t.List[_ParsedMergeBranch],
+        include_rid: bool,
+        check_matched_cardinality: bool,
+    ) -> None:
+        prev_conds: t.List[t.Optional[exp.Condition]] = []
+        for branch in branches:
+            effective_conds = [branch.condition.copy()] if branch.condition else []
+            for prev_cond in prev_conds:
+                effective_conds.append(exp.false() if prev_cond is None else _negate_is_true(prev_cond))
+            prev_conds.append(None if branch.condition is None else branch.condition.copy())
+            final_condition = exp.and_(*effective_conds) if effective_conds else None
+
+            if branch.action_kind == "DO_NOTHING":
+                continue
+            if branch.action_kind == "DELETE":
+                self._execute_merge_delete_branch(
+                    ctx, branch.by_source, final_condition, include_rid, check_matched_cardinality
+                )
+            elif branch.action_kind == "UPDATE":
+                assert branch.then_node is not None
+                self._execute_merge_update_branch(
+                    ctx,
+                    branch.then_node,
+                    branch.by_source,
+                    final_condition,
+                    include_rid,
+                    check_matched_cardinality,
+                    parsed_assignments=branch.assignments,
+                )
+            elif branch.action_kind == "INSERT":
+                assert branch.then_node is not None
+                self._execute_merge_insert_branch(
+                    ctx,
+                    branch.then_node,
+                    final_condition,
+                    parsed_insert_exprs=branch.insert_exprs,
+                )
+
+    def _execute_merge_fused_group(
+        self,
+        ctx: _MergeContext,
+        reachable: t.List[_ParsedMergeBranch],
+        is_matched: bool,
+        by_source: bool,
+        include_rid: bool,
+        check_matched_cardinality: bool,
+    ) -> None:
+        active = [b for b in reachable if b.action_kind != "DO_NOTHING"]
+        if len(active) <= 1 or (
+            not is_matched and not by_source and any(b.action_kind != "INSERT" for b in active)
+        ) or (
+            (is_matched or by_source) and any(b.action_kind not in ("DELETE", "UPDATE") for b in active)
+        ):
+            self._execute_merge_group_per_branch(ctx, reachable, include_rid, check_matched_cardinality)
+            return
+
+        branch_col = _make_internal_col(ctx.target_columns, "__iceberg_merge_branch")
+        case_branch = exp.Case()
+        has_unconditional = False
+        for b in reachable:
+            w_cond = exp.true() if b.condition is None else b.condition.copy()
+            case_branch = case_branch.when(w_cond, exp.Literal.number(b.branch_id))
+            if b.condition is None:
+                has_unconditional = True
+                break
+        if not has_unconditional:
+            case_branch = case_branch.else_(exp.Literal.number(0))
+
+        active_ids = [b.branch_id for b in active]
+        branch_filter = exp.In(
+            this=_qcol(branch_col),
+            expressions=[exp.Literal.number(bid) for bid in active_ids],
+        )
+
+        if not is_matched and not by_source:
+            select_exprs: t.List[exp.Expression] = [_qalias(case_branch, branch_col)]
+            for col in ctx.target_columns:
+                col_case = exp.Case()
+                uncond_seen = False
+                for b in reachable:
+                    w_cond = exp.true() if b.condition is None else b.condition.copy()
+                    ins_val = (
+                        b.insert_exprs[col].copy()
+                        if b.action_kind == "INSERT" and b.insert_exprs is not None
+                        else exp.Null()
+                    )
+                    col_case = col_case.when(w_cond, ins_val)
+                    if b.condition is None:
+                        uncond_seen = True
+                        break
+                if not uncond_seen:
+                    col_case = col_case.else_(exp.Null())
+                select_exprs.append(_qalias(col_case, col))
+
+            join_exp = exp.Join(this=ctx.target_ref_node.copy(), on=ctx.on_condition.copy(), kind="ANTI")
+            inner_select = exp.select(*select_exprs).from_(ctx.source_ref_node.copy()).join(join_exp)
+            self._register_merge_branch_tables(ctx, inner_select)
+            outer_with = inner_select.args.pop("with_", None)
+            outer_sel = (
+                exp.select(exp.Star())
+                .from_(exp.Subquery(this=inner_select, alias=exp.TableAlias(this=exp.to_identifier("__merge_fused"))))
+                .where(branch_filter)
+            )
+            if outer_with is not None:
+                outer_sel.set("with_", outer_with)
+
+            try:
+                fused_df = self._query.conn.sql(outer_sel.sql(IcebergDuckDB)).to_arrow_table()
+            except (duckdb.ConversionException, duckdb.BinderException):
+                self._execute_merge_group_per_branch(ctx, reachable, include_rid, check_matched_cardinality)
+                return
+
+            if len(fused_df) > 0:
+                aligned_ins = align_arrow_table_to_schema(
+                    fused_df.select(ctx.target_columns),
+                    ctx.iceberg_tbl,
+                    arrow_schema=ctx.arrow_schema,
+                    iceberg_schema=ctx.iceberg_schema,
+                )
+                ctx.mutated_rows += aligned_ins.num_rows
+                ctx.rows_to_write.append(aligned_ins)
+            return
+
+        delete_ids = [b.branch_id for b in active if b.action_kind == "DELETE"]
+        update_ids = [b.branch_id for b in active if b.action_kind == "UPDATE"]
+        has_updates = bool(update_ids)
+
+        select_exprs = []
+        old_key_aliases: t.List[str] = []
+        for col in ctx.overwrite_key_cols:
+            alias_name = f"{ctx.old_prefix}{col}"
+            old_key_aliases.append(alias_name)
+            select_exprs.append(_qalias(_qcol(col, table=ctx.target_alias), alias_name))
+        if include_rid:
+            select_exprs.append(_qcol(ctx.rid_col, table=ctx.target_alias))
+        select_exprs.append(_qalias(case_branch, branch_col))
+
+        if has_updates:
+            for col in ctx.target_columns:
+                col_case = exp.Case()
+                uncond_seen = False
+                for b in reachable:
+                    w_cond = exp.true() if b.condition is None else b.condition.copy()
+                    val_expr = (
+                        b.assignments[col].copy()
+                        if b.action_kind == "UPDATE" and b.assignments is not None and col in b.assignments
+                        else _qcol(col, table=ctx.target_alias)
+                    )
+                    col_case = col_case.when(w_cond, val_expr)
+                    if b.condition is None:
+                        uncond_seen = True
+                        break
+                if not uncond_seen:
+                    col_case = col_case.else_(_qcol(col, table=ctx.target_alias))
+                select_exprs.append(_qalias(col_case, col))
+
+        join_exp = exp.Join(
+            this=ctx.source_ref_node.copy(),
+            on=ctx.on_condition.copy(),
+            kind="INNER" if not by_source else "ANTI",
+        )
+        inner_select = exp.select(*select_exprs).from_(ctx.target_ref_node.copy()).join(join_exp)
+        self._register_merge_branch_tables(ctx, inner_select)
+        outer_with = inner_select.args.pop("with_", None)
+        outer_sel = (
+            exp.select(exp.Star())
+            .from_(exp.Subquery(this=inner_select, alias=exp.TableAlias(this=exp.to_identifier("__merge_fused"))))
+            .where(branch_filter)
+        )
+        if outer_with is not None:
+            outer_sel.set("with_", outer_with)
+
+        try:
+            fused_df = self._query.conn.sql(outer_sel.sql(IcebergDuckDB)).to_arrow_table()
+        except (duckdb.ConversionException, duckdb.BinderException):
+            self._execute_merge_group_per_branch(ctx, reachable, include_rid, check_matched_cardinality)
+            return
+
+        if len(fused_df) == 0:
+            return
+        if include_rid:
+            self._record_merge_rids(ctx, fused_df[ctx.rid_col].to_pylist(), check_matched_cardinality)
+
+        branch_arr = fused_df.column(branch_col)
+        if delete_ids:
+            del_mask = pc.is_in(branch_arr, value_set=pa.array(delete_ids, type=pa.int64()))
+            del_df = fused_df.filter(del_mask)
+            if len(del_df) > 0:
+                ctx.deleted_rows += len(del_df)
+                ctx.keys_to_overwrite.append(del_df.select(old_key_aliases).rename_columns(ctx.overwrite_key_cols))
+        if update_ids:
+            upd_mask = pc.is_in(branch_arr, value_set=pa.array(update_ids, type=pa.int64()))
+            upd_df = fused_df.filter(upd_mask)
+            if len(upd_df) > 0:
+                ctx.keys_to_overwrite.append(upd_df.select(old_key_aliases).rename_columns(ctx.overwrite_key_cols))
+                aligned_upd = align_arrow_table_to_schema(
+                    upd_df.select(ctx.target_columns),
+                    ctx.iceberg_tbl,
+                    arrow_schema=ctx.arrow_schema,
+                    iceberg_schema=ctx.iceberg_schema,
+                )
+                ctx.mutated_rows += aligned_upd.num_rows
+                ctx.rows_to_write.append(aligned_upd)
 
     def _collect_keyless_merge_survivors(
         self,
@@ -2020,8 +2301,11 @@ class DMLExecutor:
         )
 
         try:
-            source_df = self._materialize_merge_source(merge_exp, source_node, df)
-            source_col_set = SQLIdentifierSet(source_df.column_names)
+            source_temp_table = f"temp_{uuid.uuid4().hex}"
+            source_schema, source_has_rows = self._register_merge_source(
+                merge_exp, source_node, df, source_temp_table
+            )
+            source_col_set = SQLIdentifierSet(source_schema.names)
             join_pairs, has_and_join_keys, pk_cols = self._extract_merge_join_keys(
                 on_condition,
                 target_alias,
@@ -2036,20 +2320,16 @@ class DMLExecutor:
             # Prefer PK columns for overwrite filtering (guaranteed unique per row)
             overwrite_key_cols = pk_cols if pk_cols else resolved_target_join_cols
 
-            if len(source_df) == 0 and not not_matched_by_source_exists:
+            if not source_has_rows and not not_matched_by_source_exists:
                 return 0
 
             resolved_source_join_cols = [source_col_set.get(c) or c for c in raw_source_join_cols]
-            tgt_float_cols = collect_float_paths(iceberg_schema.fields)
-            tgt_non_num_cols = collect_non_numeric_paths(iceberg_schema.fields)
-            tgt_all_cols = collect_all_paths(iceberg_schema.fields)
-            src_float_cols, src_non_num_cols, src_all_cols = collect_arrow_paths(source_df.schema)
+            tgt_float_cols, tgt_non_num_cols, tgt_all_cols, _ = collect_schema_path_info(iceberg_schema.fields)
+            src_float_cols, src_non_num_cols, src_all_cols = collect_arrow_paths(source_schema)
 
-            source_temp_table = f"temp_{uuid.uuid4().hex}"
-            self._query.register_temp_table(source_temp_table, source_df)
             target_row_filter = self._build_merge_target_pushdown_filter(
                 iceberg_schema,
-                source_df,
+                source_temp_table,
                 resolved_target_join_cols,
                 resolved_source_join_cols,
                 has_and_join_keys,
@@ -2097,50 +2377,64 @@ class DMLExecutor:
                 track_rids=track_rids,
             )
 
-            matched_handled_conds: t.List[t.Optional[exp.Condition]] = []
-            not_matched_target_conds: t.List[t.Optional[exp.Condition]] = []
-            not_matched_source_conds: t.List[t.Optional[exp.Condition]] = []
-
-            for when_exp in when_list:
+            grouped_branches: t.Dict[t.Tuple[bool, bool], t.List[_ParsedMergeBranch]] = {}
+            group_order: t.List[t.Tuple[bool, bool]] = []
+            for idx, when_exp in enumerate(when_list, start=1):
                 is_matched = bool(when_exp.args.get("matched"))
                 by_source = bool(when_exp.args.get("source"))
                 cond: t.Optional[exp.Condition] = when_exp.args.get("condition")
                 then_node: t.Optional[exp.Expression] = when_exp.args.get("then")
-
-                effective_conds = [cond.copy()] if cond else []
-                prev_conds = (
-                    matched_handled_conds
-                    if is_matched
-                    else (not_matched_source_conds if by_source else not_matched_target_conds)
-                )
-                for prev_cond in prev_conds:
-                    effective_conds.append(exp.false() if prev_cond is None else _negate_is_true(prev_cond))
-                prev_conds.append(None if cond is None else cond.copy())
-                final_condition = exp.and_(*effective_conds) if effective_conds else None
-
-                if _is_merge_do_nothing(then_node, self.dialect):
-                    continue
-
-                check_matched_cardinality = is_matched and not by_source
-                include_rid = track_rids or check_matched_cardinality
                 then_upper = then_node.sql(self.dialect).upper() if then_node is not None else ""
 
-                if isinstance(then_node, exp.Delete) or then_upper.startswith("DELETE"):
-                    self._execute_merge_delete_branch(
-                        ctx, by_source, final_condition, include_rid, check_matched_cardinality
-                    )
+                if _is_merge_do_nothing(then_node, self.dialect):
+                    parsed = _ParsedMergeBranch(idx, is_matched, by_source, cond, "DO_NOTHING", then_node)
+                elif isinstance(then_node, exp.Delete) or then_upper.startswith("DELETE"):
+                    parsed = _ParsedMergeBranch(idx, is_matched, by_source, cond, "DELETE", then_node)
                 elif isinstance(then_node, exp.Update) or then_upper.startswith("UPDATE"):
                     assert then_node is not None
-                    self._execute_merge_update_branch(
-                        ctx, then_node, by_source, final_condition, include_rid, check_matched_cardinality
+                    parsed = _ParsedMergeBranch(
+                        idx,
+                        is_matched,
+                        by_source,
+                        cond,
+                        "UPDATE",
+                        then_node,
+                        assignments=self._parse_merge_update_assignments(ctx, then_node),
                     )
                 elif isinstance(then_node, exp.Insert) or then_upper.startswith("INSERT"):
                     assert then_node is not None
-                    self._execute_merge_insert_branch(ctx, then_node, final_condition)
+                    parsed = _ParsedMergeBranch(
+                        idx,
+                        is_matched,
+                        by_source,
+                        cond,
+                        "INSERT",
+                        then_node,
+                        insert_exprs=self._parse_merge_insert_exprs(ctx, then_node),
+                    )
                 else:
                     raise ValueError(
                         f"Unsupported MERGE WHEN ... THEN action: {then_node.sql(self.dialect) if then_node is not None else then_node}"
                     )
+
+                gkey = (is_matched, by_source)
+                if gkey not in grouped_branches:
+                    grouped_branches[gkey] = []
+                    group_order.append(gkey)
+                grouped_branches[gkey].append(parsed)
+
+            for gkey in group_order:
+                is_matched, by_source = gkey
+                reachable: t.List[_ParsedMergeBranch] = []
+                for b in grouped_branches[gkey]:
+                    reachable.append(b)
+                    if b.condition is None:
+                        break
+                check_matched_cardinality = is_matched and not by_source
+                include_rid = track_rids or check_matched_cardinality
+                self._execute_merge_fused_group(
+                    ctx, reachable, is_matched, by_source, include_rid, check_matched_cardinality
+                )
 
             self._stage_merge_mutations(ctx, target_temp_table, target_row_filter)
             return ctx.mutated_rows + ctx.deleted_rows
@@ -2367,4 +2661,8 @@ def _default_expr_for_col(
         return exp.Literal.string(str(default_val))
     if isinstance(field.field_type, UUIDType) and isinstance(default_val, (bytes, bytearray)) and len(default_val) == 16:
         return exp.Literal.string(str(uuid.UUID(bytes=bytes(default_val))))
+    if isinstance(default_val, float) and (math.isnan(default_val) or math.isinf(default_val)):
+        sql_type = exp.DataType.build("FLOAT" if isinstance(field.field_type, FloatType) else "DOUBLE")
+        lit_str = "NaN" if math.isnan(default_val) else ("Infinity" if default_val > 0 else "-Infinity")
+        return exp.cast(exp.Literal.string(lit_str), sql_type)
     return exp.convert(default_val)

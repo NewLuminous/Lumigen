@@ -6,6 +6,7 @@ import pandas as pd
 import pyarrow as pa
 from pyiceberg.io import AWS_REGION, S3_REGION
 from pyiceberg.catalog.sql import SqlCatalog
+from pyiceberg.exceptions import NoSuchNamespaceError
 from pyiceberg.transforms import (
     BucketTransform,
     DayTransform,
@@ -17,7 +18,7 @@ from pyiceberg.transforms import (
 )
 from pyiceberg.types import DecimalType, DoubleType, LongType
 
-from engines.iceberg.client import connect
+from engines.iceberg.client import IcebergConnection, connect
 from tests.engines.iceberg.helpers import IcebergTestCase, ViewCapableSqlCatalog
 
 
@@ -1043,6 +1044,119 @@ class TestIcebergClientAndConnection(IcebergTestCase):
             self.assertTrue(conn.view_exists("MY_VIEW", namespace="MixedNS"))
         finally:
             conn.close()
+
+    def test_alter_table_unset_then_set_same_property_preserves_set_value(self):
+        with self.subTest("unset_then_set"):
+            self.cursor.execute("CREATE TABLE db.alt_prop1 (id INT) TBLPROPERTIES ('k' = '1')")
+            self.cursor.execute("ALTER TABLE db.alt_prop1 UNSET TBLPROPERTIES ('k'), SET TBLPROPERTIES ('k' = '2')")
+            self.assertEqual(self.catalog.load_table("db.alt_prop1").properties.get("k"), "2")
+
+        with self.subTest("unset_if_exists_then_set"):
+            self.cursor.execute("CREATE TABLE db.alt_prop2 (id INT)")
+            self.cursor.execute(
+                "ALTER TABLE db.alt_prop2 UNSET TBLPROPERTIES IF EXISTS ('k'), SET TBLPROPERTIES ('k' = '2')"
+            )
+            self.assertEqual(self.catalog.load_table("db.alt_prop2").properties.get("k"), "2")
+
+    def test_create_view_in_other_namespace_without_default_namespace_is_queryable(self):
+        self.cursor.execute("CREATE TABLE db.base_t (id INT)")
+        self.cursor.execute("INSERT INTO db.base_t VALUES (1), (2)")
+        self.catalog.create_namespace("db2")
+        self.cursor.execute("CREATE VIEW db2.v_cross AS SELECT id FROM base_t")
+        self.cursor.execute("SELECT id FROM db2.v_cross ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+
+    def test_connection_table_exists_continues_case_fallback_on_no_such_namespace(self):
+        self.cursor.execute("CREATE TABLE db.case_tbl (id INT)")
+        orig_exists = self.catalog.table_exists
+
+        def _strict_exists(ident):
+            s = ident if isinstance(ident, str) else ".".join(ident)
+            if s.startswith("DB."):
+                raise NoSuchNamespaceError("DB")
+            return orig_exists(ident)
+
+        conn = IcebergConnection("sql", connect_timeout=0, lowercase_identifiers=False)
+        conn._catalog = self.catalog
+        conn._catalog_proxy = self.catalog
+        with patch.object(self.catalog, "table_exists", side_effect=_strict_exists):
+            self.assertTrue(conn.table_exists("DB.CASE_TBL"))
+
+    def test_duckdb_threads_validation_and_plumbing(self):
+        from engines.iceberg.client import IcebergCursor
+        from engines.iceberg.dialect import Iceberg
+        from engines.iceberg.query import DuckDBQueryEngine
+
+        for bad_val in (True, False, 0, -1, "2"):
+            with self.subTest(bad_val=bad_val):
+                with self.assertRaises(ValueError):
+                    DuckDBQueryEngine(self.catalog, Iceberg, duckdb_threads=bad_val)
+                with self.assertRaises(ValueError):
+                    IcebergCursor(self.catalog, flush_threshold_bytes=1024, duckdb_threads=bad_val)
+                with self.assertRaises(ValueError):
+                    IcebergConnection("sql", connect_timeout=0, duckdb_threads=bad_val)
+                with self.assertRaises(ValueError):
+                    connect("sql", uri=self.catalog.properties["uri"], warehouse=self.catalog.properties["warehouse"], duckdb_threads=bad_val)
+
+        conn = connect(
+            "sql",
+            uri=self.catalog.properties["uri"],
+            warehouse=self.catalog.properties["warehouse"],
+            duckdb_threads=2,
+        )
+        try:
+            cur_default = conn.cursor()
+            try:
+                cur_default.execute("SELECT current_setting('threads')")
+                self.assertEqual(int(cur_default.fetchone()[0]), 2)
+            finally:
+                cur_default.close()
+
+            cur_override = conn.cursor(duckdb_threads=1)
+            try:
+                cur_override.execute("SELECT current_setting('threads')")
+                self.assertEqual(int(cur_override.fetchone()[0]), 1)
+            finally:
+                cur_override.close()
+
+            with self.assertRaises(ValueError):
+                conn.cursor(duckdb_threads=0)
+        finally:
+            conn.close()
+
+    def test_replace_table_same_location_spills_to_ipc_when_exceeding_flush_threshold(self):
+        same_loc = f"{self.tmpdir}/same_loc_spill"
+        self.cursor.execute("CREATE TABLE db.src_spill (id INT, grp STRING, val STRING)")
+        self.cursor.execute(
+            "INSERT INTO db.src_spill SELECT CAST(i AS INT), CASE WHEN i % 2 = 0 THEN 'e' ELSE 'o' END, "
+            "REPEAT('x', 40) FROM range(30) AS r(i)"
+        )
+
+        low_cur = self.make_cursor(flush_threshold_bytes=128)
+        low_cur._query.batch_size = 5
+        try:
+            with self.subTest("unpartitioned_same_location_ipc_spill"):
+                low_cur.execute(f"CREATE TABLE db.rep_unpart (id INT, grp STRING, val STRING) LOCATION '{same_loc}_u'")
+                low_cur.execute(
+                    f"CREATE OR REPLACE TABLE db.rep_unpart (id INT, grp STRING, val STRING) "
+                    f"LOCATION '{same_loc}_u' AS SELECT id, grp, val FROM db.src_spill"
+                )
+                low_cur.execute("SELECT COUNT(*), MIN(id), MAX(id) FROM db.rep_unpart")
+                self.assertEqual(low_cur.fetchall(), [(30, 0, 29)])
+
+            with self.subTest("partitioned_same_location_ipc_spill"):
+                low_cur.execute(
+                    f"CREATE TABLE db.rep_part (id INT, grp STRING, val STRING) "
+                    f"PARTITIONED BY (grp) LOCATION '{same_loc}_p'"
+                )
+                low_cur.execute(
+                    f"CREATE OR REPLACE TABLE db.rep_part (id INT, grp STRING, val STRING) "
+                    f"PARTITIONED BY (grp) LOCATION '{same_loc}_p' AS SELECT id, grp, val FROM db.src_spill"
+                )
+                low_cur.execute("SELECT COUNT(*), MIN(id), MAX(id) FROM db.rep_part")
+                self.assertEqual(low_cur.fetchall(), [(30, 0, 29)])
+        finally:
+            low_cur.close()
 
 
 if __name__ == "__main__":

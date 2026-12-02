@@ -420,7 +420,7 @@ class TestWAPTransactionManager(IcebergTestCase):
                     cur.execute("INSERT INTO db.t_orph", df=pd.DataFrame({"id": [2]}))
 
             state = cur._txn.get_state("db.t_orph")
-            self.assertFalse(state.wap_branch_created)
+            self.assertTrue(state is None or not state.wap_branch_created)
             tbl = self.catalog.load_table("db.t_orph")
             self.assertIsNone(tbl.metadata.snapshot_by_name(txn_id))
         finally:
@@ -560,6 +560,60 @@ class TestWAPTransactionManager(IcebergTestCase):
         finally:
             cur1.close()
             cur2.close()
+
+    def test_failed_dml_in_explicit_transaction_does_not_leak_table_state_or_block_alter(self):
+        self.cursor.execute("CREATE TABLE db.t_ok (id INT)")
+        self.cursor.execute("CREATE TABLE db.t_untouched (id INT NOT NULL)")
+        self.cursor.begin()
+        try:
+            self.cursor.execute("INSERT INTO db.t_ok VALUES (1)")
+            with self.assertRaises(ValueError):
+                self.cursor.execute("INSERT INTO db.t_untouched (nonexistent_col) VALUES (1)")
+            self.assertFalse(self.cursor._txn.has_table("db.t_untouched"))
+            self.cursor.execute("ALTER TABLE db.t_untouched ADD COLUMN extra STRING")
+        finally:
+            self.cursor.rollback()
+
+    def test_multi_table_phase2_commit_failure_reverts_published_properties(self):
+        self.cursor.execute(
+            "CREATE TABLE db.p2_a (id INT) TBLPROPERTIES ('orig_k' = 'orig_v', 'drop_k' = 'bye')"
+        )
+        self.cursor.execute("INSERT INTO db.p2_a VALUES (1)")
+        self.cursor.execute("CREATE TABLE db.p2_b (id INT)")
+        self.cursor.execute("INSERT INTO db.p2_b VALUES (1)")
+
+        cur1 = self.make_cursor()
+        try:
+            cur1.begin()
+            cur1.execute(
+                "CREATE OR REPLACE TABLE db.p2_a (id INT) TBLPROPERTIES ('orig_k' = 'new_v', 'added_k' = 'hi') "
+                "AS SELECT 2 AS id"
+            )
+            cur1.execute("INSERT INTO db.p2_b VALUES (2)")
+
+            real_load = cur1._txn._load_table
+            b_loads = {"n": 0}
+
+            def _failing_phase2_load(name, refresh=False):
+                tbl = real_load(name, refresh)
+                if "p2_b" in name:
+                    b_loads["n"] += 1
+                    if b_loads["n"] == 2:
+                        raise RuntimeError("Simulated Phase 2 outage after p2_a published props")
+                return tbl
+
+            cur1._txn._load_table = _failing_phase2_load
+            with self.assertRaises(RuntimeError):
+                cur1.commit()
+            cur1._txn._load_table = real_load
+
+            p2_a = self.catalog.load_table("db.p2_a")
+            self.assertEqual(p2_a.properties.get("orig_k"), "orig_v")
+            self.assertEqual(p2_a.properties.get("drop_k"), "bye")
+            self.assertNotIn("added_k", p2_a.properties)
+            self.assertEqual(p2_a.scan().to_arrow()["id"].to_pylist(), [1])
+        finally:
+            cur1.close()
 
 
 if __name__ == "__main__":

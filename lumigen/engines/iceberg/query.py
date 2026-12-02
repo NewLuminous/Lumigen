@@ -1,5 +1,7 @@
 from __future__ import annotations
 import logging
+import shutil
+import tempfile
 import typing as t
 import uuid
 import duckdb
@@ -28,10 +30,7 @@ if t.TYPE_CHECKING:
 
 from engines.iceberg.dialect import IcebergDuckDB
 from engines.iceberg.nan_rewrite import (
-    collect_all_paths,
-    collect_float_paths,
-    collect_non_numeric_paths,
-    collect_ordered_cols,
+    collect_schema_path_info,
     rewrite_float_nan_comparisons,
 )
 from engines.iceberg.parser import IcebergSQLParser
@@ -49,37 +48,15 @@ _COMPACT_TYPES = (
     UUIDType,
 )
 
-_NON_AGG_WINDOW_EXPRS = tuple(
-    cls
-    for cls in (
-        getattr(exp, "RowNumber", None),
-        getattr(exp, "Rank", None),
-        getattr(exp, "DenseRank", None),
-        getattr(exp, "Ntile", None),
-        getattr(exp, "Lag", None),
-        getattr(exp, "Lead", None),
-        getattr(exp, "FirstValue", None),
-        getattr(exp, "LastValue", None),
-        getattr(exp, "NthValue", None),
-        getattr(exp, "PercentRank", None),
-        getattr(exp, "CumeDist", None),
-    )
-    if cls is not None
-)
+DEFAULT_SPILL_THRESHOLD_BYTES = 128 * 1024 * 1024
 
-_NON_AGG_WINDOW_NAMES = frozenset({
-    "ROW_NUMBER",
-    "RANK",
-    "DENSE_RANK",
-    "NTILE",
-    "LAG",
-    "LEAD",
-    "FIRST_VALUE",
-    "LAST_VALUE",
-    "NTH_VALUE",
-    "PERCENT_RANK",
-    "CUME_DIST",
-})
+
+def validate_duckdb_threads(duckdb_threads: t.Optional[int]) -> t.Optional[int]:
+    """Validates an optional DuckDB worker thread count (>= 1, rejecting booleans)."""
+    if duckdb_threads is not None:
+        if isinstance(duckdb_threads, bool) or not isinstance(duckdb_threads, int) or duckdb_threads < 1:
+            raise ValueError(f"duckdb_threads must be an integer >= 1, got {duckdb_threads!r}")
+    return duckdb_threads
 
 
 def strip_catalog_prefix(
@@ -143,12 +120,16 @@ class DuckDBQueryEngine:
         batch_size: int = 8192,
         lowercase_identifiers: bool = False,
         default_namespace: t.Optional[str] = None,
+        duckdb_threads: t.Optional[int] = None,
+        spill_threshold_bytes: int = DEFAULT_SPILL_THRESHOLD_BYTES,
     ):
         self._catalog = catalog
         self.default_namespace = default_namespace
         self.dialect = dialect
         self._lowercase_identifiers = lowercase_identifiers
         self.batch_size = batch_size
+        self._duckdb_threads = validate_duckdb_threads(duckdb_threads)
+        self._spill_threshold_bytes = spill_threshold_bytes
         self._txn: t.Optional[WAPTransactionManager] = None
 
         self._namespaces_cache: t.Optional[t.List[str]] = None
@@ -157,8 +138,14 @@ class DuckDBQueryEngine:
         self._canonical_id_cache: t.Dict[t.Tuple[str, ...], str] = {}
         self._view_cache: t.Dict[str, t.Optional[PyIcebergView]] = {}
 
-        self._duckdb_conn = duckdb.connect()
+        # Disable DuckDB's top_n optimizer so NULLS FIRST + LIMIT on Arrow scans never drops non-NULL rows
+        duckdb_config: t.Dict[str, t.Any] = {"disabled_optimizers": "top_n"}
+        if self._duckdb_threads is not None:
+            duckdb_config["threads"] = self._duckdb_threads
+        self._duckdb_conn = duckdb.connect(config=duckdb_config)
         self._registered_tables: t.Set[str] = set()
+        self._temp_tables: t.Set[str] = set()
+        self._temp_dir: t.Optional[str] = None
 
     @property
     def conn(self) -> DuckDBPyConnection:
@@ -385,11 +372,92 @@ class DuckDBQueryEngine:
 
     # ── DuckDB Temp Table Registry ────────────────────────────────────────────
 
+    def _ensure_temp_directory(self) -> str:
+        if self._temp_dir is None:
+            self._temp_dir = tempfile.mkdtemp(prefix="lumigen_duckdb_")
+            escaped = self._temp_dir.replace("'", "''")
+            self._duckdb_conn.execute(f"SET temp_directory = '{escaped}'")
+        return self._temp_dir
+
     def register_temp_table(self, name: str, data: t.Any) -> None:
         self._duckdb_conn.register(name, data)
         self._registered_tables.add(name)
 
+    def register_batch_stream(
+        self,
+        name: str,
+        target_schema: pa.Schema,
+        batches: t.Iterable[pa.RecordBatch],
+    ) -> None:
+        """Registers batches as a zero-copy pa.Table up to spill_threshold_bytes, then spills to a DuckDB TEMP TABLE."""
+        threshold = (
+            self._spill_threshold_bytes
+            if self._spill_threshold_bytes > 0
+            else DEFAULT_SPILL_THRESHOLD_BYTES
+        )
+        qname = name.replace('"', '""')
+        scratch_name = f"__iceberg_spill_batch_{uuid.uuid4().hex}"
+        buffered_batches: t.List[pa.RecordBatch] = []
+        buffered_bytes = 0
+        spilled = False
+
+        try:
+            for batch in batches:
+                if batch.num_rows == 0:
+                    continue
+                target_batches = (
+                    pa.Table.from_batches([batch]).cast(target_schema).to_batches()
+                    if batch.schema != target_schema
+                    else (batch,)
+                )
+                for cb in target_batches:
+                    if cb.num_rows == 0:
+                        continue
+                    if not spilled:
+                        buffered_batches.append(cb)
+                        buffered_bytes += cb.nbytes
+                        if buffered_bytes > threshold:
+                            self._ensure_temp_directory()
+                            empty_tbl = pa.Table.from_pylist([], schema=target_schema)
+                            self._duckdb_conn.register(scratch_name, empty_tbl)
+                            self._duckdb_conn.execute(
+                                f'CREATE TEMP TABLE "{qname}" AS SELECT * FROM "{scratch_name}" WHERE 1=0'
+                            )
+                            self._temp_tables.add(name)
+                            spilled = True
+                            self._duckdb_conn.register(
+                                scratch_name, pa.Table.from_batches(buffered_batches, schema=target_schema)
+                            )
+                            self._duckdb_conn.execute(f'INSERT INTO "{qname}" SELECT * FROM "{scratch_name}"')
+                            buffered_batches.clear()
+                    else:
+                        self._duckdb_conn.register(
+                            scratch_name, pa.Table.from_batches([cb], schema=target_schema)
+                        )
+                        self._duckdb_conn.execute(f'INSERT INTO "{qname}" SELECT * FROM "{scratch_name}"')
+        finally:
+            if spilled:
+                try:
+                    self._duckdb_conn.unregister(scratch_name)
+                except duckdb.CatalogException:
+                    pass
+
+        if not spilled:
+            pa_tbl = (
+                pa.Table.from_batches(buffered_batches, schema=target_schema)
+                if buffered_batches
+                else pa.Table.from_pylist([], schema=target_schema)
+            )
+            self.register_temp_table(name, pa_tbl)
+
     def replace_temp_table(self, name: str, data: t.Any) -> None:
+        if name in self._temp_tables:
+            qname = name.replace('"', '""')
+            try:
+                self._duckdb_conn.execute(f'DROP TABLE IF EXISTS "{qname}"')
+            except duckdb.Error:
+                pass
+            self._temp_tables.discard(name)
         try:
             self._duckdb_conn.unregister(name)
         except duckdb.CatalogException:
@@ -397,18 +465,33 @@ class DuckDBQueryEngine:
         self._duckdb_conn.register(name, data)
         self._registered_tables.add(name)
 
-    def clear_registered_tables(self) -> None:
+    def clear_registered_tables(self, exclude: t.Optional[t.Iterable[str]] = None) -> None:
+        excluded = set(exclude) if exclude else set()
+        for tbl in list(self._temp_tables):
+            if tbl in excluded:
+                continue
+            qname = tbl.replace('"', '""')
+            try:
+                self._duckdb_conn.execute(f'DROP TABLE IF EXISTS "{qname}"')
+            except duckdb.Error:
+                pass
+            self._temp_tables.discard(tbl)
         for tbl in list(self._registered_tables):
+            if tbl in excluded:
+                continue
             try:
                 self._duckdb_conn.unregister(tbl)
             except duckdb.CatalogException:
                 pass
-        self._registered_tables.clear()
+            self._registered_tables.discard(tbl)
 
     def close(self) -> None:
         self.clear_registered_tables()
         self.clear_caches()
         self._duckdb_conn.close()
+        if self._temp_dir is not None:
+            shutil.rmtree(self._temp_dir, ignore_errors=True)
+            self._temp_dir = None
 
     # ── View Expansion, Pushdowns & Table Registration ────────────────────────
 
@@ -462,6 +545,7 @@ class DuckDBQueryEngine:
             if not table_exp.db and not table_exp.catalog and (
                 table_exp.name.lower() in self._visible_cte_names(table_exp)
                 or table_exp.name in self._registered_tables
+                or table_exp.name in self._temp_tables
             ):
                 continue
 
@@ -669,6 +753,19 @@ class DuckDBQueryEngine:
             else:
                 # Exotic star usage (e.g. function(*)) -> safe global fallback
                 return {tid: ("*",) for tid in tbl_dict}
+
+        # PIVOT/UNPIVOT can consume value, pivot, and grouping columns omitted from the outer SELECT list
+        for pivot in parsed_ast.find_all(exp.Pivot):
+            if isinstance(pivot.parent, exp.Table) and id(pivot.parent) in tbl_dict:
+                star_table_ids.add(id(pivot.parent))
+            if pivot.this is not None:
+                for t_node in pivot.this.find_all(exp.Table):
+                    if id(t_node) in tbl_dict:
+                        star_table_ids.add(id(t_node))
+            if isinstance(pivot.parent, exp.Subquery):
+                for t_node in pivot.parent.find_all(exp.Table):
+                    if id(t_node) in tbl_dict:
+                        star_table_ids.add(id(t_node))
 
         cols_by_tid: t.Dict[int, t.Set[str]] = {tid: set() for tid in tbl_dict}
 
@@ -899,9 +996,20 @@ class DuckDBQueryEngine:
             # Materialize prevents stream exhaustion when evaluating MERGE conditions sequentially
             base_reader = data_scan.to_arrow() if materialize else data_scan.to_arrow_batch_reader()
 
-        if not uncommitted_pa_tables and base_reader is not None:
+        if materialize and not uncommitted_pa_tables and base_reader is not None:
             self.register_temp_table(temp_table, base_reader)
-            return base_reader if materialize else None
+            return base_reader
+
+        # Always read Iceberg batches on the caller thread so DuckDB never drives PyIceberg's
+        # RecordBatchReader on PyArrow's global IO thread pool (which deadlocks under concurrency).
+        if not materialize and base_reader is None:
+            combined_tbl = (
+                pa.concat_tables([tbl.cast(arrow_schema) for tbl in uncommitted_pa_tables])
+                if uncommitted_pa_tables
+                else pa.Table.from_pylist([], schema=arrow_schema)
+            )
+            self.register_temp_table(temp_table, combined_tbl)
+            return None
 
         target_schema = base_reader.schema if base_reader is not None else arrow_schema
         if materialize:
@@ -909,88 +1017,26 @@ class DuckDBQueryEngine:
             if base_reader is not None:
                 tables_to_concat.append(base_reader)
             tables_to_concat.extend(tbl.cast(target_schema) for tbl in uncommitted_pa_tables)
-            combined_reader = (
+            combined = (
                 pa.concat_tables(tables_to_concat)
                 if tables_to_concat
                 else pa.Table.from_pylist([], schema=target_schema)
             )
-        else:
-            # Combine the Iceberg base stream and uncommitted in-memory batches
-            def combined_batches():
-                if base_reader:
-                    for batch in base_reader:
-                        yield batch
-                for tbl in uncommitted_pa_tables:
-                    # max_chunksize matches typical Arrow page sizes to prevent huge unified allocations
-                    for batch in tbl.to_batches(max_chunksize=self.batch_size):
-                        yield batch if batch.schema == target_schema else batch.cast(target_schema)
+            self.register_temp_table(temp_table, combined)
+            return combined
 
-            combined_reader = pa.RecordBatchReader.from_batches(target_schema, combined_batches())
+        def combined_batches() -> t.Iterator[pa.RecordBatch]:
+            if base_reader is not None:
+                for batch in base_reader:
+                    yield batch
+            for tbl in uncommitted_pa_tables:
+                for batch in tbl.to_batches(max_chunksize=self.batch_size):
+                    yield batch if batch.schema == target_schema else batch.cast(target_schema)
 
-        self.register_temp_table(temp_table, combined_reader)
-        return combined_reader if materialize else None
+        self.register_batch_stream(temp_table, target_schema, combined_batches())
+        return None
 
     rewrite_float_nan_comparisons = staticmethod(rewrite_float_nan_comparisons)
-
-    @staticmethod
-    def _should_materialize_window(win: exp.Window, win_scope: exp.Expression) -> bool:
-        """Returns True when DuckDB's window_self_join optimizer re-scans inputs (partitioned unordered aggregates)."""
-        if win.args.get("over") is None:
-            return False
-        fn = win.this.this if isinstance(win.this, exp.Filter) else win.this
-        if isinstance(fn, _NON_AGG_WINDOW_EXPRS):
-            return False
-        if isinstance(fn, exp.Anonymous) and (fn.name or "").upper() in _NON_AGG_WINDOW_NAMES:
-            return False
-        has_partition_by = bool(win.args.get("partition_by"))
-        has_order = bool(win.args.get("order"))
-        win_alias = win.args.get("alias")
-        if win_alias is not None and isinstance(win_scope, exp.Select):
-            named_wins = {
-                w.this.name.lower(): w
-                for w in (win_scope.args.get("windows") or ())
-                if isinstance(w, exp.Window) and isinstance(w.this, exp.Identifier) and w.this.name
-            }
-            visited: t.Set[str] = set()
-            curr_name: t.Optional[str] = (
-                win_alias.name.lower() if isinstance(win_alias, exp.Expression) else str(win_alias).lower()
-            )
-            while curr_name and curr_name not in visited:
-                visited.add(curr_name)
-                spec = named_wins.get(curr_name)
-                if spec is None:
-                    break
-                if spec.args.get("partition_by"):
-                    has_partition_by = True
-                if spec.args.get("order"):
-                    has_order = True
-                next_alias = spec.args.get("alias")
-                curr_name = (
-                    next_alias.name.lower()
-                    if isinstance(next_alias, exp.Expression) and next_alias.name
-                    else (str(next_alias).lower() if next_alias else None)
-                )
-        return has_partition_by and not has_order
-
-    @staticmethod
-    def _window_input_roots(win_scope: exp.Expression) -> t.List[exp.Expression]:
-        roots: t.List[exp.Expression] = []
-        from_exp = win_scope.args.get("from_") or win_scope.args.get("from")
-        if isinstance(from_exp, exp.Expression):
-            roots.append(from_exp)
-        for j in (win_scope.args.get("joins") or ()):
-            if isinstance(j, exp.Expression):
-                roots.append(j)
-        if isinstance(win_scope, (exp.Update, exp.Delete)):
-            if isinstance(win_scope.this, exp.Expression):
-                roots.append(win_scope.this)
-            for key in ("tables", "using"):
-                val = win_scope.args.get(key)
-                if isinstance(val, list):
-                    roots.extend(v for v in val if isinstance(v, exp.Expression))
-                elif isinstance(val, exp.Expression):
-                    roots.append(val)
-        return roots
 
     def register_tables_for_ast(
         self,
@@ -1004,78 +1050,6 @@ class DuckDBQueryEngine:
     ) -> None:
         exclude_ids = exclude_table_exp_ids or set()
         self._expand_views_in_ast(parsed_ast, exclude_ids)
-
-        # Materialize tables inside multi-referenced / recursive CTEs, LATERAL joins,
-        # window-feeding scopes (window_self_join), and scalar subqueries inside comparisons.
-        materialize_table_ids: t.Set[int] = set()
-        if not materialize and not schema_only:
-            all_ctes: t.Dict[int, exp.CTE] = {
-                id(cte): cte for cte in parsed_ast.find_all(exp.CTE) if cte.alias
-            }
-            to_mat_cids: t.Set[int] = set()
-
-            def _resolve_cte_node(tbl: exp.Table) -> t.Optional[exp.CTE]:
-                if not all_ctes or tbl.db or tbl.catalog or not tbl.name:
-                    return None
-                return DuckDBQueryEngine._visible_cte_map(tbl).get(tbl.name.lower())
-
-            if all_ctes:
-                for with_exp in parsed_ast.find_all(exp.With):
-                    if with_exp.args.get("recursive"):
-                        to_mat_cids.update(id(cte) for cte in with_exp.expressions if cte.alias)
-
-                cte_ref_counts: t.Dict[int, int] = {}
-                for tbl in parsed_ast.find_all(exp.Table):
-                    resolved_cte = _resolve_cte_node(tbl)
-                    if resolved_cte is not None:
-                        cid = id(resolved_cte)
-                        if tbl.find_ancestor(exp.Lateral) is not None:
-                            to_mat_cids.add(cid)
-                        else:
-                            cte_ref_counts[cid] = cte_ref_counts.get(cid, 0) + 1
-                to_mat_cids.update(cid for cid, cnt in cte_ref_counts.items() if cnt > 1)
-
-            for win in parsed_ast.find_all(exp.Window):
-                win_scope = win.find_ancestor(exp.Select, exp.Update, exp.Delete)
-                if win_scope is None or not self._should_materialize_window(win, win_scope):
-                    continue
-                for input_root in self._window_input_roots(win_scope):
-                    for inner_tbl in input_root.find_all(exp.Table):
-                        resolved_cte = _resolve_cte_node(inner_tbl)
-                        if resolved_cte is not None:
-                            to_mat_cids.add(id(resolved_cte))
-                        elif inner_tbl.name:
-                            materialize_table_ids.add(id(inner_tbl))
-
-            # Scalar/quantified subqueries inside comparisons may be duplicated by NaN rewrite CASE expressions
-            for cmp_or_bet in parsed_ast.find_all(exp.LT, exp.LTE, exp.GT, exp.GTE, exp.Between):
-                for subq in cmp_or_bet.find_all(exp.Subquery, exp.All, exp.Any):
-                    for inner_tbl in subq.find_all(exp.Table):
-                        resolved_cte = _resolve_cte_node(inner_tbl)
-                        if resolved_cte is not None:
-                            to_mat_cids.add(id(resolved_cte))
-                        elif inner_tbl.name:
-                            materialize_table_ids.add(id(inner_tbl))
-
-            if to_mat_cids:
-                queue = list(to_mat_cids)
-                while queue:
-                    curr_cte = all_ctes[queue.pop()]
-                    for inner_tbl in t.cast("exp.Expression", curr_cte.this).find_all(exp.Table):
-                        dep = _resolve_cte_node(inner_tbl)
-                        if dep is not None:
-                            dep_id = id(dep)
-                            if dep_id not in to_mat_cids:
-                                to_mat_cids.add(dep_id)
-                                queue.append(dep_id)
-                        elif inner_tbl.name:
-                            materialize_table_ids.add(id(inner_tbl))
-
-            # LATERAL joins can re-scan their inner relations per outer row
-            for lat in parsed_ast.find_all(exp.Lateral):
-                for inner_tbl in lat.find_all(exp.Table):
-                    if inner_tbl.name:
-                        materialize_table_ids.add(id(inner_tbl))
 
         tbl_dict = {}
         extractor = TablePushdownExtractor(parsed_ast)
@@ -1100,14 +1074,13 @@ class DuckDBQueryEngine:
         ordered_cols_by_tid: t.Dict[int, t.List[t.Tuple[t.Optional[str], str, t.Set[str], t.Set[str], t.Set[str]]]] = {}
         for tid, (origin_table, _, _, _) in tbl_dict.items():
             tbl_fields = self.load_table(origin_table).schema().fields
-            fcols = collect_float_paths(tbl_fields)
+            fcols, nncols, acols, ocols = collect_schema_path_info(tbl_fields)
             if fcols:
                 float_cols_by_tid[tid] = fcols
-            nncols = collect_non_numeric_paths(tbl_fields)
             if nncols:
                 non_numeric_cols_by_tid[tid] = nncols
-            all_cols_by_tid[tid] = collect_all_paths(tbl_fields)
-            ordered_cols_by_tid[tid] = collect_ordered_cols(tbl_fields)
+            all_cols_by_tid[tid] = acols
+            ordered_cols_by_tid[tid] = ocols
 
         # Note: columns in AST are modified in-place
         for column_exp in parsed_ast.find_all(exp.Column):
@@ -1187,13 +1160,13 @@ class DuckDBQueryEngine:
         )
 
         for tid, (origin_table, temp_table, condition_node, table_alias) in tbl_dict.items():
-            if temp_table not in self._registered_tables:
+            if temp_table not in self._registered_tables and temp_table not in self._temp_tables:
                 self.register_single_table(
                     origin_table,
                     temp_table,
                     condition_node,
                     selected_fields=selected_fields_map.get(tid, ("*",)),
-                    materialize=materialize or (tid in materialize_table_ids),
+                    materialize=materialize,
                     schema_only=schema_only,
                     scan_limit=scan_limit,
                     table_alias=table_alias,

@@ -20,7 +20,13 @@ from engines.iceberg.transaction import (
     StagedOperation,
     WAPTransactionManager,
 )
-from engines.iceberg.query import DuckDBQueryEngine, iter_case_fallback_ids, strip_catalog_prefix
+from engines.iceberg.query import (
+    DEFAULT_SPILL_THRESHOLD_BYTES,
+    DuckDBQueryEngine,
+    iter_case_fallback_ids,
+    strip_catalog_prefix,
+    validate_duckdb_threads,
+)
 from engines.iceberg.dml import DMLExecutor, normalize_partition_overwrite_mode
 from engines.iceberg.ddl import CreateTableResult, DDLExecutor
 from utils.decorators import TimeoutProxy
@@ -43,10 +49,15 @@ class IcebergCursor:
         lowercase_identifiers: bool = False,
         default_namespace: t.Optional[str] = None,
         partition_overwrite_mode: t.Literal["static", "dynamic"] = "static",
+        duckdb_threads: t.Optional[int] = None,
     ):
         self._catalog = catalog
         self.dialect = Iceberg
         self._lowercase_identifiers = lowercase_identifiers
+        validated_threads = validate_duckdb_threads(duckdb_threads)
+        spill_threshold_bytes = (
+            flush_threshold_bytes if flush_threshold_bytes > 0 else DEFAULT_SPILL_THRESHOLD_BYTES
+        )
 
         self._query = DuckDBQueryEngine(
             catalog=catalog,
@@ -54,6 +65,8 @@ class IcebergCursor:
             batch_size=self.BATCH_SIZE,
             lowercase_identifiers=lowercase_identifiers,
             default_namespace=default_namespace,
+            duckdb_threads=validated_threads,
+            spill_threshold_bytes=spill_threshold_bytes,
         )
         self._txn = WAPTransactionManager(
             load_table=self._query.load_table,
@@ -209,6 +222,8 @@ class IcebergCursor:
 
         create_result = CreateTableResult()
         ctas_txn_table: t.Optional[str] = None
+        dml_target_table: t.Optional[str] = None
+        had_dml_table_state = False
         try:
             # DDL operations
             is_ddl = True
@@ -224,6 +239,8 @@ class IcebergCursor:
                 raw_target_table = IcebergSQLParser.extract_table_name(parsed_exp, self.dialect, lowercase=self._lowercase_identifiers)
                 iceberg_tbl = self._query.load_table(raw_target_table)
                 target_table = self._query.canonical_table_id(iceberg_tbl)
+                dml_target_table = target_table
+                had_dml_table_state = self._txn.has_table(target_table)
                 # Setup Transaction State Tracking for this table
                 self._txn.ensure_table(target_table, iceberg_tbl)
                 if is_ctas and create_result.created_new_table is not None:
@@ -281,6 +298,17 @@ class IcebergCursor:
                     self._txn.drop_table_state(ctas_txn_table)
             if is_auto_commit:
                 self.rollback()
+            elif dml_target_table is not None and not had_dml_table_state:
+                st = self._txn.get_state(dml_target_table)
+                if (
+                    st is not None
+                    and not st.ops_queue
+                    and not st.wap_branch_created
+                    and not st.flushed_to_main
+                    and not st.pending_props_to_set
+                    and not st.pending_props_to_remove
+                ):
+                    self._txn.drop_table_state(dml_target_table)
             raise
 
     def fetchone(self) -> t.Optional[t.Tuple]:
@@ -305,7 +333,7 @@ class IcebergCursor:
 
 
 class IcebergConnection:
-    DEFAULT_FLUSH_THRESHOLD_BYTES = 128 * 1024 * 1024
+    DEFAULT_FLUSH_THRESHOLD_BYTES = DEFAULT_SPILL_THRESHOLD_BYTES
     DEFAULT_TIMEOUT_SECONDS = 10
     LOWERCASE_CATALOG_TYPES = {CatalogType.HIVE.value, CatalogType.GLUE.value}
     CATALOG_TIMEOUT_BYPASS_METHODS: t.FrozenSet[str] = frozenset({
@@ -329,6 +357,7 @@ class IcebergConnection:
         default_namespace: t.Optional[str] = None,
         lowercase_identifiers: t.Optional[bool] = None,
         partition_overwrite_mode: t.Literal["static", "dynamic"] = "static",
+        duckdb_threads: t.Optional[int] = None,
     ):
         self.catalog_type = catalog_type
         self.catalog_props = dict(catalog_properties) if catalog_properties is not None else {}
@@ -340,6 +369,7 @@ class IcebergConnection:
             else lowercase_identifiers
         )
         self.partition_overwrite_mode: str = normalize_partition_overwrite_mode(partition_overwrite_mode)
+        self.duckdb_threads: t.Optional[int] = validate_duckdb_threads(duckdb_threads)
 
         self._catalog: t.Optional[Catalog] = None
         self._catalog_proxy: t.Optional[Catalog] = None
@@ -401,7 +431,13 @@ class IcebergConnection:
         namespace: t.Optional[str] = None,
     ) -> bool:
         def _try_exists(ident: str) -> bool:
-            return any(exists_fn(cand) for cand in iter_case_fallback_ids(ident, self.lowercase_identifiers))
+            for cand in iter_case_fallback_ids(ident, self.lowercase_identifiers):
+                try:
+                    if exists_fn(cand):
+                        return True
+                except (NoSuchNamespaceError, ValueError):
+                    continue
+            return False
 
         if self.lowercase_identifiers:
             name = name.lower()
@@ -440,6 +476,7 @@ class IcebergConnection:
         self,
         flush_threshold_bytes: t.Optional[int] = None,
         partition_overwrite_mode: t.Optional[t.Literal["static", "dynamic"]] = None,
+        duckdb_threads: t.Optional[int] = None,
     ) -> IcebergCursor:
         threshold = self.DEFAULT_FLUSH_THRESHOLD_BYTES if flush_threshold_bytes is None else flush_threshold_bytes
         mode = (
@@ -447,12 +484,14 @@ class IcebergConnection:
             if partition_overwrite_mode is None
             else normalize_partition_overwrite_mode(partition_overwrite_mode)
         )
+        threads = self.duckdb_threads if duckdb_threads is None else validate_duckdb_threads(duckdb_threads)
         return IcebergCursor(
             catalog=self.catalog,
             flush_threshold_bytes=threshold,
             lowercase_identifiers=self.lowercase_identifiers,
             default_namespace=self.default_namespace,
             partition_overwrite_mode=mode,
+            duckdb_threads=threads,
         )
 
     def commit(self) -> None:
@@ -505,6 +544,7 @@ def connect(
     default_namespace: t.Optional[str] = None,
     lowercase_identifiers: t.Optional[bool] = None,
     partition_overwrite_mode: t.Literal["static", "dynamic"] = "static",
+    duckdb_threads: t.Optional[int] = None,
 ) -> IcebergConnection:
     props = (catalog_properties or {}).copy()
 
@@ -528,4 +568,5 @@ def connect(
         default_namespace,
         lowercase_identifiers,
         partition_overwrite_mode=partition_overwrite_mode,
+        duckdb_threads=duckdb_threads,
     )

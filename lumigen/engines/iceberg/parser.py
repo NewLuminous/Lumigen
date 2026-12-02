@@ -112,6 +112,7 @@ class AlterTableMetadata:
     properties_to_set: t.Dict[str, str] = field(default_factory=dict)
     properties_to_remove: t.List[str] = field(default_factory=list)
     properties_to_remove_if_exists: t.Set[str] = field(default_factory=set)
+    property_actions: t.List[t.Tuple[str, t.Any]] = field(default_factory=list)
     schema_actions: t.List[AlterSchemaAction] = field(default_factory=list)
     if_exists: bool = False
 
@@ -222,20 +223,33 @@ class IcebergSQLParser:
         return node
 
     @staticmethod
+    def merge_with_clauses(
+        outer_with: t.Optional[exp.With],
+        query: exp.Expression,
+        *,
+        inplace: bool = False,
+    ) -> exp.Expression:
+        if not isinstance(outer_with, exp.With):
+            return query
+        target_query = query if inplace else query.copy()
+        existing_with = target_query.args.get("with_")
+        if isinstance(existing_with, exp.With):
+            inner_aliases = {c.alias.lower() for c in existing_with.expressions if c.alias}
+            outer_ctes = [
+                c.copy()
+                for c in outer_with.expressions
+                if not c.alias or c.alias.lower() not in inner_aliases
+            ]
+            existing_with.set("expressions", outer_ctes + list(existing_with.expressions))
+            if outer_with.args.get("recursive"):
+                existing_with.set("recursive", True)
+        else:
+            target_query.set("with_", outer_with.copy())
+        return target_query
+
+    @staticmethod
     def propagate_create_with(query: exp.Expression, create_exp: exp.Create) -> exp.Expression:
-        create_with = create_exp.args.get("with_")
-        if isinstance(create_with, exp.With):
-            existing_with = query.args.get("with_")
-            if isinstance(existing_with, exp.With):
-                existing_with.set(
-                    "expressions",
-                    [c.copy() for c in create_with.expressions] + list(existing_with.expressions),
-                )
-                if create_with.args.get("recursive"):
-                    existing_with.set("recursive", True)
-            else:
-                query.set("with_", create_with.copy())
-        return query
+        return IcebergSQLParser.merge_with_clauses(create_exp.args.get("with_"), query, inplace=True)
 
     @staticmethod
     def normalize_show_query(query: str) -> str:
@@ -376,6 +390,8 @@ class IcebergSQLParser:
                 return IcebergSQLParser.extract_literal_value(expr.this)
         if isinstance(expr, exp.Literal):
             return expr.to_py()
+        if isinstance(expr, exp.HexString):
+            return bytes.fromhex(expr.this)
         if isinstance(expr, exp.Boolean):
             return bool(expr.this)
         if isinstance(expr, exp.Neg):
@@ -1280,6 +1296,7 @@ class IcebergSQLParser:
         props_to_set: t.Dict[str, str] = {}
         props_to_remove: t.List[str] = []
         props_to_remove_if_exists: t.Set[str] = set()
+        property_actions: t.List[t.Tuple[str, t.Any]] = []
         schema_actions: t.List[AlterSchemaAction] = []
 
         for c_tokens in clauses:
@@ -1291,9 +1308,15 @@ class IcebergSQLParser:
             unset_res = IcebergSQLParser._parse_alter_unset_tblproperties(c_tokens)
             if unset_res is not None:
                 unset_keys, unset_if_exists = unset_res
-                props_to_remove.extend(unset_keys)
-                if unset_if_exists:
-                    props_to_remove_if_exists.update(unset_keys)
+                property_actions.append(("unset", (list(unset_keys), unset_if_exists)))
+                for k in unset_keys:
+                    props_to_set.pop(k, None)
+                    if k not in props_to_remove:
+                        props_to_remove.append(k)
+                    if unset_if_exists:
+                        props_to_remove_if_exists.add(k)
+                    else:
+                        props_to_remove_if_exists.discard(k)
                 continue
 
             clause_move: t.Optional[MoveColumnAction] = None
@@ -1334,7 +1357,15 @@ class IcebergSQLParser:
                 if isinstance(action, exp.AlterRename):
                     rename_tbl_to = IcebergSQLParser.extract_table_name(action.this, dialect, lowercase=lowercase)
                 elif isinstance(action, exp.AlterSet):
-                    IcebergSQLParser._record_alter_set(action, props_to_set)
+                    clause_props: t.Dict[str, str] = {}
+                    IcebergSQLParser._record_alter_set(action, clause_props)
+                    if clause_props:
+                        property_actions.append(("set", clause_props))
+                        props_to_set.update(clause_props)
+                        for k in clause_props:
+                            if k in props_to_remove:
+                                props_to_remove.remove(k)
+                            props_to_remove_if_exists.discard(k)
                 elif isinstance(action, (exp.Schema, exp.ColumnDef)):
                     IcebergSQLParser._record_alter_column_defs(action, _resolve_col_path, schema_actions)
                 elif isinstance(action, exp.RenameColumn):
@@ -1367,6 +1398,7 @@ class IcebergSQLParser:
             properties_to_set=props_to_set,
             properties_to_remove=props_to_remove,
             properties_to_remove_if_exists=props_to_remove_if_exists,
+            property_actions=property_actions,
             schema_actions=schema_actions,
             if_exists=table_if_exists,
         )

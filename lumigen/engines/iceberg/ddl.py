@@ -2,6 +2,8 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass, field
 import logging
+import os
+import tempfile
 import typing as t
 import uuid
 import pyarrow as pa
@@ -39,7 +41,9 @@ from engines.iceberg.parser import (
     RenameColumnAction,
     UpdateColumnAction,
 )
+from engines.iceberg.query import DEFAULT_SPILL_THRESHOLD_BYTES
 from engines.iceberg.transaction import DMLOperation, StagedOperation
+from utils.sql import visible_cte_map
 
 logger = logging.getLogger(__name__)
 
@@ -577,83 +581,137 @@ class DDLExecutor:
     ) -> int:
         # Explicit identical location cannot coexist with staging table; validate & align BEFORE drop
         target_arrow_schema = create_meta.schema.as_arrow()
+        threshold = (
+            self._txn.flush_threshold_bytes
+            if self._txn.flush_threshold_bytes > 0
+            else DEFAULT_SPILL_THRESHOLD_BYTES
+        )
         aligned_chunks: t.List[pa.Table] = []
+        buffered_bytes = 0
         total_rows = 0
-        if is_ctas:
-            if reader is not None:
-                try:
+        ipc_tmp_dir: t.Optional[tempfile.TemporaryDirectory] = None
+        ipc_path: t.Optional[str] = None
+        ipc_schema: t.Optional[pa.Schema] = None
+        ipc_writer: t.Any = None
+
+        try:
+            if is_ctas:
+                if reader is not None:
+                    try:
+                        validate_arrow_schema(
+                            create_meta.schema,
+                            create_meta.table_name,
+                            reader.schema,
+                            is_positional_insert=is_positional,
+                        )
+                        for batch in reader:
+                            if batch.num_rows == 0:
+                                continue
+                            aligned = align_arrow_table_to_schema(
+                                pa.Table.from_batches([batch]),
+                                None,
+                                is_positional_insert=is_positional,
+                                arrow_schema=target_arrow_schema,
+                                iceberg_schema=create_meta.schema,
+                            )
+                            if aligned.num_rows == 0:
+                                continue
+                            total_rows += aligned.num_rows
+                            if ipc_writer is not None:
+                                for ab in aligned.to_batches():
+                                    ipc_writer.write_batch(ab)
+                            else:
+                                aligned_chunks.append(aligned)
+                                buffered_bytes += aligned.nbytes
+                                if buffered_bytes > threshold:
+                                    ipc_tmp_dir = tempfile.TemporaryDirectory(prefix="lumigen_replace_")
+                                    ipc_path = os.path.join(ipc_tmp_dir.name, "staged.arrow")
+                                    ipc_schema = aligned_chunks[0].schema
+                                    ipc_writer = pa.ipc.new_file(ipc_path, ipc_schema)
+                                    for chunk in aligned_chunks:
+                                        for ab in chunk.to_batches():
+                                            ipc_writer.write_batch(ab)
+                                    aligned_chunks.clear()
+                    finally:
+                        self._query.clear_registered_tables()
+                elif pa_table is not None:
                     validate_arrow_schema(
                         create_meta.schema,
                         create_meta.table_name,
-                        reader.schema,
+                        pa_table,
                         is_positional_insert=is_positional,
                     )
-                    for batch in reader:
-                        if batch.num_rows == 0:
-                            continue
-                        aligned = align_arrow_table_to_schema(
-                            pa.Table.from_batches([batch]),
-                            None,
-                            is_positional_insert=is_positional,
-                            arrow_schema=target_arrow_schema,
-                            iceberg_schema=create_meta.schema,
-                        )
-                        if aligned.num_rows > 0:
-                            aligned_chunks.append(aligned)
-                            total_rows += aligned.num_rows
-                finally:
-                    self._query.clear_registered_tables()
-            elif pa_table is not None:
-                validate_arrow_schema(
-                    create_meta.schema,
-                    create_meta.table_name,
-                    pa_table,
-                    is_positional_insert=is_positional,
-                )
-                aligned = align_arrow_table_to_schema(
-                    pa_table,
-                    None,
-                    is_positional_insert=is_positional,
-                    arrow_schema=target_arrow_schema,
-                    iceberg_schema=create_meta.schema,
-                )
-                if aligned.num_rows > 0:
-                    aligned_chunks.append(aligned)
-                    total_rows = aligned.num_rows
+                    aligned = align_arrow_table_to_schema(
+                        pa_table,
+                        None,
+                        is_positional_insert=is_positional,
+                        arrow_schema=target_arrow_schema,
+                        iceberg_schema=create_meta.schema,
+                    )
+                    if aligned.num_rows > 0:
+                        aligned_chunks.append(aligned)
+                        total_rows = aligned.num_rows
 
-        self._catalog.drop_table(create_meta.table_name)
-        new_tbl = self._catalog.create_table(
-            create_meta.table_name,
-            create_meta.schema,
-            location=create_meta.location,
-            partition_spec=create_meta.partition_spec,
-            properties=create_meta.properties,
-        )
-        if aligned_chunks:
-            if create_meta.partition_spec.is_unpartitioned():
-                out_reader = pa.RecordBatchReader.from_batches(
-                    aligned_chunks[0].schema,
-                    (b for c in aligned_chunks for b in c.to_batches()),
-                )
-                new_tbl.append(out_reader)
-            elif len(aligned_chunks) == 1:
-                new_tbl.append(aligned_chunks[0])
-            else:
-                threshold = self._txn.flush_threshold_bytes
-                pending: t.List[pa.Table] = []
-                pending_bytes = 0
-                with new_tbl.transaction() as tx:
-                    for chunk in aligned_chunks:
-                        pending.append(chunk)
-                        pending_bytes += chunk.nbytes
-                        if pending_bytes >= threshold:
+            if ipc_writer is not None:
+                ipc_writer.close()
+                ipc_writer = None
+
+            self._catalog.drop_table(create_meta.table_name)
+            new_tbl = self._catalog.create_table(
+                create_meta.table_name,
+                create_meta.schema,
+                location=create_meta.location,
+                partition_spec=create_meta.partition_spec,
+                properties=create_meta.properties,
+            )
+            if ipc_path is not None:
+                assert ipc_schema is not None
+                with pa.ipc.open_file(ipc_path) as ipc_reader:
+                    out_reader = pa.RecordBatchReader.from_batches(
+                        ipc_schema,
+                        (ipc_reader.get_batch(i) for i in range(ipc_reader.num_record_batches)),
+                    )
+                    if create_meta.partition_spec.is_unpartitioned():
+                        new_tbl.append(out_reader)
+                    else:
+                        self._append_reader_chunked(
+                            new_tbl,
+                            out_reader,
+                            lambda b: pa.Table.from_batches([b]),
+                        )
+                return total_rows
+            if aligned_chunks:
+                if create_meta.partition_spec.is_unpartitioned():
+                    out_reader = pa.RecordBatchReader.from_batches(
+                        aligned_chunks[0].schema,
+                        (b for c in aligned_chunks for b in c.to_batches()),
+                    )
+                    new_tbl.append(out_reader)
+                elif len(aligned_chunks) == 1:
+                    new_tbl.append(aligned_chunks[0])
+                else:
+                    pending: t.List[pa.Table] = []
+                    pending_bytes = 0
+                    with new_tbl.transaction() as tx:
+                        for chunk in aligned_chunks:
+                            pending.append(chunk)
+                            pending_bytes += chunk.nbytes
+                            if pending_bytes >= threshold:
+                                tx.append(pending[0] if len(pending) == 1 else pa.concat_tables(pending))
+                                pending.clear()
+                                pending_bytes = 0
+                        if pending:
                             tx.append(pending[0] if len(pending) == 1 else pa.concat_tables(pending))
-                            pending.clear()
-                            pending_bytes = 0
-                    if pending:
-                        tx.append(pending[0] if len(pending) == 1 else pa.concat_tables(pending))
-            return total_rows
-        return 0 if is_ctas else -1
+                return total_rows
+            return 0 if is_ctas else -1
+        finally:
+            if ipc_writer is not None:
+                try:
+                    ipc_writer.close()
+                except Exception:
+                    pass
+            if ipc_tmp_dir is not None:
+                ipc_tmp_dir.cleanup()
 
     def execute_create_table(
         self,
@@ -899,7 +957,35 @@ class DDLExecutor:
                     key = IcebergSQLParser.extract_property_str(prop_exp.this)
                     view_props[key] = IcebergSQLParser.extract_property_str(prop_exp.args["value"])
 
-        view_sql = view_query.sql(dialect=self.dialect)
+        qualified_view_query = view_query
+        if not self._query.default_namespace:
+            qualified_view_query = view_query.copy()
+            for tbl_node in qualified_view_query.find_all(exp.Table):
+                if tbl_node.db or tbl_node.catalog or not tbl_node.name:
+                    continue
+                if tbl_node.name.lower() in visible_cte_map(tbl_node):
+                    continue
+                canonical_id: t.Optional[str] = None
+                try:
+                    resolved_tbl = self._query.load_table(tbl_node.name)
+                    canonical_id = self._query.canonical_table_id(resolved_tbl)
+                except NoSuchTableError:
+                    resolved_view = self._query.try_load_view(tbl_node.name)
+                    if resolved_view is not None:
+                        canonical_id = self._query.strip_catalog_prefix(".".join(resolved_view.name()))
+                if canonical_id and "." in canonical_id:
+                    ns_str, leaf_name = canonical_id.rsplit(".", 1)
+                    ns_parts = [p for p in ns_str.split(".") if p]
+                    if len(ns_parts) >= 2:
+                        tbl_node.set("catalog", exp.Identifier(this=".".join(ns_parts[:-1]), quoted=False))
+                        tbl_node.set("db", exp.Identifier(this=ns_parts[-1], quoted=False))
+                    elif len(ns_parts) == 1:
+                        tbl_node.set("db", exp.Identifier(this=ns_parts[0], quoted=False))
+                    if leaf_name.lower() == tbl_node.name.lower() and leaf_name != tbl_node.name:
+                        quoted = isinstance(tbl_node.this, exp.Identifier) and bool(tbl_node.this.quoted)
+                        tbl_node.set("this", exp.Identifier(this=leaf_name, quoted=quoted))
+
+        view_sql = qualified_view_query.sql(dialect=self.dialect)
         if self._query.default_namespace:
             default_ns = self._catalog.identifier_to_tuple(self._query.default_namespace)
         else:
@@ -1035,13 +1121,41 @@ class DDLExecutor:
 
         if has_table_updates and iceberg_tbl is not None:
             effective_actions = _filter_conditional_alter_actions(alter_meta.schema_actions, iceberg_tbl.schema())
-            existing_prop_keys = set(iceberg_tbl.properties.keys()) | set(alter_meta.properties_to_set.keys())
-            effective_props_to_remove = [
-                k for k in alter_meta.properties_to_remove
-                if k not in alter_meta.properties_to_remove_if_exists or k in existing_prop_keys
-            ]
+            if alter_meta.property_actions:
+                current_prop_keys = set(iceberg_tbl.properties.keys())
+                orig_props = iceberg_tbl.properties
+                final_props_to_set: t.Dict[str, str] = {}
+                final_remove_set: t.Set[str] = set()
+                strict_missing_keys: t.List[str] = []
+                for act_kind, payload in alter_meta.property_actions:
+                    if act_kind == "set":
+                        for k, v in payload.items():
+                            final_props_to_set[k] = v
+                            final_remove_set.discard(k)
+                            current_prop_keys.add(k)
+                    elif act_kind == "unset":
+                        unset_keys, unset_if_exists = payload
+                        for k in unset_keys:
+                            if k not in current_prop_keys:
+                                if not unset_if_exists and k not in strict_missing_keys:
+                                    strict_missing_keys.append(k)
+                                continue
+                            current_prop_keys.discard(k)
+                            final_props_to_set.pop(k, None)
+                            if k in orig_props:
+                                final_remove_set.add(k)
+                if strict_missing_keys:
+                    raise KeyError(strict_missing_keys[0])
+                effective_props_to_remove = sorted(final_remove_set)
+            else:
+                final_props_to_set = dict(alter_meta.properties_to_set)
+                existing_prop_keys = set(iceberg_tbl.properties.keys()) | set(final_props_to_set.keys())
+                effective_props_to_remove = [
+                    k for k in alter_meta.properties_to_remove
+                    if k not in alter_meta.properties_to_remove_if_exists or k in existing_prop_keys
+                ]
 
-            if effective_actions or alter_meta.properties_to_set or effective_props_to_remove:
+            if effective_actions or final_props_to_set or effective_props_to_remove:
                 with iceberg_tbl.transaction() as txn:
                     if effective_actions:
                         for batch in _split_alter_action_batches(effective_actions):
@@ -1072,8 +1186,8 @@ class DDLExecutor:
                                         elif action.after_path is not None:
                                             st.move_after(action.path, action.after_path)
 
-                    if alter_meta.properties_to_set:
-                        txn.set_properties(alter_meta.properties_to_set)
+                    if final_props_to_set:
+                        txn.set_properties(final_props_to_set)
                     if effective_props_to_remove:
                         txn.remove_properties(*effective_props_to_remove)
 

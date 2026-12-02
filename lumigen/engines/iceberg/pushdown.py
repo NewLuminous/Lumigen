@@ -32,10 +32,12 @@ from pyiceberg.expressions import (
 from pyiceberg.expressions.visitors import bind as bind_iceberg_expr, rewrite_not
 from pyiceberg.schema import Schema
 from pyiceberg.types import (
+    BinaryType,
     BooleanType,
     DateType,
     DecimalType,
     DoubleType,
+    FixedType,
     FloatType,
     IcebergType,
     IntegerType,
@@ -630,6 +632,17 @@ def extract_pushdown_literal(node: exp.Expression, col_type: IcebergType) -> t.T
 
     if isinstance(node, exp.Boolean):
         return (True, bool(node.this)) if isinstance(col_type, BooleanType) else (False, None)
+
+    if isinstance(node, exp.HexString):
+        if isinstance(col_type, (BinaryType, FixedType)):
+            try:
+                raw_bytes = bytes.fromhex(node.this)
+            except ValueError:
+                return False, None
+            if isinstance(col_type, FixedType) and len(raw_bytes) != len(col_type):
+                return False, None
+            return True, raw_bytes
+        return False, None
 
     neg, lit_node = _unwrap_literal_with_sign(node)
     if lit_node is None:

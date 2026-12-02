@@ -8,11 +8,11 @@ from pyiceberg.io import S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, PY_IO_IMPL, FSS
 try:
     from pyiceberg.io import (
         S3_CONNECT_TIMEOUT,
-        S3_READ_TIMEOUT,
+        S3_REQUEST_TIMEOUT,
     )
 except ImportError:
     S3_CONNECT_TIMEOUT = "s3.connect-timeout"
-    S3_READ_TIMEOUT = "s3.read-timeout"
+    S3_REQUEST_TIMEOUT = "s3.request-timeout"
 
 from pyiceberg.catalog.rest import RestCatalog as BaseRestCatalog
 from pyiceberg.catalog.rest import CREDENTIAL
@@ -61,7 +61,7 @@ class RestCatalog(BaseRestCatalog):
         properties.setdefault("s3.max-attempts", "5")
         properties.setdefault("s3.retry-mode", "adaptive")
         properties.setdefault(S3_CONNECT_TIMEOUT, "60")
-        properties.setdefault(S3_READ_TIMEOUT, "60")
+        properties.setdefault(S3_REQUEST_TIMEOUT, "60")
 
         s3_access_key = properties.get(S3_ACCESS_KEY_ID)
         s3_secret_key = properties.get(S3_SECRET_ACCESS_KEY)

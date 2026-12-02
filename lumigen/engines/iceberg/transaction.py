@@ -627,6 +627,7 @@ class WAPTransactionManager:
 
         logger.debug(f"Publishing WAP transaction {self._txn_id}...")
         published_tables: t.Dict[str, int] = {}
+        published_props: t.Dict[str, t.Dict[str, t.Optional[str]]] = {}
         flushed_in_phase1: t.Set[str] = set()
         try:
             # Phase 1: Flush all uncommitted memory queues for ALL tables first (branchable first, empty last).
@@ -689,23 +690,28 @@ class WAPTransactionManager:
                     if iceberg_tbl is None:
                         needs_refresh = refresh and (table_name not in flushed_in_phase1)
                         iceberg_tbl = self._load_table(table_name, needs_refresh)
+                    affected_keys = set(state.pending_props_to_set.keys()) | set(state.pending_props_to_remove)
+                    prior_props = {k: iceberg_tbl.properties.get(k) for k in affected_keys}
                     with iceberg_tbl.transaction() as tx:
                         self.apply_pending_props_in_tx(
                             tx, iceberg_tbl, state.pending_props_to_set, state.pending_props_to_remove
                         )
+                    published_props[table_name] = prior_props
                     state.pending_props_to_set.clear()
                     state.pending_props_to_remove.clear()
 
             logger.debug("Iceberg transaction committed successfully.")
         except Exception as e:
             logger.error("Commit failed mid-execution. Initiating rollback.", exc_info=e)
-            self._perform_compensating_rollback(published_tables=published_tables)
+            self._perform_compensating_rollback(published_tables=published_tables, published_props=published_props)
             raise
         finally:
             self._cleanup()
 
     def _perform_compensating_rollback(
-        self, published_tables: t.Optional[t.Union[t.Dict[str, int], t.Iterable[str]]] = None
+        self,
+        published_tables: t.Optional[t.Union[t.Dict[str, int], t.Iterable[str]]] = None,
+        published_props: t.Optional[t.Dict[str, t.Dict[str, t.Optional[str]]]] = None,
     ) -> None:
         """Gracefully removes temporary WAP branches to ensure the Data Lake remains clean on failure."""
         if (not self._is_active) and (not self._states):
@@ -759,6 +765,24 @@ class WAPTransactionManager:
                         iceberg_tbl.delete(delete_filter=ALWAYS_TRUE)
                 except Exception as e:
                     logger.error(f"Failed to revert flushed writes on empty table {table_name}: {e}")
+
+        for table_name, prior_props in (published_props or {}).items():
+            try:
+                iceberg_tbl = self._load_table(table_name, True)
+                to_restore = {
+                    k: v for k, v in prior_props.items()
+                    if v is not None and iceberg_tbl.properties.get(k) != v
+                }
+                to_remove = {
+                    k for k, v in prior_props.items()
+                    if v is None and k in iceberg_tbl.properties
+                }
+                if to_restore or to_remove:
+                    with iceberg_tbl.transaction() as tx:
+                        self.apply_pending_props_in_tx(tx, iceberg_tbl, to_restore, to_remove)
+                    logger.info(f"Reverted published properties for {table_name}")
+            except Exception as e:
+                logger.error(f"Failed to revert published properties for {table_name}: {e}")
 
         self._cleanup()
 

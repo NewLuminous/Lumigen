@@ -1431,6 +1431,23 @@ class TestIcebergArrow(unittest.TestCase):
             f"Child process aborted/failed (rc={proc.returncode}): {proc.stderr}",
         )
 
+    def test_cast_string_to_time_accepts_variable_length_iso_fractional_seconds(self):
+        arr = pa.array(["12:30:45.5", "01:02:03.12", None], type=pa.string())
+        casted = cast_array_to_type(arr, pa.time64("us"))
+        self.assertEqual(
+            casted.to_pylist(),
+            [datetime.time(12, 30, 45, 500000), datetime.time(1, 2, 3, 120000), None],
+        )
+        repeated = repeat_arrow_scalar("12:30:45.5", 2, pa.time64("us"))
+        self.assertEqual(repeated.to_pylist(), [datetime.time(12, 30, 45, 500000)] * 2)
+
+    def test_cast_fixed_size_list_of_strings_to_fixed_size_list_of_uuids(self):
+        u1 = UUID("00000000-0000-0000-0000-000000000001")
+        u2 = UUID("00000000-0000-0000-0000-000000000002")
+        arr = pa.array([[str(u1), str(u2)], None], type=pa.list_(pa.string(), 2))
+        casted = cast_array_to_type(arr, pa.list_(pa.uuid(), 2))
+        self.assertEqual(casted.to_pylist(), [[u1, u2], None])
+
 
 if __name__ == "__main__":
     unittest.main()

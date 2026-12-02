@@ -2,6 +2,7 @@ import math
 import unittest
 from unittest.mock import patch
 import uuid
+import duckdb
 import pandas as pd
 import pyarrow as pa
 from sqlglot import parse_one
@@ -13,7 +14,8 @@ from pyiceberg.transforms import IdentityTransform
 from pyiceberg.types import DoubleType, IntegerType, LongType, NestedField, StringType, UUIDType
 
 from engines.iceberg.arrow import align_arrow_table_to_schema
-from engines.iceberg.dialect import Iceberg
+from engines.iceberg.dialect import Iceberg, IcebergDuckDB
+from engines.iceberg.dml import _default_expr_for_col
 from engines.iceberg.nan_rewrite import guard_duckdb_float_nan as _guard_duckdb_float_nan
 from tests.engines.iceberg.helpers import IcebergTestCase
 
@@ -1302,6 +1304,131 @@ class TestIcebergDML(IcebergTestCase):
             )
             self.cursor.execute("SELECT id, x FROM db.m_nmt_tgt ORDER BY id")
             self.assertEqual(self.cursor.fetchall(), [(1, 1.5), (2, 9.9)])
+
+    def test_insert_overwrite_static_float_partition_preserves_nan_in_mixed_file(self):
+        self.cursor.execute("CREATE TABLE db.f_part (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.f_part VALUES (1, 1.0), (2, CAST('nan' AS DOUBLE))")
+        self.cursor.execute("INSERT OVERWRITE db.f_part PARTITION (f = 1.0) VALUES (10)")
+        self.cursor.execute("SELECT id, f FROM db.f_part ORDER BY id")
+        rows = self.cursor.fetchall()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0][0], 2)
+        self.assertTrue(math.isnan(rows[0][1]))
+        self.assertEqual(rows[1], (10, 1.0))
+
+    def test_insert_preserves_outer_with_ctes_when_source_query_has_with(self):
+        self.cursor.execute("CREATE TABLE db.ins_double_with (id INT)")
+        self.cursor.execute(
+            "WITH c1 AS (SELECT 1 AS id) "
+            "INSERT INTO db.ins_double_with "
+            "WITH c2 AS (SELECT id + 1 AS id FROM c1) "
+            "SELECT id FROM c2"
+        )
+        self.cursor.execute("SELECT id FROM db.ins_double_with")
+        self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+    def test_default_expr_for_col_non_finite_float_defaults(self):
+        schema = Schema(
+            NestedField(1, "f_nan", DoubleType(), write_default=float("nan")),
+            NestedField(2, "f_inf", DoubleType(), write_default=float("inf")),
+            NestedField(3, "f_ninf", DoubleType(), write_default=float("-inf")),
+        )
+        con = duckdb.connect()
+        try:
+            with self.subTest("nan"):
+                sql = _default_expr_for_col(None, "f_nan", iceberg_schema=schema).sql(IcebergDuckDB)
+                val = con.execute(f"SELECT {sql}").fetchone()[0]
+                self.assertIsNotNone(val)
+                self.assertTrue(math.isnan(val))
+
+            with self.subTest("pos_inf"):
+                sql = _default_expr_for_col(None, "f_inf", iceberg_schema=schema).sql(IcebergDuckDB)
+                val = con.execute(f"SELECT {sql}").fetchone()[0]
+                self.assertEqual(val, float("inf"))
+
+            with self.subTest("neg_inf"):
+                sql = _default_expr_for_col(None, "f_ninf", iceberg_schema=schema).sql(IcebergDuckDB)
+                val = con.execute(f"SELECT {sql}").fetchone()[0]
+                self.assertEqual(val, float("-inf"))
+        finally:
+            con.close()
+
+    def test_insert_overwrite_static_binary_hex_partition(self):
+        self.cursor.execute("CREATE TABLE db.bin_part (id INT, b BINARY)")
+        self.cursor.execute("INSERT INTO db.bin_part VALUES (1, UNHEX('deadbeef')), (2, UNHEX('cafebabe'))")
+        self.cursor.execute("INSERT OVERWRITE db.bin_part PARTITION (b = X'deadbeef') VALUES (10)")
+        self.cursor.execute("SELECT id, UPPER(hex(b)) FROM db.bin_part ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(2, "CAFEBABE"), (10, "DEADBEEF")])
+
+    def test_insert_replace_where_false_auto_commit_bypasses_delete(self):
+        self.cursor.execute("CREATE TABLE db.rw_false (id INT, val STRING)")
+        self.cursor.execute("INSERT INTO db.rw_false VALUES (1, 'a'), (2, 'b')")
+
+        tbl = self.catalog.load_table("db.rw_false")
+        tbl_cls = type(tbl)
+        with (
+            patch.object(tbl_cls, "delete", side_effect=AssertionError("delete should not be called")) as _,
+            patch.object(tbl_cls, "overwrite", side_effect=AssertionError("overwrite should not be called")) as _,
+        ):
+            self.cursor.execute("INSERT INTO db.rw_false REPLACE WHERE FALSE SELECT 99, 'nope' WHERE 1 = 0")
+            self.cursor.execute("INSERT INTO db.rw_false REPLACE WHERE FALSE SELECT 3, 'c'")
+
+        self.cursor.execute("SELECT id, val FROM db.rw_false ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, "a"), (2, "b"), (3, "c")])
+
+    def test_merge_multi_branch_fusion_and_spilled_source(self):
+        self.cursor.execute("CREATE TABLE db.m_fus_tgt (id INT, v INT, tag STRING)")
+        self.cursor.execute(
+            "INSERT INTO db.m_fus_tgt VALUES (1, 10, 't1'), (2, 20, 't2'), (3, 30, 't3'), (4, 40, 't4'), (5, 50, 't5')"
+        )
+        self.cursor.execute("CREATE TABLE db.m_fus_src (id INT, v INT, tag STRING)")
+        self.cursor.execute(
+            "INSERT INTO db.m_fus_src VALUES "
+            "(1, 100, 's1'), (2, -1, 'del'), (3, 0, 'skip'), "
+            "(10, 1000, 'ins_hi'), (11, 5, 'ins_skip'), (12, 200, 'ins_lo')"
+        )
+
+        # Small flush_threshold_bytes exercises spilled MERGE source registration
+        cur = self.make_cursor(flush_threshold_bytes=64)
+        try:
+            cur.execute("""
+                MERGE INTO db.m_fus_tgt AS t
+                USING (SELECT id, v, tag FROM db.m_fus_src) AS s
+                ON t.id = s.id
+                WHEN MATCHED AND s.tag = 'skip' THEN DO NOTHING
+                WHEN MATCHED AND s.tag = 'del' THEN DELETE
+                WHEN MATCHED AND s.v >= 100 THEN UPDATE SET v = t.v + s.v, tag = 'updated'
+                WHEN NOT MATCHED AND s.tag = 'ins_skip' THEN DO NOTHING
+                WHEN NOT MATCHED AND s.v >= 500 THEN INSERT (id, v, tag) VALUES (s.id, s.v, 'hi')
+                WHEN NOT MATCHED THEN INSERT (id, v, tag) VALUES (s.id, s.v, 'lo')
+                WHEN NOT MATCHED BY SOURCE AND t.id = 4 THEN DELETE
+                WHEN NOT MATCHED BY SOURCE AND t.id = 5 THEN UPDATE SET v = t.v + 5, tag = 'stale'
+            """)
+            cur.execute("SELECT id, v, tag FROM db.m_fus_tgt ORDER BY id")
+            self.assertEqual(
+                cur.fetchall(),
+                [
+                    (1, 110, "updated"),
+                    (3, 30, "t3"),
+                    (5, 55, "stale"),
+                    (10, 1000, "hi"),
+                    (12, 200, "lo"),
+                ],
+            )
+
+            # Duplicate matching source keys across two matched branches still violate cardinality
+            cur.execute("CREATE TABLE db.m_fus_dup (id INT, op STRING)")
+            cur.execute("INSERT INTO db.m_fus_dup VALUES (1, 'del'), (1, 'upd')")
+            with self.assertRaises(ValueError):
+                cur.execute("""
+                    MERGE INTO db.m_fus_tgt AS t
+                    USING db.m_fus_dup AS s
+                    ON t.id = s.id
+                    WHEN MATCHED AND s.op = 'del' THEN DELETE
+                    WHEN MATCHED THEN UPDATE SET tag = s.op
+                """)
+        finally:
+            cur.close()
 
 
 if __name__ == "__main__":

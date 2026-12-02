@@ -50,7 +50,7 @@ _UNARY_FLOAT_EXPRS = tuple(
         exp.Filter,
         exp.Window,
         exp.Order,
-        exp.WithinGroup,
+        getattr(exp, "Mode", None),
         exp.IgnoreNulls,
         exp.RespectNulls,
         exp.Min,
@@ -123,61 +123,89 @@ def _collect_iceberg_type_paths(
         non_num_paths.add(fpath)
 
 
-def collect_float_paths(fields: t.Iterable[t.Any], prefix: str = "") -> t.Set[str]:
-    paths: t.Set[str] = set()
-    nn_paths: t.Set[str] = set()
+def collect_schema_path_info(
+    fields: t.Iterable[t.Any],
+) -> t.Tuple[t.Set[str], t.Set[str], t.Set[str], t.List[OrderedColInfo]]:
+    """Collects float, non-numeric, all, and ordered schema path metadata in a single pass."""
+    float_paths: t.Set[str] = set()
+    non_num_paths: t.Set[str] = set()
     all_paths: t.Set[str] = set()
-    for f in fields:
-        fpath = f"{prefix}.{f.name.lower()}" if prefix else f.name.lower()
-        _collect_iceberg_type_paths(f.field_type, fpath, paths, nn_paths, all_paths)
-    return paths
-
-
-def collect_non_numeric_paths(fields: t.Iterable[t.Any], prefix: str = "") -> t.Set[str]:
-    f_paths: t.Set[str] = set()
-    paths: t.Set[str] = set()
-    all_paths: t.Set[str] = set()
-    for f in fields:
-        fpath = f"{prefix}.{f.name.lower()}" if prefix else f.name.lower()
-        _collect_iceberg_type_paths(f.field_type, fpath, f_paths, paths, all_paths)
-    return paths
-
-
-def collect_all_paths(fields: t.Iterable[t.Any], prefix: str = "") -> t.Set[str]:
-    f_paths: t.Set[str] = set()
-    nn_paths: t.Set[str] = set()
-    paths: t.Set[str] = set()
-    for f in fields:
-        fpath = f"{prefix}.{f.name.lower()}" if prefix else f.name.lower()
-        _collect_iceberg_type_paths(f.field_type, fpath, f_paths, nn_paths, paths)
-    return paths
-
-
-def collect_ordered_cols(fields: t.Iterable[t.Any]) -> t.List[OrderedColInfo]:
     ordered: t.List[OrderedColInfo] = []
     for f in fields:
         cname = f.name.lower()
+        all_paths.add(cname)
         sub_f: t.Set[str] = set()
         sub_nn: t.Set[str] = set()
         sub_a: t.Set[str] = set()
         if isinstance(f.field_type, (FloatType, DoubleType)):
             kind = "float"
+            float_paths.add(cname)
         elif isinstance(f.field_type, (IntegerType, LongType, DecimalType)):
             kind = "numeric"
         elif isinstance(f.field_type, StructType):
             kind = "other"
+            non_num_paths.add(cname)
             for sf in f.field_type.fields:
                 _collect_iceberg_type_paths(sf.field_type, sf.name.lower(), sub_f, sub_nn, sub_a)
         elif isinstance(f.field_type, ListType):
             kind = "other"
+            non_num_paths.add(cname)
             _collect_iceberg_type_paths(f.field_type.element_type, "[]", sub_f, sub_nn, sub_a)
         elif isinstance(f.field_type, MapType):
             kind = "other"
+            non_num_paths.add(cname)
             _collect_iceberg_type_paths(f.field_type.value_type, "[]", sub_f, sub_nn, sub_a)
         else:
             kind = "other"
+            non_num_paths.add(cname)
+        for sp in sub_f:
+            float_paths.add(f"{cname}.{sp}")
+        for sp in sub_nn:
+            non_num_paths.add(f"{cname}.{sp}")
+        for sp in sub_a:
+            all_paths.add(f"{cname}.{sp}")
         ordered.append((cname, kind, sub_f, sub_nn, sub_a))
-    return ordered
+    return float_paths, non_num_paths, all_paths, ordered
+
+
+def collect_float_paths(fields: t.Iterable[t.Any], prefix: str = "") -> t.Set[str]:
+    if not prefix:
+        return collect_schema_path_info(fields)[0]
+    paths: t.Set[str] = set()
+    nn_paths: t.Set[str] = set()
+    all_paths: t.Set[str] = set()
+    for f in fields:
+        fpath = f"{prefix}.{f.name.lower()}"
+        _collect_iceberg_type_paths(f.field_type, fpath, paths, nn_paths, all_paths)
+    return paths
+
+
+def collect_non_numeric_paths(fields: t.Iterable[t.Any], prefix: str = "") -> t.Set[str]:
+    if not prefix:
+        return collect_schema_path_info(fields)[1]
+    f_paths: t.Set[str] = set()
+    paths: t.Set[str] = set()
+    all_paths: t.Set[str] = set()
+    for f in fields:
+        fpath = f"{prefix}.{f.name.lower()}"
+        _collect_iceberg_type_paths(f.field_type, fpath, f_paths, paths, all_paths)
+    return paths
+
+
+def collect_all_paths(fields: t.Iterable[t.Any], prefix: str = "") -> t.Set[str]:
+    if not prefix:
+        return collect_schema_path_info(fields)[2]
+    f_paths: t.Set[str] = set()
+    nn_paths: t.Set[str] = set()
+    paths: t.Set[str] = set()
+    for f in fields:
+        fpath = f"{prefix}.{f.name.lower()}"
+        _collect_iceberg_type_paths(f.field_type, fpath, f_paths, nn_paths, paths)
+    return paths
+
+
+def collect_ordered_cols(fields: t.Iterable[t.Any]) -> t.List[OrderedColInfo]:
+    return collect_schema_path_info(fields)[3]
 
 
 def _collect_arrow_type_paths(
@@ -400,6 +428,82 @@ def _pos_to_col_sets(
     return out_f, out_nn, out_a
 
 
+def _resolve_struct_expr_field(node: exp.Dot) -> t.Optional[exp.Expression]:
+    """Resolves field access chains (e.g. `named_struct('a', f).a`) to the value expression."""
+    field_names: t.List[str] = []
+    curr: t.Optional[exp.Expression] = node
+    while isinstance(curr, exp.Dot):
+        if not isinstance(curr.expression, (exp.Identifier, exp.Column)):
+            return None
+        field_names.append(curr.expression.name.lower())
+        curr = IcebergSQLParser.unwrap_parens(curr.this) if curr.this is not None else None
+    if curr is None or not field_names:
+        return None
+    field_names.reverse()
+
+    for target_name in field_names:
+        curr = IcebergSQLParser.unwrap_parens(curr)
+        matched: t.Optional[exp.Expression] = None
+        if isinstance(curr, exp.Struct):
+            idx = 0
+            exprs = list(curr.expressions or ())
+            while idx < len(exprs):
+                item = exprs[idx]
+                if isinstance(item, (exp.PropertyEQ, exp.EQ)):
+                    k_node = item.this
+                    k_name = (
+                        k_node.name.lower()
+                        if isinstance(k_node, (exp.Identifier, exp.Column))
+                        else (str(k_node.this).lower() if isinstance(k_node, exp.Literal) and k_node.is_string else None)
+                    )
+                    if k_name == target_name:
+                        matched = item.expression
+                        break
+                    idx += 1
+                elif isinstance(item, exp.Alias):
+                    if item.alias.lower() == target_name:
+                        matched = item.this
+                        break
+                    idx += 1
+                elif isinstance(item, exp.Literal) and item.is_string and idx + 1 < len(exprs):
+                    if str(item.this).lower() == target_name:
+                        matched = exprs[idx + 1]
+                        break
+                    idx += 2
+                else:
+                    idx += 1
+        elif isinstance(curr, exp.Anonymous) and (curr.name or "").upper() in ("NAMED_STRUCT", "STRUCT_PACK", "STRUCT"):
+            idx = 0
+            exprs = list(curr.expressions or ())
+            while idx < len(exprs):
+                item = exprs[idx]
+                if isinstance(item, (exp.PropertyEQ, exp.EQ)):
+                    k_node = item.this
+                    k_name = (
+                        k_node.name.lower()
+                        if isinstance(k_node, (exp.Identifier, exp.Column))
+                        else (str(k_node.this).lower() if isinstance(k_node, exp.Literal) and k_node.is_string else None)
+                    )
+                    if k_name == target_name:
+                        matched = item.expression
+                        break
+                    idx += 1
+                elif isinstance(item, exp.Literal) and item.is_string and idx + 1 < len(exprs):
+                    if str(item.this).lower() == target_name:
+                        matched = exprs[idx + 1]
+                        break
+                    idx += 2
+                else:
+                    idx += 1
+        else:
+            return None
+
+        if matched is None:
+            return None
+        curr = matched
+    return curr
+
+
 class _FloatNaNRewriter:
     """Rewrites DuckDB float/double ordering predicates to preserve IEEE-754 + SQL 3VL NaN rules."""
 
@@ -444,6 +548,7 @@ class _FloatNaNRewriter:
         self.subq_nn_by_scope: t.Dict[t.Any, t.Dict[str, t.Set[str]]] = {}
         self.subq_all_by_scope: t.Dict[t.Any, t.Dict[str, t.Set[str]]] = {}
         self.resolved_nodes: t.Set[int] = set()
+        self._expr_kind_cache: t.Dict[t.Tuple[int, t.Optional[int]], str] = {}
 
     def rewrite(self) -> None:
         has_float_cast = any(
@@ -463,7 +568,9 @@ class _FloatNaNRewriter:
             return
 
         self._resolve_query_node(self.parsed_ast)
+        self._expr_kind_cache.clear()
         self._rewrite_between_nodes()
+        self._expr_kind_cache.clear()
         self._rewrite_comparisons()
 
     def _direct_relation_sources(
@@ -617,7 +724,8 @@ class _FloatNaNRewriter:
                         return "float"
                     if parts_lower[0] in self.tid_non_num.get(id(tbl), ()):
                         return "other"
-                    return "numeric"
+                    if parts_lower[0] in self.tid_all.get(id(tbl), ()):
+                        return "numeric"
 
         curr = start_scope
         while True:
@@ -792,6 +900,19 @@ class _FloatNaNRewriter:
         if node is None:
             return "null"
         unwrapped = IcebergSQLParser.unwrap_parens(node)
+        cache_key = (id(unwrapped), id(start_scope) if start_scope is not None else None)
+        cached = self._expr_kind_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        kind = self._compute_expr_type_kind(unwrapped, start_scope)
+        self._expr_kind_cache[cache_key] = kind
+        return kind
+
+    def _compute_expr_type_kind(
+        self,
+        unwrapped: exp.Expression,
+        start_scope: t.Optional[exp.Expression] = None,
+    ) -> str:
         if isinstance(unwrapped, exp.Null):
             return "null"
         if _is_float_cast(unwrapped) or _is_scientific_float_literal(unwrapped):
@@ -812,6 +933,10 @@ class _FloatNaNRewriter:
             lit = IcebergSQLParser.unwrap_parens(unwrapped.this)
             return "other" if lit.is_string else "numeric"
         if isinstance(unwrapped, (exp.Column, exp.Dot)):
+            if isinstance(unwrapped, exp.Dot):
+                resolved_struct_field = _resolve_struct_expr_field(unwrapped)
+                if resolved_struct_field is not None:
+                    return self._expr_type_kind(resolved_struct_field, start_scope)
             sc = start_scope if start_scope is not None else unwrapped.find_ancestor(*_SCOPE_TYPES)
             return self._col_kind_in_scope(unwrapped, sc)
         if isinstance(unwrapped, exp.Bracket):
@@ -857,6 +982,18 @@ class _FloatNaNRewriter:
             if top_f:
                 return "float"
             return "other"
+        if isinstance(unwrapped, exp.WithinGroup):
+            order_exp = unwrapped.expression
+            if isinstance(order_exp, exp.Order) and order_exp.expressions:
+                kinds = [
+                    self._expr_type_kind(o.this if isinstance(o, exp.Ordered) else o, start_scope)
+                    for o in order_exp.expressions
+                ]
+                res = kinds[0]
+                for ek in kinds[1:]:
+                    res = _merge_kinds(res, ek)
+                return res
+            return self._expr_type_kind(unwrapped.this, start_scope)
         if isinstance(unwrapped, _UNARY_FLOAT_EXPRS):
             return self._expr_type_kind(unwrapped.this, start_scope)
         if _LAG_LEAD_EXPRS and isinstance(unwrapped, _LAG_LEAD_EXPRS):
@@ -884,7 +1021,7 @@ class _FloatNaNRewriter:
                 "FLOOR", "CEIL", "CEILING", "TRUNC", "TRUNCATE",
                 "SQRT", "CBRT", "EXP", "LN", "LOG", "LOG2", "LOG10",
                 "POW", "POWER", "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN", "ATAN2",
-                "SINH", "COSH", "TANH", "HYPOT", "FMOD",
+                "SINH", "COSH", "TANH", "HYPOT", "FMOD", "MODE",
                 "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE", "LAG", "LEAD",
             ):
                 return "float" if any(self._is_float_expr(arg, start_scope) for arg in unwrapped.expressions) else "numeric"

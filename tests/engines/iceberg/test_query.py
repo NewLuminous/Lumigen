@@ -1,7 +1,10 @@
+import os
+import threading
 import unittest
 from unittest.mock import patch
 import duckdb
 import pandas as pd
+import pyarrow as pa
 from sqlglot import parse_one
 from sqlglot.dialects.dialect import Dialects
 
@@ -882,8 +885,209 @@ class TestDuckDBQueryEngine(IcebergTestCase):
                 [(1, 30.0, 5), (2, 30.0, 5), (3, 70.0, 5), (4, 70.0, 5)],
             )
             mat_by_tbl = dict(calls)
-            self.assertTrue(mat_by_tbl["db.win_n"])
+            self.assertFalse(mat_by_tbl["db.win_n"])
             self.assertFalse(mat_by_tbl["db.win_aux"])
+
+    def test_order_by_limit_returns_rows_with_nulls_first_and_non_nulls(self):
+        self.cursor.execute("CREATE TABLE db.ord_lim (id INT)")
+        self.cursor.execute("INSERT INTO db.ord_lim VALUES (1), (2), (3), (4), (5)")
+
+        with self.subTest("asc_limit"):
+            self.cursor.execute("SELECT id FROM db.ord_lim ORDER BY id LIMIT 3")
+            self.assertEqual(self.cursor.fetchall(), [(1,), (2,), (3,)])
+
+        with self.subTest("desc_nulls_first_limit"):
+            self.cursor.execute("SELECT id FROM db.ord_lim ORDER BY id DESC NULLS FIRST LIMIT 3")
+            self.assertEqual(self.cursor.fetchall(), [(5,), (4,), (3,)])
+
+        with self.subTest("nulls_and_non_nulls"):
+            self.cursor.execute("CREATE TABLE db.ord_lim_null (id INT)")
+            self.cursor.execute("INSERT INTO db.ord_lim_null VALUES (NULL), (2), (1), (4), (3)")
+            self.cursor.execute("SELECT id FROM db.ord_lim_null ORDER BY id LIMIT 3")
+            self.assertEqual(self.cursor.fetchall(), [(None,), (1,), (2,)])
+
+    def test_pivot_column_pruning_preserves_pivot_and_grouping_columns(self):
+        self.cursor.execute("CREATE TABLE db.pv1 (id INT, grp INT, x INT)")
+        self.cursor.execute("INSERT INTO db.pv1 VALUES (1, 0, 10), (2, 1, 20)")
+
+        with self.subTest("subquery_pivot"):
+            self.cursor.execute("SELECT * FROM (PIVOT db.pv1 ON grp USING COUNT(x))")
+            self.assertEqual(sorted(self.cursor.fetchall()), [(1, 1, 0), (2, 0, 1)])
+
+        with self.subTest("non_star_pivot_grouping"):
+            self.cursor.execute("CREATE TABLE db.pv2 (id INT, grp STRING, x INT, a INT)")
+            self.cursor.execute(
+                "INSERT INTO db.pv2 VALUES (1, 'a', 10, 0), (1, 'b', 20, 0), (2, 'a', 30, 0), (2, 'b', 40, 0)"
+            )
+            self.cursor.execute("SELECT a FROM db.pv2 PIVOT (SUM(x) FOR grp IN ('a'))")
+            self.assertEqual(sorted(self.cursor.fetchall()), [(0,), (0,)])
+
+    def test_nan_rewrite_correlated_outer_float_and_select_aliases_in_where_qualify(self):
+        self.cursor.execute("CREATE TABLE db.outer_f (id INT, f DOUBLE)")
+        self.cursor.execute(
+            "INSERT INTO db.outer_f VALUES (1, 1.0), (2, CAST('nan' AS DOUBLE)), (3, 10.0)"
+        )
+        self.cursor.execute("CREATE TABLE db.inner_i (id INT, x INT)")
+        self.cursor.execute("INSERT INTO db.inner_i VALUES (1, 10), (2, 20), (3, 30)")
+
+        with self.subTest("correlated_unqualified_outer_float"):
+            self.cursor.execute(
+                "SELECT outer_t.id FROM db.outer_f outer_t "
+                "WHERE EXISTS (SELECT 1 FROM db.inner_i inner_t WHERE inner_t.id = outer_t.id AND f > 5.0) "
+                "ORDER BY outer_t.id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(3,)])
+
+        with self.subTest("qualify_float_select_alias"):
+            self.cursor.execute(
+                "SELECT id, MAX(f) OVER (PARTITION BY id) AS val FROM db.outer_f QUALIFY val > 5.0 ORDER BY id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(3, 10.0)])
+
+        with self.subTest("where_float_select_alias"):
+            self.cursor.execute("SELECT id, f + 0.0 AS val FROM db.outer_f WHERE val > 5.0 ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(3, 10.0)])
+
+    def test_nan_rewrite_within_group_mode_and_named_struct_float_comparisons(self):
+        self.cursor.execute("CREATE TABLE db.nf_agg (id INT, f DOUBLE)")
+        self.cursor.execute(
+            "INSERT INTO db.nf_agg VALUES (1, 1.0), (2, CAST('nan' AS DOUBLE)), (3, 10.0)"
+        )
+
+        with self.subTest("percentile_cont"):
+            self.cursor.execute(
+                "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY f) > 5.0 FROM db.nf_agg WHERE id = 2"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(False,)])
+
+        with self.subTest("percentile_disc"):
+            self.cursor.execute(
+                "SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY f) > 5.0 FROM db.nf_agg WHERE id = 2"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(False,)])
+
+        with self.subTest("mode"):
+            self.cursor.execute("SELECT MODE(f) > 5.0 FROM db.nf_agg WHERE id = 2")
+            self.assertEqual(self.cursor.fetchall(), [(False,)])
+
+        with self.subTest("named_struct"):
+            self.cursor.execute("SELECT id FROM db.nf_agg WHERE named_struct('a', f).a > 5.0 ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(3,)])
+
+    def test_concurrent_selects_do_not_deadlock_at_io_thread_count(self):
+        self.cursor.execute("CREATE TABLE db.conc_t (id INT, v INT)")
+        for base in (0, 500):
+            self.cursor.execute(
+                f"INSERT INTO db.conc_t SELECT CAST(i + {base} AS INT), CAST((i + {base}) * 2 AS INT) "
+                "FROM range(500) AS r(i)"
+            )
+
+        n_workers = max(pa.io_thread_count() + 2, 10)
+        barrier = threading.Barrier(n_workers)
+        results = []
+        errors = []
+        res_lock = threading.Lock()
+        uri = self.catalog.properties["uri"]
+        wh = self.catalog.properties["warehouse"]
+
+        def _worker():
+            from engines.iceberg.client import connect
+            conn = None
+            try:
+                conn = connect("sql", uri=uri, warehouse=wh, duckdb_threads=1)
+                cur = conn.cursor()
+                # Warm metadata and synchronize concurrent scan + DuckDB execution
+                barrier.wait(timeout=5.0)
+                cur.execute("SELECT COUNT(*), SUM(v) FROM db.conc_t")
+                row = cur.fetchone()
+                with res_lock:
+                    results.append(row)
+                cur.close()
+            except Exception as exc:
+                with res_lock:
+                    errors.append(repr(exc))
+            finally:
+                if conn is not None:
+                    conn.close()
+
+        threads = [threading.Thread(target=_worker, daemon=True) for _ in range(n_workers)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=15.0)
+        alive = sum(1 for th in threads if th.is_alive())
+        self.assertEqual(alive, 0, "Concurrent Iceberg SELECTs hung (deadlock)")
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [(1000, 999000)] * n_workers)
+
+    def test_single_cursor_multi_table_join_does_not_deadlock(self):
+        n_scans = max(pa.io_thread_count() + 2, 10)
+        self.cursor.execute("CREATE TABLE db.j_t (id INT, v INT)")
+        self.cursor.execute("INSERT INTO db.j_t VALUES (1, 10), (2, 20)")
+        self.cursor.execute("INSERT INTO db.j_t VALUES (3, 30), (4, 40)")
+
+        aliases = [f"a{i}" for i in range(n_scans)]
+        joins = " ".join(f"JOIN db.j_t {al} ON a0.id = {al}.id" for al in aliases[1:])
+        sql = f"SELECT a0.id, a0.v FROM db.j_t a0 {joins} ORDER BY a0.id"
+
+        done = []
+        err = []
+
+        def _run():
+            try:
+                self.cursor.execute(sql)
+                done.append(self.cursor.fetchall())
+            except Exception as exc:
+                err.append(repr(exc))
+
+        th = threading.Thread(target=_run, daemon=True)
+        th.start()
+        th.join(timeout=15.0)
+        self.assertFalse(th.is_alive(), "Single-cursor multi-table join deadlocked")
+        self.assertEqual(err, [])
+        self.assertEqual(done, [[(1, 10), (2, 20), (3, 30), (4, 40)]])
+
+    def test_hybrid_spill_threshold_promotes_large_scan_to_temp_table_and_cleans_up(self):
+        from uuid import UUID
+
+        self.cursor.execute("CREATE TABLE db.sp_t (id INT, f DOUBLE, u UUID, s STRUCT<a: INT, b: STRING>)")
+        df = pd.DataFrame({
+            "id": list(range(1, 51)),
+            "f": [float(i) if i != 2 else float("nan") for i in range(1, 51)],
+            "u": [str(UUID(int=i)) for i in range(1, 51)],
+            "s": [{"a": i, "b": f"row_{i}"} for i in range(1, 51)],
+        })
+        self.cursor.execute("INSERT INTO db.sp_t", df=df)
+
+        # High threshold stays on zero-copy pa.Table path
+        fast_cur = self.make_cursor(flush_threshold_bytes=64 * 1024 * 1024)
+        try:
+            fast_cur.execute("SELECT COUNT(*), MIN(id), MAX(s.a) FROM db.sp_t WHERE f >= 1.0")
+            fast_res = fast_cur.fetchall()
+            self.assertGreater(len(fast_cur._query._registered_tables), 0)
+            self.assertEqual(len(fast_cur._query._temp_tables), 0)
+            self.assertIsNone(fast_cur._query._temp_dir)
+        finally:
+            fast_cur.close()
+
+        # Tiny threshold promotes multi-batch scan into a DuckDB TEMP TABLE with temp_directory cleanup
+        spill_cur = self.make_cursor(flush_threshold_bytes=64)
+        try:
+            spill_cur.execute("SELECT COUNT(*), MIN(id), MAX(s.a) FROM db.sp_t WHERE f >= 1.0")
+            spill_res = spill_cur.fetchall()
+            self.assertEqual(spill_res, fast_res)
+            self.assertGreater(len(spill_cur._query._temp_tables), 0)
+            temp_dir = spill_cur._query._temp_dir
+            self.assertIsNotNone(temp_dir)
+            self.assertTrue(os.path.isdir(temp_dir))
+
+            spill_cur._clear_cursor_state()
+            self.assertEqual(len(spill_cur._query._temp_tables), 0)
+            self.assertEqual(len(spill_cur._query._registered_tables), 0)
+        finally:
+            spill_cur.close()
+        self.assertIsNone(spill_cur._query._temp_dir)
+        self.assertFalse(os.path.exists(temp_dir))
 
 
 if __name__ == "__main__":
