@@ -10,7 +10,8 @@ from datetime import datetime, timedelta, timezone
 from fastapi import HTTPException
 from pathlib import Path
 from dateutil import parser
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+import fcntl
 import tempfile
 import json
 import docker
@@ -38,13 +39,13 @@ _docker_adapter_instance: "DockerAdapter" = None
 
 class DockerAdapter(JobManagerAdapter):
     SEPARATOR = '.'
-
-    client: docker.DockerClient = None
-    job_dict: t.Dict[str, ContainerInfo] = {}
-    jobs_by_name: t.Dict[str, t.Set[str]] = {}
+    _LOCK_DIR = Path("/tmp/lumigen-locks")
 
     def __init__(self):
-        self.client = None
+        super().__init__()
+        self.client: t.Optional[docker.DockerClient] = None
+        self.job_dict: t.Dict[str, ContainerInfo] = {}
+        self.jobs_by_name: t.Dict[str, t.Set[str]] = defaultdict(set)
         try:
             self.client = docker.from_env()
             # Test connection
@@ -54,6 +55,30 @@ class DockerAdapter(JobManagerAdapter):
             self._refresh_job_dict()
         except docker_errors.DockerException as e:
             logger.error(f"Could not connect to Docker daemon: {e}")
+
+    @contextmanager
+    def _interprocess_submit_lock(self, norm_id: str) -> t.Iterator[None]:
+        """Serializes submissions for the same job ID across Gunicorn workers on the host."""
+        self._LOCK_DIR.mkdir(parents=True, exist_ok=True)
+        lock_path = self._LOCK_DIR / f"submit-{norm_id}.lock"
+        with open(lock_path, "a+") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    def _resolve_job(
+        self,
+        raw_id: str,
+        refresh_on_miss: bool = True,
+    ) -> t.Tuple[str, t.Optional[ContainerInfo]]:
+        norm_id = DockerAdapter._normalize_job_id(raw_id)
+        info = self.job_dict.get(norm_id)
+        if info is None and refresh_on_miss:
+            self._refresh_job_dict()
+            info = self.job_dict.get(norm_id)
+        return norm_id, info
 
     def _perform_submit(self, config: Config, id: str, name: t.Optional[str]=None, checkpoint_dir: t.Optional[str]=None) -> JobStatusResponse:
         """
@@ -68,156 +93,158 @@ class DockerAdapter(JobManagerAdapter):
             name = settings.JOB_IMAGE_NAME
         name = DockerAdapter._normalize_container_name(name)
         container_name = f"{name}{self.SEPARATOR}{id}"
-        self._refresh_job_dict()
 
-        container_running = False
-        # Job already ran before
-        if id in self.job_dict:
-            logger.warning(f"Container for job '{id}' already exists.")
-            container = self.job_dict[id].object
-            status = container.status
-            try:
-                if status in {ContainerStatus.RUNNING, ContainerStatus.CREATED}:
-                    logger.warning(f"Container for job '{id}' is already running. Skipping this run.")
-                    container_running = True
-                elif status == ContainerStatus.RESTARTING:
-                    logger.warning(f"Existing container for job '{id}' failed to run. Attempting to remove it.")
-                    self._remove_container(id)
-                elif status == ContainerStatus.REMOVING:
-                    container.wait(condition="removed")
-                elif status == ContainerStatus.PAUSED:
-                    logger.info(f"Container for job '{id}' is being paused. Attempting to unpause it.")
-                    container.unpause()
-                    container_running = True
-                elif status == ContainerStatus.EXITED:
-                    # TODO: Uncomment below code when changes in the config file can be detected in the future
-                    # if self.job_dict[id].exit_code in {0, 143, 137}:
-                    #     Logger.info(f"Attempting to restart the existing container {container_name} using its config.", __name__)
-                    #     self._start_container(id)
-                    #     container_running = True
-                    # else:
-                    #     Logger.warning(f"Existing container for job '{id}' failed to run. Attempting to remove it.", __name__)
-                    #     self._remove_container(id)
-                    
-                    logger.warning(f"Existing container for job '{id}' exited. Attempting to remove it.")
-                    self._remove_container(id)
-                elif status == ContainerStatus.DEAD:
-                    logger.warning(f"Existing container for job '{id}' failed to clean up. Attempting to remove it.")
-                    self._remove_container(id)
-                else:
-                    raise Exception(f"Unknown container status: {status}")
-                
-            except docker_errors.NotFound:
-                pass
-            except docker_errors.APIError as e:
-                logger.error(f"Error handling existing container '{container_name}': {e}")
-                raise HTTPException(status_code=500, detail=f"Could not handle pre-existing container '{container_name}': {e}")
-            
-        if not container_running:
-            old_name = self.get_job_name(id)
-            if old_name is not None:
-                self.jobs_by_name[old_name].discard(id)
-            self.job_dict.pop(id, None)
+        with self._interprocess_submit_lock(id):
+            self._refresh_job_dict()
 
-            logger.info(f"Attempting to run job '{id}' in container '{container_name}'")
-            temp_config_file_host_path = None
-            container_launched = False
-            try:
-                current_file_path = Path(__file__).resolve()
-                host_project_path = current_file_path.parent.parent.parent.parent
-                volumes = {
-                    #str(host_project_path): {'bind': '/opt/spark/work-dir', 'mode': 'ro'},
-                }
+            container_running = False
+            # Job already ran before
+            if id in self.job_dict:
+                logger.warning(f"Container for job '{id}' already exists.")
+                container = self.job_dict[id].object
+                status = container.status
+                try:
+                    if status in {ContainerStatus.RUNNING, ContainerStatus.CREATED}:
+                        logger.warning(f"Container for job '{id}' is already running. Skipping this run.")
+                        container_running = True
+                    elif status == ContainerStatus.RESTARTING:
+                        logger.warning(f"Existing container for job '{id}' failed to run. Attempting to remove it.")
+                        self._remove_container(id)
+                    elif status == ContainerStatus.REMOVING:
+                        container.wait(condition="removed")
+                    elif status == ContainerStatus.PAUSED:
+                        logger.info(f"Container for job '{id}' is being paused. Attempting to unpause it.")
+                        container.unpause()
+                        container_running = True
+                    elif status == ContainerStatus.EXITED:
+                        # TODO: Uncomment below code when changes in the config file can be detected in the future
+                        # if self.job_dict[id].exit_code in {0, 143, 137}:
+                        #     Logger.info(f"Attempting to restart the existing container {container_name} using its config.", __name__)
+                        #     self._start_container(id)
+                        #     container_running = True
+                        # else:
+                        #     Logger.warning(f"Existing container for job '{id}' failed to run. Attempting to remove it.", __name__)
+                        #     self._remove_container(id)
+                        
+                        logger.warning(f"Existing container for job '{id}' exited. Attempting to remove it.")
+                        self._remove_container(id)
+                    elif status == ContainerStatus.DEAD:
+                        logger.warning(f"Existing container for job '{id}' failed to clean up. Attempting to remove it.")
+                        self._remove_container(id)
+                    else:
+                        raise Exception(f"Unknown container status: {status}")
 
-                # if Path('/etc/localtime').exists():
-                #     volumes['/etc/localtime'] = {'bind': '/etc/localtime', 'mode': 'ro'}
+                except docker_errors.NotFound:
+                    pass
+                except docker_errors.APIError as e:
+                    logger.error(f"Error handling existing container '{container_name}': {e}")
+                    raise HTTPException(status_code=500, detail=f"Could not handle pre-existing container '{container_name}': {e}")
 
-                with tempfile.NamedTemporaryFile(mode='w', suffix=".yaml", prefix=f"{name}_{id}_", delete=False) as tmp_file:
-                    config_as_dict = json.loads(config.json())
-                    yaml.dump(config_as_dict, tmp_file)
-                    temp_config_file_host_path = tmp_file.name
-                    temp_config_file_container_path = f'/tmp/{Path(temp_config_file_host_path).name}'
-                    os.chmod(temp_config_file_host_path, 0o644) # Sets rw-r--r--
-                    volumes[temp_config_file_host_path] = {'bind': temp_config_file_container_path, 'mode': 'ro'}
+            if not container_running:
+                old_name = self.get_job_name(id)
+                if old_name is not None:
+                    self.jobs_by_name[old_name].discard(id)
+                self.job_dict.pop(id, None)
 
-                job_mode = config.job_properties.get("job_mode", JobMode.BATCH)
-                if job_mode == JobMode.STREAMING:
-                    checkpoint_dir = checkpoint_dir or settings.CHECKPOINT_DIR
-                if checkpoint_dir:
-                    volumes[checkpoint_dir] = {'bind': '/spark-ckpts', 'mode': 'rw'}
-                    os.makedirs(checkpoint_dir, exist_ok=True)
+                logger.info(f"Attempting to run job '{id}' in container '{container_name}'")
+                temp_config_file_host_path = None
+                container_launched = False
+                try:
+                    current_file_path = Path(__file__).resolve()
+                    host_project_path = current_file_path.parent.parent.parent.parent
+                    volumes = {
+                        #str(host_project_path): {'bind': '/opt/spark/work-dir', 'mode': 'ro'},
+                    }
 
-                if config.get_executor() and config.get_executor().type_ == "spark":
-                    if settings.SPARK_EVENT_LOG_ENABLED:
-                        event_log_dir = settings.SPARK_EVENT_LOG_DIR
-                        if event_log_dir.startswith("file://"):
-                            container_log_path = event_log_dir.replace("file://", "")
-                            os.makedirs(container_log_path, exist_ok=True)
-                            with suppress(OSError):
-                                # Spark container runs as UID 185 (non-root), so ensure it can write
-                                os.chmod(container_log_path, 0o777)
-                            volumes[container_log_path] = {'bind': container_log_path, 'mode': 'rw'}
+                    # if Path('/etc/localtime').exists():
+                    #     volumes['/etc/localtime'] = {'bind': '/etc/localtime', 'mode': 'ro'}
 
-                command = self._build_command(config, temp_config_file_container_path, is_preview=False)
-                container = self.client.containers.run(
-                    detach=True,        # Run in the background
-                    auto_remove=False,
-                    network_mode="host",
-                    volumes=volumes,
-                    environment={"TZ": get_system_timezone()},
-                    name=container_name,
-                    image=settings.JOB_IMAGE_NAME,
-                    command=command,
-                    tty=True,           # To unbuffer logging
-                )
-                container_launched = True 
-                self.job_dict[id].object = container
-                self.job_dict[id].name = container_name
-                self.jobs_by_name[name] = id
-                logger.debug(f"Successfully submitted job '{id}'. Container ID: {container.id}, Name: {container_name}")
+                    with tempfile.NamedTemporaryFile(mode='w', suffix=".yaml", prefix=f"{name}_{id}_", delete=False) as tmp_file:
+                        config_as_dict = json.loads(config.json())
+                        yaml.dump(config_as_dict, tmp_file)
+                        temp_config_file_host_path = tmp_file.name
+                        temp_config_file_container_path = f'/tmp/{Path(temp_config_file_host_path).name}'
+                        os.chmod(temp_config_file_host_path, 0o644) # Sets rw-r--r--
+                        volumes[temp_config_file_host_path] = {'bind': temp_config_file_container_path, 'mode': 'ro'}
+
+                    job_mode = config.job_properties.get("job_mode", JobMode.BATCH)
+                    if job_mode == JobMode.STREAMING:
+                        checkpoint_dir = checkpoint_dir or settings.CHECKPOINT_DIR
+                    if checkpoint_dir:
+                        volumes[checkpoint_dir] = {'bind': '/spark-ckpts', 'mode': 'rw'}
+                        os.makedirs(checkpoint_dir, exist_ok=True)
+
+                    if config.get_executor() and config.get_executor().type_ == "spark":
+                        if settings.SPARK_EVENT_LOG_ENABLED:
+                            event_log_dir = settings.SPARK_EVENT_LOG_DIR
+                            if event_log_dir.startswith("file://"):
+                                container_log_path = event_log_dir.replace("file://", "")
+                                os.makedirs(container_log_path, exist_ok=True)
+                                with suppress(OSError):
+                                    # Spark container runs as UID 185 (non-root), so ensure it can write
+                                    os.chmod(container_log_path, 0o777)
+                                volumes[container_log_path] = {'bind': container_log_path, 'mode': 'rw'}
+
+                    command = self._build_command(config, temp_config_file_container_path, is_preview=False)
+                    container = self.client.containers.run(
+                        detach=True,        # Run in the background
+                        auto_remove=False,
+                        network_mode="host",
+                        volumes=volumes,
+                        environment={"TZ": get_system_timezone()},
+                        name=container_name,
+                        image=settings.JOB_IMAGE_NAME,
+                        command=command,
+                        tty=True,           # To unbuffer logging
+                    )
+                    container_launched = True
+                    self.job_dict[id] = ContainerInfo(object=container, name=container_name)
+                    self.jobs_by_name[name].add(id)
+                    logger.debug(f"Successfully submitted job '{id}'. Container ID: {container.id}, Name: {container_name}")
+                    response = JobStatusResponse(
+                        job_id=id,
+                        job_name=name,
+                        status=JobStatus.INITIALIZING,
+                        message=f"Job submitted. Container: {container_name}"
+                    )
+                except docker_errors.ImageNotFound:
+                    logger.error(f"Docker image '{settings.JOB_IMAGE_NAME}' not found.")
+                    raise HTTPException(status_code=500, detail=f"Docker image '{settings.JOB_IMAGE_NAME}' not found.")
+                except docker_errors.APIError as e:
+                    if e.response is not None and e.response.status_code == 409:
+                        logger.info(f"Concurrent submission detected: Container '{container_name}' already exists. Treating as success.")
+                        return JobStatusResponse(
+                            job_id=id,
+                            job_name=name,
+                            status=JobStatus.PENDING,
+                            message=f"Job submitted concurrently. Container: {container_name}"
+                        )
+
+                    logger.error(f"Docker API error when starting job '{id}': {e}")
+                    raise HTTPException(status_code=500, detail=f"Could not start job '{id}'")
+                except Exception as e:
+                    logger.error(f"Unexpected error submitting job '{id}': {e}")
+                    raise HTTPException(status_code=500, detail=f"An unexpected error occurred: {e}")
+                finally:
+                    if not container_launched and temp_config_file_host_path and os.path.exists(temp_config_file_host_path):
+                        with suppress(OSError): os.remove(temp_config_file_host_path)
+            else:
+                container = self.job_dict[id].object
                 response = JobStatusResponse(
                     job_id=id,
                     job_name=name,
-                    status=JobStatus.INITIALIZING,
-                    message=f"Job submitted. Container: {container_name}"
+                    status=self.get_job_status(id),
+                    message=f"Job submitted. Container: {self.job_dict[id].name}"
                 )
-            except docker_errors.ImageNotFound:
-                logger.error(f"Docker image '{settings.JOB_IMAGE_NAME}' not found.")
-                raise HTTPException(status_code=500, detail=f"Docker image '{settings.JOB_IMAGE_NAME}' not found.")
-            except docker_errors.APIError as e:
-                if e.response is not None and e.response.status_code == 409:
-                    logger.info(f"Concurrent submission detected: Container '{container_name}' already exists. Treating as success.")
-                    return JobStatusResponse(
-                        job_id=id,
-                        job_name=name,
-                        status=JobStatus.PENDING,
-                        message=f"Job submitted concurrently. Container: {container_name}"
-                    )
 
-                logger.error(f"Docker API error when starting job '{id}': {e}")
-                raise HTTPException(status_code=500, detail=f"Could not start job '{id}'")
-            except Exception as e:
-                logger.error(f"Unexpected error submitting job '{id}': {e}")
-                raise HTTPException(status_code=500, detail=f"An unexpected error occurred: {e}")
-            finally:
-                if not container_launched and temp_config_file_host_path and os.path.exists(temp_config_file_host_path):
-                    with suppress(OSError): os.remove(temp_config_file_host_path)
-        else:
-            container = self.job_dict[id].object
-            response = JobStatusResponse(
-                job_id=id,
-                job_name=name,
-                status=self.get_job_status(id),
-                message=f"Job submitted. Container: {self.job_dict[id].name}"
-            )
-
-        self._prune_containers()
-        return response
+            self._prune_containers()
+            return response
     
     def stop_job(self, id: str):
-        id = DockerAdapter._normalize_job_id(id)
-        if id in self.job_dict:
-            container_info = self.job_dict[id]
+        id, container_info = self._resolve_job(id)
+        for attempt in range(2):
+            if container_info is None:
+                break
             container = container_info.object
             try:
                 logger.info(f"Attempting to stop job '{id}' in container '{container_info.name}'")
@@ -226,7 +253,6 @@ class DockerAdapter(JobManagerAdapter):
 
                 # Update container info
                 status = self.get_job_status(id)
-
                 return JobStatusResponse(
                     job_id=id,
                     job_name=self.get_job_name(id),
@@ -234,15 +260,20 @@ class DockerAdapter(JobManagerAdapter):
                     message=f"Job '{id}' stopped successfully."
                 )
             except docker_errors.NotFound as e:
-                logger.debug(f"Failed to stop container '{container_info.name}' (ID: {container.short_id}): {e}")
+                logger.debug(f"Container '{container_info.name}' (ID: {container.short_id}) not found while stopping: {e}")
+                if attempt == 0:
+                    self._refresh_job_dict()
+                    container_info = self.job_dict.get(id)
+                    continue
             except docker_errors.APIError as e:
                 logger.debug(f"Failed to stop container '{container_info.name}' (ID: {container.short_id}): {e}")
                 # Attempt to force remove if stop failed badly
                 try:
                     logger.warning(f"Attempting to force remove container '{container_info.name}' (ID: {container.short_id}) after failed stop.")
                     self._remove_container(id, force=True)
-                except Exception as force_remove_e:
+                except Exception:
                     raise HTTPException(status_code=500, detail=f"Could not stop job '{id}'")
+                break
             except Exception as e:
                 logger.error(f"Unexpected error stopping job '{id}': {e}")
                 raise HTTPException(status_code=500, detail=f"Could not stop job '{id}'")
@@ -255,11 +286,13 @@ class DockerAdapter(JobManagerAdapter):
             status=JobStatus.UNKNOWABLE,
             message=f"Job with ID '{id}' does not exist or was removed."
         )
-    
+
     def delete_job(self, id: str) -> JobStatusResponse:
-        id = DockerAdapter._normalize_job_id(id)
-        if id in self.job_dict:
-            job_name=self.get_job_name(id)
+        id, container_info = self._resolve_job(id)
+        for attempt in range(2):
+            if container_info is None:
+                break
+            job_name = self.get_job_name(id)
             try:
                 self._remove_container(id)
                 return JobStatusResponse(
@@ -268,61 +301,78 @@ class DockerAdapter(JobManagerAdapter):
                     status=JobStatus.UNKNOWABLE,
                     message=f"Successfully deleted job '{id}'."
                 )
+            except docker_errors.NotFound:
+                if attempt == 0:
+                    self._refresh_job_dict()
+                    container_info = self.job_dict.get(id)
+                    continue
+                break
             except Exception as e:
-                    raise HTTPException(status_code=500, detail=f"Could not delete job '{id}': {e}")
+                raise HTTPException(status_code=500, detail=f"Could not delete job '{id}': {e}")
+
         return JobStatusResponse(
             job_id=id,
             job_name=None,
             status=JobStatus.UNKNOWABLE,
             message=f"Job with ID '{id}' does not exist or was already deleted."
         )
-    
+
     def get_job_name(self, job_id: str) -> t.Optional[str]:
-        if job_id in self.job_dict:
-            container_info = self.job_dict[job_id]
+        container_info = self.job_dict.get(job_id)
+        if container_info and container_info.name:
             return self.SEPARATOR.join(container_info.name.split(self.SEPARATOR)[:-1])
         return None
-    
-    def get_job_status(self, id: str) -> JobStatus:
+
+    def get_job_status(self, id: str, *, _refresh_on_miss: bool = True) -> JobStatus:
         """
         Retrieves the live mapped JobStatus of a container.
         
         To prevent returning stale data cached in python memory by the Docker SDK,
         this method invokes `_reload_container(..., force=True)`. This forces a 
         on-demand GET /containers/{id}/json API call to fetch live container properties.
+        
+        Also refreshes the container cache on miss or stale container SHA across Gunicorn workers.
         """
-        id = DockerAdapter._normalize_job_id(id)
-        if id not in self.job_dict:
+        id, container_info = self._resolve_job(id, refresh_on_miss=_refresh_on_miss)
+        if container_info is None:
             return JobStatus.UNKNOWABLE
-        
-        try:
-            self._reload_container(id, force=True)
-            container_info = self.job_dict[id]
-            container = container_info.object
-            status = container.status
-            if status == ContainerStatus.CREATED:
-                return JobStatus.CREATED
-            elif status == ContainerStatus.RESTARTING:
-                return JobStatus.PENDING
-            elif status == ContainerStatus.RUNNING:
-                return JobStatus.RUNNING
-            elif status == ContainerStatus.REMOVING:
-                return JobStatus.UNKNOWABLE
-            elif status == ContainerStatus.PAUSED:
-                return JobStatus.CANCELED
-            elif status == ContainerStatus.EXITED:
-                if self.job_dict[id].exit_code == 0:
-                    return JobStatus.FINISHED
-                elif self.job_dict[id].exit_code in {143, 137}:
+
+        for attempt in range(2):
+            try:
+                self._reload_container(id, force=True)
+                container_info = self.job_dict[id]
+                container = container_info.object
+                status = container.status
+                if status == ContainerStatus.CREATED:
+                    return JobStatus.CREATED
+                elif status == ContainerStatus.RESTARTING:
+                    return JobStatus.PENDING
+                elif status == ContainerStatus.RUNNING:
+                    return JobStatus.RUNNING
+                elif status == ContainerStatus.REMOVING:
+                    return JobStatus.UNKNOWABLE
+                elif status == ContainerStatus.PAUSED:
                     return JobStatus.CANCELED
+                elif status == ContainerStatus.EXITED:
+                    if self.job_dict[id].exit_code == 0:
+                        return JobStatus.FINISHED
+                    elif self.job_dict[id].exit_code in {143, 137}:
+                        return JobStatus.CANCELED
+                    else:
+                        return JobStatus.FAILED
                 else:
-                    return JobStatus.FAILED   
-            else:
+                    return JobStatus.UNKNOWABLE
+            except docker_errors.NotFound:
+                if attempt == 0:
+                    self._refresh_job_dict()
+                    if id in self.job_dict:
+                        continue
                 return JobStatus.UNKNOWABLE
-        except:
-            return JobStatus.UNKNOWABLE
-        
-    def get_job_info(self, id: str) -> JobInfoResponse:
+            except Exception:
+                return JobStatus.UNKNOWABLE
+        return JobStatus.UNKNOWABLE
+
+    def get_job_info(self, id: str, *, _refresh_on_miss: bool = True) -> JobInfoResponse:
         """
         Builds the detailed info payload for a specific job ID.
         
@@ -331,32 +381,47 @@ class DockerAdapter(JobManagerAdapter):
         containing the raw `StartedAt` and `FinishedAt` timestamps, which are absent in 
         sparse container collections.
         """
-        id = DockerAdapter._normalize_job_id(id)
-        if id not in self.job_dict:
+        id, container_info = self._resolve_job(id, refresh_on_miss=_refresh_on_miss)
+        if container_info is None:
             return JobInfoResponse(job_id=id, status=JobStatus.UNKNOWABLE)
-        
+
         # self._reload_container(id) is needed but already called in #get_job_status()
-        status = self.get_job_status(id)
-        container_info = self.job_dict[id]
+        status = self.get_job_status(id, _refresh_on_miss=_refresh_on_miss)
+        container_info = self.job_dict.get(id)
+        if container_info is None:
+            return JobInfoResponse(job_id=id, status=JobStatus.UNKNOWABLE)
         container = container_info.object
         container_attrs = container.attrs
+
+        start_time = container_info.started_at or container_attrs["Created"]
+        if isinstance(start_time, int):
+            start_time = format_seconds_timestamp(start_time)
 
         job_info = JobInfoResponse(
             job_id=id,
             job_name=self.get_job_name(id),
             status=status,
             message=f"Job is currently {str(status).lower()}.",
-            start_time=container_info.started_at or container_attrs["Created"],
+            start_time=start_time,
             finish_time=container_info.finished_at,
         )
         return job_info
-    
+
+    def get_batch_job_info(self, ids: t.List[str]) -> t.Dict[str, JobInfoResponse]:
+        """Refreshes the Docker container cache once per poll batch rather than per job ID."""
+        if not ids:
+            return {}
+        self._refresh_job_dict()
+        return {
+            raw_id: self.get_job_info(raw_id, _refresh_on_miss=False)
+            for raw_id in ids
+        }
+
     def get_job_metrics(self, id: str) -> JobMetricsResponse:
-        id = DockerAdapter._normalize_job_id(id)
-        if id not in self.job_dict:
+        id, container_info = self._resolve_job(id)
+        if container_info is None:
             return JobMetricsResponse()
         
-        container_info = self.job_dict[id]
         if container_info.latest_metrics is not None:
             previous_stats = container_info.latest_metrics
         else:
@@ -429,34 +494,40 @@ class DockerAdapter(JobManagerAdapter):
                      tail: t.Optional[int] = None, since: t.Optional[int] = None,
                      stdout: t.Optional[bool] = True, stderr: t.Optional[bool] = True,
                      timestamps: t.Optional[bool] = False) -> t.Optional[str]:
-        id = DockerAdapter._normalize_job_id(id)
-        if id not in self.job_dict:
+        id, container_info = self._resolve_job(id)
+        if container_info is None:
             raise HTTPException(status_code=404, detail=f"Job with ID '{id}' does not exist or was removed.")
-        
-        container_info = self.job_dict[id]
-        container = container_info.object
-        try:
-            logs = container.logs(
-                stdout=stdout,
-                stderr=stderr,
-                stream=False,
-                timestamps=timestamps,
-                tail=tail or "all",
-                since=since,
-            ).decode('utf-8')
-            return logs
-        except docker_errors.NotFound as e:
-            raise HTTPException(status_code=404, detail=f"Job with ID '{id}' does not exist or was removed.")
-        except docker_errors.APIError as e:
-            logger.error(f"Docker API error when fetching logs for container '{container.name}': {e}")
-            raise HTTPException(status_code=500, detail=f"Could not retrieve logs for job '{id}'.")
-        except Exception as e:
-            logger.error(f"Unexpected error fetching logs for job '{id}': {e}")
-            raise HTTPException(status_code=500, detail=f"An unexpected error occurred while fetching logs for job '{id}'.")
-    
+
+        for attempt in range(2):
+            container = container_info.object
+            try:
+                logs = container.logs(
+                    stdout=stdout,
+                    stderr=stderr,
+                    stream=False,
+                    timestamps=timestamps,
+                    tail=tail or "all",
+                    since=since,
+                ).decode('utf-8')
+                return logs
+            except docker_errors.NotFound:
+                if attempt == 0:
+                    self._refresh_job_dict()
+                    container_info = self.job_dict.get(id)
+                    if container_info is not None:
+                        continue
+                raise HTTPException(status_code=404, detail=f"Job with ID '{id}' does not exist or was removed.")
+            except docker_errors.APIError as e:
+                logger.error(f"Docker API error when fetching logs for container '{container.name}': {e}")
+                raise HTTPException(status_code=500, detail=f"Could not retrieve logs for job '{id}'.")
+            except Exception as e:
+                logger.error(f"Unexpected error fetching logs for job '{id}': {e}")
+                raise HTTPException(status_code=500, detail=f"An unexpected error occurred while fetching logs for job '{id}'.")
+        raise HTTPException(status_code=404, detail=f"Job with ID '{id}' does not exist or was removed.")
+
     def list_jobs(self, sparse: t.Optional[bool] = True, name: t.Optional[str] = None) -> t.List[t.Dict[str, t.Any]]:
         """
-        Lists jobs managed by this adapter.
+        Lists jobs managed by this adapter after syncing once with the Docker daemon.
         
         If `sparse=False` is passed, the adapter iterates over each discovered container
         and invokes `self.get_job_info()`. Because the standard Docker Daemon API lacks 
@@ -467,19 +538,22 @@ class DockerAdapter(JobManagerAdapter):
         We bound this O(N) overhead by filtering the iteration only to our tracked ETL container 
         IDs in `self.job_dict`, completely skipping unrelated containers on the host.
         """
+        self._refresh_job_dict()
+        job_dict = self.job_dict
+        jobs_by_name = self.jobs_by_name
         result = []
         if name:
-            job_ids = self.jobs_by_name.get(name, set())
+            job_ids = list(jobs_by_name.get(name, set()))
         else:
-            job_ids = self.job_dict.keys()
+            job_ids = list(job_dict.keys())
         for id in job_ids:
-            if id not in self.job_dict:
+            container_info = job_dict.get(id)
+            if container_info is None:
                 continue
 
-            container_info = self.job_dict[id]
-            job_name = self.get_job_name(id)
+            job_name = self.SEPARATOR.join(container_info.name.split(self.SEPARATOR)[:-1]) if container_info.name else None
             if not sparse:
-                job_info = self.get_job_info(id)
+                job_info = self.get_job_info(id, _refresh_on_miss=False)
                 if job_info.status == JobStatus.UNKNOWABLE:
                     continue
                 result.append(job_info.model_dump())
@@ -591,7 +665,9 @@ class DockerAdapter(JobManagerAdapter):
         if self.client is None:
             return
 
-        new_job_dict = defaultdict(ContainerInfo)
+        old_job_dict = self.job_dict
+        new_job_dict: t.Dict[str, ContainerInfo] = {}
+        new_jobs_by_name: t.Dict[str, t.Set[str]] = defaultdict(set)
         containers = self.client.containers.list(all=True, sparse=True)
         for container in containers:
             container_attrs = container.attrs
@@ -600,28 +676,28 @@ class DockerAdapter(JobManagerAdapter):
                 continue
 
             job_id = container_name.split(self.SEPARATOR)[-1]
-            if job_id in self.job_dict:
-                old_container = self.job_dict[job_id].object
+            info = ContainerInfo(object=container, name=container_name)
+            if job_id in old_job_dict:
+                old_info = old_job_dict[job_id]
+                old_container = old_info.object
                 # HACK: Might need to detect restart in the future
-                if old_container.id == container.id and old_container.status == container.status:
-                    new_job_dict[job_id].started_at = self.job_dict[job_id].started_at
-                    new_job_dict[job_id].finished_at = self.job_dict[job_id].finished_at
-            new_job_dict[job_id].object = container
-            new_job_dict[job_id].name = container_name
+                if old_container and old_container.id == container.id and old_container.status == container.status:
+                    info.started_at = old_info.started_at
+                    info.finished_at = old_info.finished_at
+                    info.latest_metrics = old_info.latest_metrics
             if container.status == ContainerStatus.EXITED:
                 if isinstance(container_attrs['State'], dict):
-                    new_job_dict[job_id].exit_code = container_attrs['State']["ExitCode"]
+                    info.exit_code = container_attrs['State']["ExitCode"]
                 else:
                     exit_code = int(container_attrs["Status"].split('(')[1].split(')')[0])
-                    new_job_dict[job_id].exit_code = exit_code
+                    info.exit_code = exit_code
             else:
-                new_job_dict[job_id].exit_code = 0
-        self.job_dict = new_job_dict
+                info.exit_code = 0
+            new_job_dict[job_id] = info
+            job_name = self.SEPARATOR.join(container_name.split(self.SEPARATOR)[:-1])
+            new_jobs_by_name[job_name].add(job_id)
 
-        new_jobs_by_name = defaultdict(set)
-        for id in self.job_dict:
-            job_name = self.get_job_name(id)
-            new_jobs_by_name[job_name].add(id)
+        self.job_dict = new_job_dict
         self.jobs_by_name = new_jobs_by_name
 
     def _reload_container(self, job_id: str, force: bool = False):
@@ -657,9 +733,12 @@ class DockerAdapter(JobManagerAdapter):
         if job_id not in self.job_dict:
             return None
 
-        container_info = self.job_dict[job_id]
-        container = container_info.object
+        refreshed = False
         for _ in range(3): # Retry a few times for complete stats
+            container_info = self.job_dict.get(job_id)
+            if container_info is None:
+                return None
+            container = container_info.object
             try:
                 stats = container.stats(stream=False)
                 if ('cpu_stats' in stats and 'precpu_stats' in stats and
@@ -668,13 +747,18 @@ class DockerAdapter(JobManagerAdapter):
                     container_info.latest_metrics = stats
                     return stats
                 time.sleep(0.1)
-            except docker_errors.NotFound: # Container might have stopped
+            except docker_errors.NotFound: # Container might have stopped or been replaced by another worker
+                if not refreshed:
+                    refreshed = True
+                    self._refresh_job_dict()
+                    if job_id in self.job_dict:
+                        continue
                 logger.warning(f"Container {container.short_id} not found during stats snapshot.")
                 return None
             except Exception as e:
                 logger.warning(f"Error getting single stats snapshot for {container.short_id}: {e}")
                 return None
-        logger.warning(f"Could not get complete stats snapshot for {container.short_id} after retries.")
+        logger.warning(f"Could not get complete stats snapshot for {job_id} after retries.")
         return None
     
     def _start_container(self, job_id: str):
@@ -690,18 +774,22 @@ class DockerAdapter(JobManagerAdapter):
         except (docker_errors.NotFound, docker_errors.APIError) as e:
             logger.error(f"Failed to start container '{container_info.name}' (ID: {container.short_id}): {e}")
 
-    def _remove_container(self, job_id: str):
-        container_info = self.job_dict[job_id]
+    def _remove_container(self, job_id: str, force: bool = True):
+        container_info = self.job_dict.get(job_id)
+        if container_info is None:
+            raise docker_errors.NotFound(f"Container for job '{job_id}' not found.")
         container = container_info.object
         job_name = self.get_job_name(job_id)
+        container_attrs = getattr(container, "attrs", None) or {}
         try:
-            container_attrs = container.attrs
-            container.remove(v=True, force=True)
-            self.jobs_by_name[job_name].discard(job_id)
+            container.remove(v=True, force=force)
+            if job_name is not None:
+                self.jobs_by_name[job_name].discard(job_id)
             self.job_dict.pop(job_id, None)
         except docker_errors.NotFound as e:
             logger.error(f"Failed to remove container '{container_info.name}' (ID: {container.short_id}): {e}")
-            self.jobs_by_name[job_name].discard(job_id)
+            if job_name is not None:
+                self.jobs_by_name[job_name].discard(job_id)
             self.job_dict.pop(job_id, None)
             raise e
         except docker_errors.APIError as e:
@@ -709,7 +797,7 @@ class DockerAdapter(JobManagerAdapter):
             raise e
         finally:
             # Delete associated temp files
-            mounts = container_attrs["Mounts"]
+            mounts = container_attrs.get("Mounts") or []
             for mount in mounts:
                 if mount["Type"] != "bind":
                     continue

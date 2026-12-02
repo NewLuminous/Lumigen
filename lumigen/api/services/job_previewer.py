@@ -24,10 +24,31 @@ from api.tools.preview_worker import PreviewRunner
 logger = logging.getLogger(__name__)
 
 # Dedicated thread pool quarantined strictly for in-process preview execution.
-_preview_executor = ThreadPoolExecutor(
-    max_workers=max(settings.PREVIEW_JOB_CONCURRENCY_LIMIT or 10, 2),
-    thread_name_prefix="preview_worker",
-)
+_preview_executor: t.Optional[ThreadPoolExecutor] = None
+_preview_executor_lock = threading.Lock()
+
+
+def get_preview_executor() -> ThreadPoolExecutor:
+    """Returns the lazily created per-process thread pool for in-process previews."""
+    global _preview_executor
+    if _preview_executor is None:
+        with _preview_executor_lock:
+            if _preview_executor is None:
+                _preview_executor = ThreadPoolExecutor(
+                    max_workers=max(settings.PREVIEW_JOB_CONCURRENCY_LIMIT or 10, 2),
+                    thread_name_prefix="preview_worker",
+                )
+    return _preview_executor
+
+
+def shutdown_preview_executor(wait: bool = True) -> None:
+    """Shuts down and resets the per-process preview thread pool."""
+    global _preview_executor
+    with _preview_executor_lock:
+        executor = _preview_executor
+        _preview_executor = None
+    if executor is not None:
+        executor.shutdown(wait=wait)
 
 class JobPreviewerBase(ABC):
     """
@@ -161,7 +182,7 @@ class JobPreviewerBase(ABC):
 
             try:
                 await asyncio.wait_for(
-                    loop.run_in_executor(_preview_executor, _worker_spark),
+                    loop.run_in_executor(get_preview_executor(), _worker_spark),
                     timeout=timeout
                 )
             except asyncio.TimeoutError:
@@ -180,7 +201,7 @@ class JobPreviewerBase(ABC):
 
             try:
                 await asyncio.wait_for(
-                    loop.run_in_executor(_preview_executor, _worker_duckdb),
+                    loop.run_in_executor(get_preview_executor(), _worker_duckdb),
                     timeout=timeout
                 )
             except asyncio.TimeoutError:
@@ -206,7 +227,7 @@ class JobPreviewerBase(ABC):
             sink_cfg = config.get_sink()
             if sink_cfg:
                 sink_cfg.create_engine_adapter().ping()
-        await loop.run_in_executor(_preview_executor, _ping_adapters)
+        await loop.run_in_executor(get_preview_executor(), _ping_adapters)
 
         source_cfg = config.get_source()
         engine_adapter_src = source_cfg.create_engine_adapter() if source_cfg else None
@@ -235,11 +256,8 @@ class JobPreviewerBase(ABC):
             if status != SparkStatus.READY:
                 if status != SparkStatus.INITIALIZING:
                     logger.info(f"Spark status is {status}. Triggering background initialization.")
-                    threading.Thread(
-                        target=context_manager.get_spark_session,
-                        daemon=True,
-                        name="PreviewSparkInitThread",
-                    ).start()
+                    from api.services.embedded_spark import start_embedded_spark_session
+                    start_embedded_spark_session()
                 # Skip 1-row check if Spark is not yet initialized to avoid false failures
                 return
 

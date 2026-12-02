@@ -37,6 +37,9 @@ kubectl apply -f api/k8s/01-namespaces-rbac.yaml
 
 # 2. Provision Persistent Volumes (Requires an RWX StorageClass like NFS/EFS/Longhorn)
 kubectl apply -f api/k8s/02-storage-pvcs.yaml
+
+# 3. Deploy the Multi-Replica Lumigen API Server (RBAC, ConfigMap, Deployment, Service)
+kubectl apply -f api/k8s/03-api-deployment.yaml
 ```
 
 ---
@@ -159,3 +162,18 @@ Ensure the following environment variables or `api/config.py` settings match you
 | `KUBE_LOG_PVC_NAME` | `spark-log-pvc` | PVC mounted for Spark History event logs |
 | `SPARK_EVENT_LOG_DIR` | `file:///tmp/spark-events` | Local container path where the PVC is mounted |
 | `SPARK_MASTER` | `k8s://https://kubernetes.default.svc` | In-cluster Kubernetes API endpoint |
+
+---
+
+## 5. Multi-Replica API Server Deployment (`03-api-deployment.yaml`)
+
+The `lumigen-api` Deployment runs **1 Uvicorn worker per Pod** (`replicas: 2` by default) with an embedded `local[2]` Spark session per Pod for fast previews:
+
+* **Scoped API RBAC (`lumigen-api` ServiceAccount):** Grants access in `lumigen` to `batch/jobs`, `pods`, `pods/log`, `secrets`, `configmaps`, `persistentvolumeclaims`, `metrics.k8s.io/pods`, and `coordination.k8s.io/leases`.
+* **Leader-Elected Reconciliation:** `JobReconciler` acquires the `lumigen-reconciler-leader` Kubernetes `Lease` so only one replica executes `auto_heal_routine()`.
+* **Readiness Gating:** Both `startupProbe` and `readinessProbe` target `GET /health/ready`, which returns `503` until the Pod's embedded Spark session reaches `READY` (up to 150s startup window).
+* **NGINX Ingress SSE Settings:** If exposing `/v1/jobs/watch` through an Ingress controller, disable buffering and raise read timeouts so long-running SSE streams (with 15s `: keep-alive` heartbeats) are not terminated prematurely:
+  ```yaml
+  nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+  nginx.ingress.kubernetes.io/proxy-buffering: "off"
+  ```

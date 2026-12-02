@@ -5,6 +5,7 @@ import logging
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
+from api.config import settings
 from api.enums import JobStatus
 from api.schemas import JobInfoResponse
 from api.integrations.base_adapter import JobManagerAdapter
@@ -16,12 +17,17 @@ class JobStatusWatcher:
     Background service that watches active job statuses using batch polling
     and streams updates to connected SSE clients.
     """
-    def __init__(self, max_retries: int = 3):
+    def __init__(self, max_retries: int = 3, poll_interval: t.Optional[float] = None):
         self.subscribers: t.Dict[str, t.Set[asyncio.Queue]] = defaultdict(set)
         self._last_job_info: t.Dict[str, JobInfoResponse] = {}
         self._unknowable_counts: t.Dict[str, int] = defaultdict(int)
-        
+
         self.max_retries = max_retries
+        self.poll_interval = (
+            float(poll_interval)
+            if poll_interval is not None
+            else float(settings.JOB_WATCHER_POLL_INTERVAL_SECONDS)
+        )
         self._task: t.Optional[asyncio.Task] = None
         self._job_manager: t.Optional[JobManagerAdapter] = None
         self._executor: t.Optional[ThreadPoolExecutor] = None
@@ -48,6 +54,7 @@ class JobStatusWatcher:
                 await self._task
             except asyncio.CancelledError:
                 pass
+            self._task = None
         logger.info("JobStatusWatcher stopped.")
 
     async def subscribe(self, job_id: str) -> asyncio.Queue:
@@ -70,11 +77,10 @@ class JobStatusWatcher:
 
     async def _poll_loop(self):
         loop = asyncio.get_running_loop()
-        poll_interval = 1.0
         while True:
             try:
                 if not self.subscribers:
-                    await asyncio.sleep(poll_interval)
+                    await asyncio.sleep(self.poll_interval)
                     continue
 
                 # Snapshot the unique jobs currently being watched
@@ -108,4 +114,4 @@ class JobStatusWatcher:
             except Exception as e:
                 logger.error(f"JobStatusWatcher loop error: {e}", exc_info=True)
             
-            await asyncio.sleep(poll_interval)
+            await asyncio.sleep(self.poll_interval)

@@ -33,6 +33,11 @@ class Settings(BaseSettings):
     KUBE_EXECUTOR_SERVICE_ACCOUNT: str = "default"
     KUBE_CHECKPOINT_PVC_NAME: str = "spark-checkpoints-pvc"
     KUBE_LOG_PVC_NAME: str = "spark-log-pvc"
+    KUBE_POD_STARTUP_TIMEOUT_SECONDS: int = Field(
+        default=0,
+        ge=0,
+        description="Seconds to synchronously wait for a newly submitted K8s pod to start (0 = return immediately once Job is created).",
+    )
 
     # Metrics settings
     METRICS_PROVIDER: str = Field(default="metrics-api",
@@ -67,6 +72,29 @@ class Settings(BaseSettings):
     STREAMING_JOB_RETRY_LIMIT: int = 7
     STREAMING_HEALTHY_UPTIME_SECONDS: int = 3600
     TEMP_JOB_TIMEOUT_SECONDS: int = 600
+    JOB_WATCHER_POLL_INTERVAL_SECONDS: float = Field(
+        default=1.0,
+        gt=0.0,
+        description="Polling interval (seconds) for JobStatusWatcher.",
+    )
+    ENABLE_RECONCILER: bool = Field(
+        default=True,
+        description="Enables the background JobReconciler loop.",
+    )
+    RECONCILER_INTERVAL_SECONDS: int = Field(
+        default=60,
+        ge=1,
+        description="Polling interval (seconds) for JobReconciler.",
+    )
+    RECONCILER_LEASE_NAME: str = Field(
+        default="lumigen-reconciler-leader",
+        description="Kubernetes Lease name used for JobReconciler leader election.",
+    )
+    RECONCILER_LEASE_DURATION_SECONDS: int = Field(
+        default=90,
+        ge=10,
+        description="Kubernetes Lease duration (seconds) for JobReconciler leader election.",
+    )
 
     # Job Pruning
     # Pass 1
@@ -81,6 +109,23 @@ class Settings(BaseSettings):
     SPARK_MASTER: str = Field(
         default="local[*]",
         description="The --master argument for spark-submit. Examples: 'local[*]', 'yarn', or 'k8s://<api_server>'."
+    )
+    EMBEDDED_SPARK_MASTER: str = Field(
+        default="local[2]",
+        description="Spark master for the API server's embedded preview Spark session.",
+    )
+    EMBEDDED_SPARK_DRIVER_MEMORY: str = Field(
+        default="1g",
+        description="Driver JVM memory for the embedded preview Spark session.",
+    )
+    EMBEDDED_SPARK_SHUFFLE_PARTITIONS: int = Field(
+        default=4,
+        ge=1,
+        description="spark.sql.shuffle.partitions for embedded preview Spark.",
+    )
+    SPARK_READY_REQUIRED_FOR_READINESS: bool = Field(
+        default=True,
+        description="Require embedded Spark to be READY for /health/ready to return 200.",
     )
     SPARK_EVENT_LOG_ENABLED: bool = False
     SPARK_EVENT_LOG_DIR: str = "file:///tmp/spark-events"

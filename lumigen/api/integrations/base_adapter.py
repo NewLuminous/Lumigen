@@ -26,10 +26,23 @@ class JobManagerAdapter(JobPreviewerBase, ABC):
     Abstract base class for job management adapters.
     Defines the interface that all adapters (Docker, Kubernetes, etc.) must implement.
     """
-    _submission_lock = threading.Lock()
-    _active_submissions = set()
+    _state_init_lock = threading.Lock()
+
+    def __init__(self) -> None:
+        self._submission_lock = threading.Lock()
+        self._active_submissions: t.Set[str] = set()
+
+    def _ensure_sync_state(self) -> None:
+        if hasattr(self, "_submission_lock") and hasattr(self, "_active_submissions"):
+            return
+        with self._state_init_lock:
+            if not hasattr(self, "_submission_lock"):
+                self._submission_lock = threading.Lock()
+            if not hasattr(self, "_active_submissions"):
+                self._active_submissions = set()
 
     def submit_job(self, config: Config, id: str, name: t.Optional[str] = None) -> JobStatusResponse:
+        self._ensure_sync_state()
         with self._submission_lock:
             if id in self._active_submissions:
                 logger.info(f"Race condition prevented: Job '{id}' is already being submitted by another thread.")
@@ -91,6 +104,7 @@ class JobManagerAdapter(JobPreviewerBase, ABC):
         pass
 
     def _prepare_config_for_submission(self, config: Config) -> Config:
+        config = config.model_copy(deep=True)
         if config.get_executor() and config.get_executor().type_ == "spark":
             executor: SparkConnectionConfig = config.executor
             executor.log_level = settings.SPARK_LOG_LEVEL
