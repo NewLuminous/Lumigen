@@ -4,7 +4,13 @@ services:
   lumigen-api:
     image: ${JOB_IMAGE_NAME:-newluminous/lumigen:latest}
     user: "root"
-    command: uvicorn api.main:app --host 0.0.0.0 --port 7777
+    # Never pass --preload so each worker initializes its own event loop, executors, and Spark JVM.
+    command: >-
+      gunicorn api.main:app
+      -k uvicorn_worker.UvicornWorker
+      --bind 0.0.0.0:7777
+      --timeout 120
+      --graceful-timeout 90
     ports:
       - "7777:7777"
     env_file:
@@ -12,6 +18,9 @@ services:
     environment:
       - KUBECONFIG=/etc/kubeconfig
       - TZ=${TZ:-UTC}
+      - WEB_CONCURRENCY=${WEB_CONCURRENCY:-1}
+      - EMBEDDED_SPARK_MASTER=${EMBEDDED_SPARK_MASTER:-local[2]}
+      - EMBEDDED_SPARK_DRIVER_MEMORY=${EMBEDDED_SPARK_DRIVER_MEMORY:-1g}
     volumes:
       - ./kubeconfig:/etc/kubeconfig:ro
 
@@ -22,3 +31,9 @@ services:
       # Matches settings.CHECKPOINT_DIR to ensure streaming jobs have a persistent place to write.
       - /tmp/spark-ckpts:/tmp/spark-ckpts
     restart: unless-stopped
+    stop_grace_period: 120s
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7777/health/live')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

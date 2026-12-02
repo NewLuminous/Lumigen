@@ -37,6 +37,12 @@ from api.tools.preview_worker import DATA_START_DELIMITER, DATA_END_DELIMITER
 logger = logging.getLogger(__name__)
 _kubernetes_adapter_instance: "KubernetesAdapter" = None
 
+K8S_IMAGE_PULL_ERROR_REASONS: t.FrozenSet[str] = frozenset({"ImagePullBackOff", "ErrImagePull"})
+K8S_FATAL_WAITING_REASONS: t.FrozenSet[str] = K8S_IMAGE_PULL_ERROR_REASONS | frozenset(
+    {"InvalidImageName", "CreateContainerConfigError"}
+)
+_CONFIG_ERROR_GRACE_SECONDS: float = 10.0
+
 class KubernetesAdapter(JobManagerAdapter):
     """
     Manages ETL jobs as Kubernetes Jobs.
@@ -90,8 +96,16 @@ class KubernetesAdapter(JobManagerAdapter):
                     self.core_v1_api.create_namespace(body=namespace_body)
                     logger.info(f"Successfully created namespace '{self.namespace}'.")
                 except ApiException as create_e:
-                    logger.error(f"Failed to create namespace '{self.namespace}'. Error: {create_e.reason}")
-                    raise create_e # Re-raise if creation fails
+                    if create_e.status == 409:
+                        logger.info(f"Namespace '{self.namespace}' was created concurrently.")
+                    else:
+                        logger.error(f"Failed to create namespace '{self.namespace}'. Error: {create_e.reason}")
+                        raise create_e # Re-raise if creation fails
+            elif e.status == 403:
+                logger.warning(
+                    f"Skipping namespace verification for '{self.namespace}' due to 403 Forbidden (namespace-scoped RBAC). "
+                    "Assuming namespace already exists."
+                )
             else:
                 logger.error(f"Failed to read namespace '{self.namespace}'. Error: {e.reason}")
                 raise e # Re-raise for other errors (e.g., permissions)
@@ -99,6 +113,7 @@ class KubernetesAdapter(JobManagerAdapter):
         logger.info(f"Kubernetes adapter initialized for namespace '{self.namespace}'.")
 
         self.host_timezone = get_system_timezone()
+        super().__init__()
         logger.info(f"Configured timezone for Kubernetes pods as '{self.host_timezone}'.")
 
     def _perform_submit(self, config: Config, id: str, name: t.Optional[str] = None, checkpoint_dir: t.Optional[str]=None) -> JobStatusResponse:
@@ -144,44 +159,64 @@ class KubernetesAdapter(JobManagerAdapter):
         existing_job = self._get_job_by_id(id)
         if existing_job:
             status = self._get_status_from_k8s_job(existing_job)
-            if status in {JobStatus.RUNNING, JobStatus.PENDING, JobStatus.CANCELING}:
+            if status == JobStatus.PENDING and existing_job.metadata and existing_job.metadata.name:
+                if self._get_pod_waiting_error(existing_job.metadata.name) is not None:
+                    status = JobStatus.FAILED
+            if not status.is_end_state():
                 logger.warning(f"A job with ID '{id}' is already active. Skipping submission.")
                 return JobStatusResponse(job_id=id, job_name=name, status=status, message=f"Job is already active with status: {status.value}.")
-            
+
             logger.info(f"Found a non-active job for ID '{id}'. Deleting old resources before resubmission.")
-            self._delete_job_resources(id)
+            deleted = self._delete_k8s_job_by_name(
+                existing_job.metadata.name,
+                uid=existing_job.metadata.uid,
+                wait_for_deletion=True,
+            )
+            if not deleted:
+                logger.info(f"Concurrent submission detected while replacing job '{id}'. Treating as success.")
+                return JobStatusResponse(job_id=id, job_name=name, status=JobStatus.PENDING, message=f"Job already submitted to Kubernetes as '{resource_name}'.")
 
-        # Check for orphaned Secrets, just in case.
-        if self._get_secret_by_name(resource_name):
-            logger.warning(f"Found an orphaned Secret '{resource_name}'. Deleting it.")
-            self._cleanup_config_resources(resource_name)
+        # Clean up orphaned Secrets/ConfigMaps only when not owned by a live Job.
+        if not self._cleanup_orphaned_config_resources(resource_name):
+            logger.info(f"Concurrent submission detected: Secret '{resource_name}' is owned by an active Job. Treating as success.")
+            return JobStatusResponse(job_id=id, job_name=name, status=JobStatus.PENDING, message=f"Job already submitted to Kubernetes as '{resource_name}'.")
 
+        created_job: t.Optional[V1Job] = None
         try:
             job_object = self._create_k8s_job_object(resource_name, labels, config, checkpoint_dir)
             created_job = self.batch_v1_api.create_namespaced_job(namespace=self.namespace, body=job_object)
             self._create_job_configurations(resource_name, labels, config, owner=created_job)
             logger.info(f"Successfully submitted Kubernetes Job '{resource_name}' for ETL job '{id}'.")
 
-            # After successful submission, briefly monitor the pod for critical startup errors.
-            try:
-                self._verify_pod_startup(id, timeout_seconds=30)
-                logger.info(f"Pod for job '{id}' started successfully without critical issues.")
-            except (ImagePullError, StartupTimeoutError) as verification_error:
-                logger.error(f"Post-submission verification failed for job '{id}': {verification_error}")
-                self._delete_job_resources(id, wait_for_deletion=False)
-                raise HTTPException(status_code=400, detail=str(verification_error)) from None
+            if settings.KUBE_POD_STARTUP_TIMEOUT_SECONDS > 0:
+                # After successful submission, briefly monitor the pod for critical startup errors.
+                try:
+                    self._verify_pod_startup(id, timeout_seconds=settings.KUBE_POD_STARTUP_TIMEOUT_SECONDS)
+                    logger.info(f"Pod for job '{id}' started successfully without critical issues.")
+                except (ImagePullError, StartupTimeoutError) as verification_error:
+                    logger.error(f"Post-submission verification failed for job '{id}': {verification_error}")
+                    self._delete_k8s_job_by_name(
+                        resource_name,
+                        uid=created_job.metadata.uid if created_job.metadata else None,
+                        wait_for_deletion=False,
+                    )
+                    raise HTTPException(status_code=400, detail=str(verification_error)) from None
 
             self._prune_jobs()
             return JobStatusResponse(job_id=id, job_name=name, status=JobStatus.PENDING, message=f"Job submitted to Kubernetes as '{resource_name}'.")
         except ApiException as e:
-            if e.status == 409: 
+            if e.status == 409:
                 logger.info(f"Concurrent submission detected: Kubernetes Job '{resource_name}' already exists. Treating as success.")
                 return JobStatusResponse(job_id=id, job_name=name, status=JobStatus.PENDING, message=f"Job already submitted to Kubernetes as '{resource_name}'.")
 
             logger.error(f"Kubernetes API error while submitting job '{id}': {e.reason}")
-            with suppress(ApiException):
-                self.batch_v1_api.delete_namespaced_job(name=resource_name, namespace=self.namespace, propagation_policy='Foreground')
-                self._cleanup_config_resources(resource_name)
+            if created_job is not None:
+                with suppress(ApiException):
+                    self._delete_k8s_job_by_name(
+                        resource_name,
+                        uid=created_job.metadata.uid if created_job.metadata else None,
+                        wait_for_deletion=False,
+                    )
             raise HTTPException(status_code=e.status, detail=f"Failed to submit job: {e.reason}")
     
     def stop_job(self, id: str) -> JobStatusResponse:
@@ -217,7 +252,13 @@ class KubernetesAdapter(JobManagerAdapter):
 
     def get_job_status(self, id: str) -> JobStatus:
         job = self._get_job_by_id(id)
-        return self._get_status_from_k8s_job(job) if job else JobStatus.UNKNOWABLE
+        if not job:
+            return JobStatus.UNKNOWABLE
+        status = self._get_status_from_k8s_job(job)
+        if status == JobStatus.PENDING and job.metadata and job.metadata.name:
+            if self._get_pod_waiting_error(job.metadata.name) is not None:
+                return JobStatus.FAILED
+        return status
 
     def _get_status_from_k8s_job(self, job: client.V1Job) -> JobStatus:
         if not job or not job.status:
@@ -272,47 +313,152 @@ class KubernetesAdapter(JobManagerAdapter):
 
         return None
     
-    def _get_job_info(self, job: V1Job) -> JobInfoResponse:
-        """Gets detailed job info from a Kubernetes Job object with minimal additional API calls."""
+    def _get_job_info(
+        self,
+        job: V1Job,
+        prefetched_pods: t.Optional[t.Dict[str, client.V1Pod]] = None,
+    ) -> JobInfoResponse:
+        """Gets detailed job info from a Kubernetes Job object without per-job pod queries when prefetched."""
         app_name_label = self._normalize_k8s_name(settings.PROJECT_NAME)
-        normalized_id = job.metadata.labels.get(f"{app_name_label}/job-id", "unknown")
-        job_name = job.metadata.labels.get(f"{app_name_label}/job-name")
+        labels = job.metadata.labels or {}
+        normalized_id = labels.get(f"{app_name_label}/job-id", "unknown")
+        job_name = labels.get(f"{app_name_label}/job-name")
         status = self._get_status_from_k8s_job(job)
 
         start_time_str = None
-        if job.status.start_time and isinstance(job.status.start_time, datetime):
+        if job.status and job.status.start_time and isinstance(job.status.start_time, datetime):
             start_time_str = job.status.start_time.isoformat()
 
         finish_time_obj = self._get_job_end_time(job)
         finish_time_str = finish_time_obj.isoformat() if finish_time_obj else None
-        
+        message = f"Job is currently {str(status).lower()}."
+
+        if status == JobStatus.PENDING and job.metadata and job.metadata.name:
+            if prefetched_pods is not None:
+                startup_err = self._extract_pod_waiting_error(prefetched_pods.get(job.metadata.name))
+            else:
+                startup_err = self._get_pod_waiting_error(job.metadata.name)
+            if startup_err is not None:
+                status = JobStatus.FAILED
+                message = startup_err
+
         return JobInfoResponse(
             job_id=normalized_id,
             job_name=job_name,
             status=status,
-            message=f"Job is currently {str(status).lower()}.",
+            message=message,
             start_time=start_time_str,
             finish_time=finish_time_str,
         )
-    
+
+    @staticmethod
+    def _extract_pod_waiting_error(pod: t.Optional[client.V1Pod]) -> t.Optional[str]:
+        """Extracts unrecoverable container startup/image pull error from a V1Pod if present."""
+        if not pod or not pod.status or not pod.status.container_statuses:
+            return None
+        for cs in pod.status.container_statuses:
+            if cs.state and cs.state.waiting and cs.state.waiting.reason in K8S_FATAL_WAITING_REASONS:
+                reason = cs.state.waiting.reason
+                if reason == "CreateContainerConfigError" and pod.metadata and pod.metadata.creation_timestamp:
+                    created_ts = pod.metadata.creation_timestamp
+                    if created_ts.tzinfo is None:
+                        created_ts = created_ts.replace(tzinfo=timezone.utc)
+                    if (datetime.now(timezone.utc) - created_ts).total_seconds() < _CONFIG_ERROR_GRACE_SECONDS:
+                        continue
+                detail = cs.state.waiting.message or reason
+                return f"Container '{cs.image}' failed to start ({reason}): {detail}"
+        return None
+
+    def _get_pod_waiting_error(self, k8s_job_name: str) -> t.Optional[str]:
+        """Inspects a PENDING job's pod for unrecoverable container startup/image pull errors."""
+        return self._extract_pod_waiting_error(self._get_pod_for_k8s_job(k8s_job_name))
+
+    def _prefetch_pods_for_pending(
+        self,
+        jobs: t.Iterable[V1Job],
+    ) -> t.Dict[str, client.V1Pod]:
+        """Performs at most one batched Pod query across all PENDING jobs to prevent N+1 Pod lookups."""
+        app_name_label = self._normalize_k8s_name(settings.PROJECT_NAME)
+        pending_job_names: t.Set[str] = set()
+        for job in jobs:
+            if self._get_status_from_k8s_job(job) == JobStatus.PENDING:
+                if job.metadata and job.metadata.name:
+                    pending_job_names.add(job.metadata.name)
+
+        if not pending_job_names:
+            return {}
+
+        if len(pending_job_names) <= 50:
+            pod_selector = f"job-name in ({','.join(sorted(pending_job_names))})"
+        else:
+            pod_selector = f"app.kubernetes.io/managed-by={app_name_label}"
+
+        try:
+            pods = self.core_v1_api.list_namespaced_pod(self.namespace, label_selector=pod_selector).items
+        except ApiException as e:
+            logger.warning(f"Failed to prefetch pods for pending jobs: {e.reason}")
+            return {}
+
+        pods_by_job_name: t.Dict[str, client.V1Pod] = {}
+        for pod in sorted(
+            pods,
+            key=lambda p: getattr(p.metadata, "creation_timestamp", None)
+            or datetime.min.replace(tzinfo=timezone.utc),
+            reverse=True,
+        ):
+            p_labels = (pod.metadata.labels or {}) if pod.metadata else {}
+            k8s_job_name = p_labels.get("job-name")
+            if k8s_job_name and k8s_job_name not in pods_by_job_name:
+                pods_by_job_name[k8s_job_name] = pod
+        return pods_by_job_name
+
     def get_job_info(self, id: str) -> JobInfoResponse:
         job = self._get_job_by_id(id)
         if not job:
             return JobInfoResponse(job_id=id, status=JobStatus.UNKNOWABLE)
 
         return self._get_job_info(job)
-    
+
     def get_batch_job_info(self, ids: t.List[str]) -> t.Dict[str, JobInfoResponse]:
-        all_jobs_raw = self.list_jobs(sparse=False)
-        fetched_jobs = {job["job_id"]: JobInfoResponse(**job) for job in all_jobs_raw}
-        result = {}
+        if not ids:
+            return {}
+
+        app_name_label = self._normalize_k8s_name(settings.PROJECT_NAME)
+        target_ids = {self._normalize_label_value(raw_id) for raw_id in ids}
+
+        label_selector = f"app.kubernetes.io/managed-by={app_name_label}"
+        if len(target_ids) <= 50:
+            label_selector += f",{app_name_label}/job-id in ({','.join(sorted(target_ids))})"
+
+        try:
+            jobs = self.batch_v1_api.list_namespaced_job(self.namespace, label_selector=label_selector).items
+        except ApiException as e:
+            logger.error(f"Could not batch-fetch Kubernetes jobs: {e.reason}")
+            return {raw_id: JobInfoResponse(job_id=raw_id, status=JobStatus.UNKNOWABLE) for raw_id in ids}
+
+        matched_jobs: t.Dict[str, V1Job] = {}
+        for job in sorted(
+            jobs,
+            key=lambda j: getattr(j.metadata, "creation_timestamp", None)
+            or datetime.min.replace(tzinfo=timezone.utc),
+            reverse=True,
+        ):
+            labels = (job.metadata.labels or {}) if job.metadata else {}
+            id_in_label = labels.get(f"{app_name_label}/job-id")
+            if not id_in_label or id_in_label not in target_ids:
+                continue
+            if id_in_label not in matched_jobs:
+                matched_jobs[id_in_label] = job
+
+        prefetched_pods = self._prefetch_pods_for_pending(matched_jobs.values())
+        result: t.Dict[str, JobInfoResponse] = {}
         for raw_id in ids:
             normalized_id = self._normalize_label_value(raw_id)
-            if normalized_id in fetched_jobs:
-                job_info = fetched_jobs[normalized_id]
-                result[raw_id] = job_info
+            chosen_job = matched_jobs.get(normalized_id)
+            if chosen_job is not None:
+                result[raw_id] = self._get_job_info(chosen_job, prefetched_pods=prefetched_pods)
             else:
-                # If a watched job is missing from list_jobs, it was deleted.
+                # If a watched job is missing from list_namespaced_job, it was deleted.
                 result[raw_id] = JobInfoResponse(job_id=raw_id, status=JobStatus.UNKNOWABLE)
 
         return result
@@ -567,6 +713,7 @@ class KubernetesAdapter(JobManagerAdapter):
         
         try:
             jobs = self.batch_v1_api.list_namespaced_job(self.namespace, label_selector=label_selector).items
+            prefetched_pods = self._prefetch_pods_for_pending(jobs) if not sparse else None
             result = []
             job: V1Job
             for job in jobs:
@@ -586,7 +733,7 @@ class KubernetesAdapter(JobManagerAdapter):
                     })
                 else:
                     # Uses _get_job_info safely without triggering any recursive K8s API queries
-                    result.append(self._get_job_info(job).model_dump())
+                    result.append(self._get_job_info(job, prefetched_pods=prefetched_pods).model_dump())
             return result
         except ApiException as e:
             logger.error(f"Could not list Kubernetes jobs: {e.reason}")
@@ -704,7 +851,7 @@ class KubernetesAdapter(JobManagerAdapter):
 
         owner_metadata: V1ObjectMeta = owner.metadata
         owner_reference = client.V1OwnerReference(
-            api_version=owner.api_version, kind=owner.kind,
+            api_version=owner.api_version or "batch/v1", kind=owner.kind or "Job",
             name=owner_metadata.name, uid=owner_metadata.uid,
             block_owner_deletion=True
         )
@@ -716,7 +863,23 @@ class KubernetesAdapter(JobManagerAdapter):
         secret = client.V1Secret(
             api_version="v1", kind="Secret", type="Opaque", metadata=metadata, data={"config.yaml": encoded_config}
         )
-        self.core_v1_api.create_namespaced_secret(namespace=self.namespace, body=secret)
+        try:
+            self.core_v1_api.create_namespaced_secret(namespace=self.namespace, body=secret)
+        except ApiException as e:
+            if e.status != 409:
+                raise
+            existing_secret = self._get_secret_by_name(resource_name)
+            if existing_secret is None:
+                self.core_v1_api.create_namespaced_secret(namespace=self.namespace, body=secret)
+            else:
+                existing_refs = (existing_secret.metadata.owner_references or []) if existing_secret.metadata else []
+                if any(ref.uid == owner_metadata.uid for ref in existing_refs):
+                    pass
+                elif existing_secret.metadata and existing_secret.metadata.deletion_timestamp is None and not self._is_owned_by_live_job(existing_secret.metadata):
+                    secret.metadata.resource_version = existing_secret.metadata.resource_version
+                    self.core_v1_api.replace_namespaced_secret(name=resource_name, namespace=self.namespace, body=secret)
+                else:
+                    raise
 
         # Create Shadow ConfigMap
         debug_metadata = client.V1ObjectMeta(
@@ -725,7 +888,23 @@ class KubernetesAdapter(JobManagerAdapter):
         config_map = client.V1ConfigMap(
             api_version="v1", kind="ConfigMap", metadata=debug_metadata, data={"config-structure.yaml": redacted_yaml_str}
         )
-        self.core_v1_api.create_namespaced_config_map(namespace=self.namespace, body=config_map)
+        try:
+            self.core_v1_api.create_namespaced_config_map(namespace=self.namespace, body=config_map)
+        except ApiException as e:
+            if e.status != 409:
+                raise
+            existing_cm = self._get_config_map_by_name(f"{resource_name}-debug")
+            if existing_cm is None:
+                self.core_v1_api.create_namespaced_config_map(namespace=self.namespace, body=config_map)
+            else:
+                existing_refs = (existing_cm.metadata.owner_references or []) if existing_cm.metadata else []
+                if any(ref.uid == owner_metadata.uid for ref in existing_refs):
+                    pass
+                elif existing_cm.metadata and existing_cm.metadata.deletion_timestamp is None and not self._is_owned_by_live_job(existing_cm.metadata):
+                    config_map.metadata.resource_version = existing_cm.metadata.resource_version
+                    self.core_v1_api.replace_namespaced_config_map(name=f"{resource_name}-debug", namespace=self.namespace, body=config_map)
+                else:
+                    raise
 
     def _get_secret_by_name(self, resource_name: str) -> t.Optional[client.V1Secret]:
         try:
@@ -734,6 +913,70 @@ class KubernetesAdapter(JobManagerAdapter):
             if e.status == 404:
                 return None
             raise # Re-raise other API errors
+
+    def _get_config_map_by_name(self, resource_name: str) -> t.Optional[client.V1ConfigMap]:
+        try:
+            return self.core_v1_api.read_namespaced_config_map(name=resource_name, namespace=self.namespace)
+        except ApiException as e:
+            if e.status == 404:
+                return None
+            raise
+
+    def _is_owned_by_live_job(self, metadata: t.Optional[client.V1ObjectMeta]) -> bool:
+        if not metadata or not metadata.owner_references:
+            return False
+        for ref in metadata.owner_references:
+            if ref.kind != "Job" or not ref.name:
+                continue
+            try:
+                owner_job = self.batch_v1_api.read_namespaced_job(name=ref.name, namespace=self.namespace)
+                if owner_job.metadata and (not ref.uid or owner_job.metadata.uid == ref.uid):
+                    return True
+            except ApiException as e:
+                if e.status == 404:
+                    continue
+                raise
+        return False
+
+    def _cleanup_orphaned_config_resources(self, resource_name: str) -> bool:
+        """
+        Cleans up orphaned Secret/ConfigMap resources only when not owned by a live Job.
+        Returns False if an active Job owns the Secret (indicating a concurrent submission).
+        """
+        existing_secret = self._get_secret_by_name(resource_name)
+        if existing_secret:
+            if self._is_owned_by_live_job(existing_secret.metadata):
+                return False
+            logger.warning(f"Found an orphaned Secret '{resource_name}'. Deleting it.")
+            secret_uid = existing_secret.metadata.uid if existing_secret.metadata else None
+            try:
+                self.core_v1_api.delete_namespaced_secret(
+                    name=resource_name,
+                    namespace=self.namespace,
+                    body=client.V1DeleteOptions(
+                        preconditions=client.V1Preconditions(uid=secret_uid) if secret_uid else None
+                    ),
+                )
+            except ApiException as e:
+                if e.status not in (404, 409):
+                    raise
+
+        existing_cm = self._get_config_map_by_name(f"{resource_name}-debug")
+        if existing_cm and not self._is_owned_by_live_job(existing_cm.metadata):
+            cm_uid = existing_cm.metadata.uid if existing_cm.metadata else None
+            try:
+                self.core_v1_api.delete_namespaced_config_map(
+                    name=f"{resource_name}-debug",
+                    namespace=self.namespace,
+                    body=client.V1DeleteOptions(
+                        preconditions=client.V1Preconditions(uid=cm_uid) if cm_uid else None
+                    ),
+                )
+            except ApiException as e:
+                if e.status not in (404, 409):
+                    raise
+
+        return True
 
     def _cleanup_config_resources(self, resource_name: str):
         """Deletes both the execution Secret and the debug ConfigMap."""
@@ -824,7 +1067,7 @@ class KubernetesAdapter(JobManagerAdapter):
             tty=enable_tty,
         )
         
-        pod_labels = {"job-name": resource_name}
+        pod_labels = {**labels, "job-name": resource_name}
         
         return client.V1PodTemplateSpec(
             metadata=client.V1ObjectMeta(labels=pod_labels),
@@ -872,18 +1115,26 @@ class KubernetesAdapter(JobManagerAdapter):
             logger.warning(f"API exception while trying to get job for ID '{raw_id}': {e.reason}")
             return None
         
-    def _get_pod_for_job(self, raw_id: str) -> t.Optional[client.V1Pod]:
-        job = self._get_job_by_id(raw_id)
-        if not job: return None
-        
-        pod_label_selector = f"job-name={job.metadata.name}"
+    def _get_pod_for_k8s_job(self, k8s_job_name: str) -> t.Optional[client.V1Pod]:
+        pod_label_selector = f"job-name={k8s_job_name}"
         try:
             pods = self.core_v1_api.list_namespaced_pod(self.namespace, label_selector=pod_label_selector).items
-            if not pods: return None
-            pods.sort(key=lambda p: p.metadata.creation_timestamp, reverse=True)
+            if not pods:
+                return None
+            pods.sort(
+                key=lambda p: getattr(p.metadata, "creation_timestamp", None)
+                or datetime.min.replace(tzinfo=timezone.utc),
+                reverse=True,
+            )
             return pods[0]
         except ApiException:
             return None
+
+    def _get_pod_for_job(self, raw_id: str) -> t.Optional[client.V1Pod]:
+        job = self._get_job_by_id(raw_id)
+        if not job or not job.metadata or not job.metadata.name:
+            return None
+        return self._get_pod_for_k8s_job(job.metadata.name)
         
     def _verify_pod_startup(self, raw_id: str, timeout_seconds: int):
         start_time = time.time()
@@ -912,7 +1163,7 @@ class KubernetesAdapter(JobManagerAdapter):
                     for cs in pod_status.container_statuses:
                         if cs.state and cs.state.waiting:
                             reason = cs.state.waiting.reason
-                            if reason in ("ImagePullBackOff", "ErrImagePull"):
+                            if reason in K8S_IMAGE_PULL_ERROR_REASONS:
                                 raise ImagePullError(f"Failed to pull image '{cs.image}': {cs.state.waiting.message}")
                 
                 # If pod is running or completed, verification is successful
@@ -931,40 +1182,78 @@ class KubernetesAdapter(JobManagerAdapter):
 
         raise StartupTimeoutError(f"Timed out waiting for pod of job '{raw_id}' to reach a stable state.")
     
-    def _delete_job_resources(self, raw_id: str, wait_for_deletion: bool = True):
-        job = self._get_job_by_id(raw_id)
-        if not job: return
-
-        resource_name = job.metadata.name
+    def _delete_k8s_job_by_name(
+        self,
+        resource_name: str,
+        uid: t.Optional[str] = None,
+        wait_for_deletion: bool = True,
+    ) -> bool:
+        """
+        Deletes a Kubernetes Job by name, optionally preconditioned on its UID so a replica
+        cannot delete a newer Job created concurrently by another replica.
+        Returns True if the targeted Job was deleted (or already absent), False on UID conflict.
+        """
+        delete_body = client.V1DeleteOptions(
+            propagation_policy="Foreground",
+            preconditions=client.V1Preconditions(uid=uid) if uid else None,
+        )
         try:
             # Issue the delete command
             self.batch_v1_api.delete_namespaced_job(
                 name=resource_name,
                 namespace=self.namespace,
-                propagation_policy='Foreground'
+                body=delete_body,
             )
             logger.info(f"Initiated deletion of Kubernetes Job '{resource_name}'.")
 
-            if not wait_for_deletion: return
+            if not wait_for_deletion:
+                return True
+
             # Poll the API until the job is no longer found (or we time out).
             timeout_seconds = 60
             start_time = time.time()
             while time.time() - start_time < timeout_seconds:
-                if self._get_job_by_id(raw_id) is None:
-                    logger.info(f"Successfully confirmed deletion of Job '{resource_name}'.")
-                    self._cleanup_config_resources(resource_name)  # Explicit cleanup fallback
-                    return
+                try:
+                    current_job = self.batch_v1_api.read_namespaced_job(
+                        name=resource_name,
+                        namespace=self.namespace,
+                    )
+                    if uid and current_job.metadata and current_job.metadata.uid != uid:
+                        logger.info(
+                            f"Detected concurrent replacement of Job '{resource_name}' "
+                            f"(expected uid={uid}, found uid={current_job.metadata.uid})."
+                        )
+                        return False
+                except ApiException as read_err:
+                    if read_err.status == 404:
+                        logger.info(f"Successfully confirmed deletion of Job '{resource_name}'.")
+                        self._cleanup_orphaned_config_resources(resource_name)  # Explicit cleanup fallback
+                        return True
+                    raise
                 time.sleep(1) # Wait 1 second between checks
-            
+
             logger.error(f"Timed out waiting for job '{resource_name}' to be deleted.")
             raise Exception(f"Deletion timeout for job {resource_name}")
 
         except ApiException as e:
             if e.status == 404: # Already gone, which is our desired state
                 logger.info(f"Job '{resource_name}' was already deleted.")
-                return
-            logger.error(f"API Error during deletion or waiting for job '{raw_id}': {e.reason}")
+                return True
+            if e.status == 409:
+                logger.info(f"Precondition conflict (409) deleting Job '{resource_name}' (uid={uid}): already replaced.")
+                return False
+            logger.error(f"API Error during deletion or waiting for job '{resource_name}': {e.reason}")
             raise # Re-raise other API errors
+
+    def _delete_job_resources(self, raw_id: str, wait_for_deletion: bool = True):
+        job = self._get_job_by_id(raw_id)
+        if not job or not job.metadata or not job.metadata.name:
+            return
+        self._delete_k8s_job_by_name(
+            job.metadata.name,
+            uid=job.metadata.uid,
+            wait_for_deletion=wait_for_deletion,
+        )
 
     def _prune_jobs(self):
         """
@@ -1028,8 +1317,11 @@ class KubernetesAdapter(JobManagerAdapter):
                     f"Pruning job '{job_to_prune.metadata.name}' for ID '{id_in_label}' "
                     f"(reason: exceeded count limit of {settings.MAX_KEPT_JOBS_PER_NAME} for job name '{name}')."
                 )
-                # Note: label id is currently used instead of raw id
-                self._delete_job_resources(id_in_label, wait_for_deletion=False)
+                self._delete_k8s_job_by_name(
+                    job_to_prune.metadata.name,
+                    uid=job_to_prune.metadata.uid,
+                    wait_for_deletion=False,
+                )
                 total_pruned_count += 1
             except Exception as e:
                 logger.warning(
@@ -1104,7 +1396,7 @@ class KubernetesAdapter(JobManagerAdapter):
                 config = Config(**config_dict)
 
                 # Resubmit the job (This automatically deletes the FAILED job and creates a new one)
-                self._perform_submit(config, id, name=self.get_job_name(id))
+                self.submit_job(config, id, name=self.get_job_name(id))
                 logger.info(f"Successfully auto-healed and resubmitted job '{id}'.")
                 return True
             except Exception as e:

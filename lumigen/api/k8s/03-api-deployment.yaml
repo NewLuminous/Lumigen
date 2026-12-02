@@ -1,0 +1,142 @@
+# Lumigen API on Kubernetes: ServiceAccount + RBAC + ConfigMap + Deployment + Service.
+# - Runs 1 Uvicorn process per Pod and scales horizontally via Deployment replicas.
+# - JobReconciler uses a coordination.k8s.io/v1 Lease so only one replica heals failed streaming jobs.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: lumigen-api
+  namespace: lumigen
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: lumigen-api-role
+  namespace: lumigen
+rules:
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["pods", "pods/log", "secrets", "configmaps"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["persistentvolumeclaims"]
+  verbs: ["get", "list"]
+- apiGroups: ["metrics.k8s.io"]
+  resources: ["pods"]
+  verbs: ["get", "list"]
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: lumigen-api-role-binding
+  namespace: lumigen
+subjects:
+- kind: ServiceAccount
+  name: lumigen-api
+  namespace: lumigen
+roleRef:
+  kind: Role
+  name: lumigen-api-role
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lumigen-api-config
+  namespace: lumigen
+data:
+  LOG_LEVEL: "INFO"
+  TZ: "UTC"
+  JOB_MANAGER_TYPE: "kubernetes"
+  KUBE_NAMESPACE: "lumigen"
+  KUBE_EXECUTOR_NAMESPACE: "spark-execution"
+  KUBE_SERVICE_ACCOUNT: "spark"
+  KUBE_EXECUTOR_SERVICE_ACCOUNT: "default"
+  KUBE_CHECKPOINT_PVC_NAME: "spark-checkpoints-pvc"
+  KUBE_LOG_PVC_NAME: "spark-log-pvc"
+  KUBE_POD_STARTUP_TIMEOUT_SECONDS: "0"
+  SPARK_MASTER: "k8s://https://kubernetes.default.svc"
+  EMBEDDED_SPARK_MASTER: "local[2]"
+  EMBEDDED_SPARK_DRIVER_MEMORY: "1g"
+  EMBEDDED_SPARK_SHUFFLE_PARTITIONS: "4"
+  SPARK_READY_REQUIRED_FOR_READINESS: "true"
+  ENABLE_RECONCILER: "true"
+  RECONCILER_INTERVAL_SECONDS: "60"
+  RECONCILER_LEASE_NAME: "lumigen-reconciler-leader"
+  RECONCILER_LEASE_DURATION_SECONDS: "90"
+  JOB_WATCHER_POLL_INTERVAL_SECONDS: "1.0"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lumigen-api
+  namespace: lumigen
+  labels:
+    app: lumigen-api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: lumigen-api
+  template:
+    metadata:
+      labels:
+        app: lumigen-api
+    spec:
+      serviceAccountName: lumigen-api
+      terminationGracePeriodSeconds: 120
+      containers:
+        - name: lumigen-api
+          image: newluminous/lumigen:latest
+          imagePullPolicy: IfNotPresent
+          # Preserves base image tini ENTRYPOINT while running 1 Uvicorn worker per Pod.
+          args: ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "7777"]
+          ports:
+            - containerPort: 7777
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          envFrom:
+            - configMapRef:
+                name: lumigen-api-config
+          startupProbe:
+            httpGet:
+              path: /health/ready
+              port: 7777
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 7777
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 7777
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "2Gi"
+            limits:
+              memory: "4Gi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lumigen-api
+  namespace: lumigen
+spec:
+  selector:
+    app: lumigen-api
+  ports:
+    - port: 7777
+      targetPort: 7777

@@ -1,7 +1,9 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from concurrent.futures import ThreadPoolExecutor
 
 from api.config import settings
@@ -11,58 +13,77 @@ logger = logging.getLogger(__name__)
 middleware_logger = logging.getLogger("api.middleware")
 
 from api.endpoints import v1
+from api.services.job_previewer import shutdown_preview_executor
+from core.engine_context import SQLContextManager, SparkStatus
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Initialize the custom blocking thread pool executor
-    app.state.custom_blocking_task_executor = ThreadPoolExecutor(
+    executor = ThreadPoolExecutor(
         max_workers=settings.MAX_WORKER_THREADS,
         thread_name_prefix="custom_blocking_pool"
     )
+    app.state.custom_blocking_task_executor = executor
+    app.state.preview_job_semaphore = asyncio.Semaphore(settings.PREVIEW_JOB_CONCURRENCY_LIMIT)
     logger.info(f"Custom ThreadPoolExecutor initialized with max_workers={settings.MAX_WORKER_THREADS}")
 
-    # Background Spark Session initialization
-    from core.engine_context import SQLContextManager
     from api.services.embedded_spark import start_embedded_spark_session
-
-    start_embedded_spark_session()
-
     from api.dependencies import get_job_manager
     from api.services.watcher import JobStatusWatcher
     from api.services.reconciler import JobReconciler
 
-    job_manager = await get_job_manager()
+    # Background Spark Session initialization
+    start_embedded_spark_session()
 
-    # Start the UI Watcher (Fast polling, only for active SSE clients)
-    watcher = JobStatusWatcher(max_retries=3)
-    watcher.start(job_manager, app.state.custom_blocking_task_executor)
+    watcher = JobStatusWatcher(
+        max_retries=3,
+        poll_interval=settings.JOB_WATCHER_POLL_INTERVAL_SECONDS,
+    )
     app.state.job_status_watcher = watcher
+    reconciler = None
 
-    # Start the Global Reconciler (Slow polling, heals unattended jobs)
-    reconciler = JobReconciler(interval_seconds=60)
-    reconciler.start(job_manager, app.state.custom_blocking_task_executor)
-    app.state.job_reconciler = reconciler
+    try:
+        job_manager = await get_job_manager()
 
-    yield
+        # Start the UI Watcher (Fast polling, only for active SSE clients)
+        watcher.start(job_manager, executor)
 
-    if app.state.custom_blocking_task_executor:
-        logger.info("Shutting down Custom ThreadPoolExecutor...")
-        # Allow pending tasks to complete, but don't wait indefinitely
-        app.state.custom_blocking_task_executor.shutdown(wait=True)
-        logger.info("Custom ThreadPoolExecutor shut down.")
+        # Start the Global Reconciler (Slow polling, heals unattended jobs)
+        if settings.ENABLE_RECONCILER:
+            leader_elector = None
+            if settings.JOB_MANAGER_TYPE.lower() == "kubernetes":
+                from api.integrations.kubernetes.leader_election import K8sLeaseElector
+                leader_elector = K8sLeaseElector(
+                    namespace=job_manager.namespace,
+                    lease_name=settings.RECONCILER_LEASE_NAME,
+                    lease_duration_seconds=settings.RECONCILER_LEASE_DURATION_SECONDS,
+                )
+            reconciler = JobReconciler(
+                interval_seconds=settings.RECONCILER_INTERVAL_SECONDS,
+                leader_elector=leader_elector,
+            )
+            reconciler.start(job_manager, executor)
+            app.state.job_reconciler = reconciler
 
-    if hasattr(app.state, "job_reconciler"):
-        logger.info("Shutting down JobReconciler...")
-        await app.state.job_reconciler.stop()
-        logger.info("JobReconciler shut down.")
+        yield
+    finally:
+        if reconciler is not None:
+            logger.info("Shutting down JobReconciler...")
+            await reconciler.stop()
+            logger.info("JobReconciler shut down.")
 
-    if hasattr(app.state, "job_status_watcher"):
         logger.info("Shutting down JobStatusWatcher...")
-        await app.state.job_status_watcher.stop()
+        await watcher.stop()
         logger.info("JobStatusWatcher shut down.")
 
-    SQLContextManager.get_instance().close()
+        logger.info("Shutting down Custom ThreadPoolExecutor...")
+        # Allow pending tasks to complete, but don't wait indefinitely
+        executor.shutdown(wait=True)
+        logger.info("Custom ThreadPoolExecutor shut down.")
+
+        shutdown_preview_executor(wait=True)
+        SQLContextManager.get_instance().close()
 
 app = FastAPI(title=settings.PROJECT_NAME, lifespan=lifespan)    
 
@@ -98,3 +119,21 @@ async def root():
         "status": "operational",
         "docs_url": "/docs"
     }
+
+
+@app.get("/health/live")
+async def liveness_probe():
+    """Liveness endpoint indicating the API process event loop is responsive."""
+    return {"status": "alive"}
+
+
+@app.get("/health/ready")
+async def readiness_probe():
+    """Readiness endpoint gating traffic until embedded Spark finishes initializing (when required)."""
+    spark_status = SQLContextManager.get_instance().get_spark_status()
+    if not settings.SPARK_READY_REQUIRED_FOR_READINESS or spark_status == SparkStatus.READY:
+        return {"status": "ready", "spark_status": str(spark_status)}
+    return JSONResponse(
+        status_code=503,
+        content={"status": "not_ready", "spark_status": str(spark_status)},
+    )

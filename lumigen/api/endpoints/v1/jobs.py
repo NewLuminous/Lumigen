@@ -1,3 +1,4 @@
+import time
 import typing as t
 from fastapi import APIRouter, Request, Response, HTTPException, status, Depends, BackgroundTasks, Query
 from fastapi.responses import PlainTextResponse, StreamingResponse
@@ -10,20 +11,21 @@ from api.config import settings
 from api.enums import JobStatus
 from api.schemas import JobRequest, JobStatusResponse, JobInfoResponse, JobMetricsResponse, JobPreviewResponse, JobColumnMapping
 from api.integrations.base_adapter import JobManagerAdapter
-from api.dependencies import get_job_manager, get_custom_executor
+from api.dependencies import get_job_manager, get_custom_executor, get_preview_semaphore
 from api.services.watcher import JobStatusWatcher
 
 logger = logging.getLogger(__name__)
 
 
 router = APIRouter()
-preview_job_semaphore = asyncio.Semaphore(settings.PREVIEW_JOB_CONCURRENCY_LIMIT)
+_SSE_KEEPALIVE_INTERVAL_SECONDS: float = 15.0
 
 @router.post("/preview", response_model=JobPreviewResponse)
 async def preview_job(response: Response,
                       config: Config, sample_size: int = 20, source_limit: int = 8192,
-                      job_manager: JobManagerAdapter = Depends(get_job_manager)):
-    async with preview_job_semaphore:
+                      job_manager: JobManagerAdapter = Depends(get_job_manager),
+                      preview_semaphore: asyncio.Semaphore = Depends(get_preview_semaphore)):
+    async with preview_semaphore:
         response_data = await job_manager.get_data_preview(config, sample_size=sample_size, source_limit=source_limit)
     if not response_data.success:
         response.status_code = status.HTTP_400_BAD_REQUEST
@@ -31,8 +33,9 @@ async def preview_job(response: Response,
 
 @router.post("/column-mapping", response_model=JobColumnMapping)
 async def column_mapping(response: Response, config: Config,
-                         job_manager: JobManagerAdapter = Depends(get_job_manager)):
-    async with preview_job_semaphore:
+                         job_manager: JobManagerAdapter = Depends(get_job_manager),
+                         preview_semaphore: asyncio.Semaphore = Depends(get_preview_semaphore)):
+    async with preview_semaphore:
         response_data = await job_manager.get_column_mapping_preview(config)
     if not response_data.success:
         response.status_code = status.HTTP_400_BAD_REQUEST
@@ -100,21 +103,35 @@ async def watch_job_status(request: Request,
 
     client_queue = await watcher.subscribe(id)
     async def event_generator():
-        watch_timeout = 7.0 
+        last_event_ts = time.monotonic()
         try:
             while True:
+                if await request.is_disconnected():
+                    break
+                elapsed = time.monotonic() - last_event_ts
+                remaining = _SSE_KEEPALIVE_INTERVAL_SECONDS - elapsed
+                if remaining <= 0:
+                    yield ": keep-alive\n\n"
+                    last_event_ts = time.monotonic()
+                    continue
+
+                wait_timeout = min(1.0, max(remaining, 0.1))
                 try:
                     job_info: JobInfoResponse = await asyncio.wait_for(
-                        client_queue.get(), 
-                        timeout=watch_timeout,
+                        client_queue.get(),
+                        timeout=wait_timeout,
                     )
                 except asyncio.TimeoutError:
                     if not watcher.is_alive:
                         _attempt_recovery()
+                    if (time.monotonic() - last_event_ts) >= _SSE_KEEPALIVE_INTERVAL_SECONDS:
+                        yield ": keep-alive\n\n"
+                        last_event_ts = time.monotonic()
                     continue
 
                 # Yield data in standard SSE format
                 json_data = job_info.model_dump_json() if hasattr(job_info, "model_dump_json") else job_info.json()
+                last_event_ts = time.monotonic()
                 yield f"data: {json_data}\n\n"
 
                 # Disconnect the client stream if the job has hit a definitive terminal state
@@ -125,7 +142,15 @@ async def watch_job_status(request: Request,
         finally:
             watcher.unsubscribe(id, client_queue)
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 @router.get("/metrics", response_model=JobMetricsResponse)
 async def get_job_metrics(id: str,
@@ -177,12 +202,8 @@ async def delete_job(id: str,
 async def list_jobs(sparse: t.Optional[bool] = True, name: t.Optional[str] = None,
                     job_manager: JobManagerAdapter = Depends(get_job_manager),
                     executor: ThreadPoolExecutor = Depends(get_custom_executor)):
-    if sparse:
-        jobs = job_manager.list_jobs(sparse=sparse, name=name)
-    else:
-        loop = asyncio.get_running_loop()
-        jobs = await loop.run_in_executor(executor, partial(job_manager.list_jobs, sparse=sparse, name=name))
-    return jobs
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(executor, partial(job_manager.list_jobs, sparse=sparse, name=name))
 
 @router.get("/logs", response_class=PlainTextResponse)
 async def get_job_logs(id: str,
