@@ -1,7 +1,7 @@
 import unittest
 from sqlglot import exp, parse_one
 from sqlglot.dialects.dialect import Dialects
-from pyiceberg.types import IcebergType, NestedField
+from pyiceberg.types import FixedType, IcebergType, NestedField
 
 from engines.iceberg.dialect import Iceberg, IcebergDuckDB
 
@@ -114,6 +114,21 @@ class TestIcebergDialect(unittest.TestCase):
             duck_sql = ast.sql(dialect=IcebergDuckDB)
             self.assertIn("CAST(b AS BLOB)", duck_sql)
             self.assertNotIn("BLOB(", duck_sql)
+
+    def test_fixed_type_maps_to_iceberg_fixed_and_duckdb_blob(self):
+        dt = parse_one("FIXED(16)", into=exp.DataType, dialect=Iceberg)
+        self.assertEqual(Iceberg.to_pyiceberg_type_str(dt), "fixed[16]")
+        self.assertEqual(NestedField.convert_field_type("fixed[16]"), FixedType(16))
+
+        cast_ast = parse_one("SELECT CAST(b AS FIXED(16)) FROM t", dialect=Iceberg)
+        duck_sql = cast_ast.sql(dialect=IcebergDuckDB)
+        self.assertIn("CAST(b AS BLOB)", duck_sql)
+        self.assertNotIn("BLOB(", duck_sql)
+
+        dec_ast = parse_one("SELECT CAST(d AS DECIMAL(10, 2)), fixed FROM t", dialect=Iceberg)
+        self.assertEqual(Iceberg.to_pyiceberg_type_str(dec_ast.find(exp.Cast).to), "decimal(10, 2)")
+        cols = [c.name for c in dec_ast.find_all(exp.Column)]
+        self.assertIn("fixed", cols)
 
 
 if __name__ == "__main__":

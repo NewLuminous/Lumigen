@@ -1245,6 +1245,64 @@ class TestIcebergDML(IcebergTestCase):
         self.cursor.execute("SELECT COUNT(*), MIN(val), MAX(val) FROM db.ku_batch")
         self.assertEqual(self.cursor.fetchall(), [(74, "upd", "upd")])
 
+    def test_insert_overwrite_static_nan_partition_predicate_succeeds(self):
+        self.cursor.execute("CREATE TABLE db.part_nan_ow (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.part_nan_ow VALUES (1, 1.5), (2, CAST('NaN' AS DOUBLE)), (3, NULL)")
+        self.cursor.execute("INSERT OVERWRITE db.part_nan_ow PARTITION (f = CAST('NaN' AS DOUBLE)) VALUES (99)")
+        self.cursor.execute("SELECT id, f FROM db.part_nan_ow ORDER BY id")
+        rows = self.cursor.fetchall()
+        self.assertEqual([r[0] for r in rows], [1, 3, 99])
+        self.assertEqual(rows[0][1], 1.5)
+        self.assertIsNone(rows[1][1])
+        self.assertTrue(math.isnan(rows[2][1]))
+
+    def test_merge_keyless_on_parenthesized_join_keys(self):
+        self.cursor.execute("CREATE TABLE db.m_paren_keys (id INT, v INT)")
+        self.cursor.execute("INSERT INTO db.m_paren_keys VALUES (1, 10), (2, 20)")
+        self.cursor.execute(
+            """
+            MERGE INTO db.m_paren_keys AS t
+            USING (SELECT 1 AS id, 99 AS v) AS s
+            ON (t.id) = (s.id)
+            WHEN MATCHED THEN UPDATE SET v = s.v
+            """
+        )
+        self.cursor.execute("SELECT id, v FROM db.m_paren_keys ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 99), (2, 20)])
+
+    def test_merge_not_matched_branches_do_not_apply_isnan_to_varchar_col_matching_other_side_float(self):
+        with self.subTest("when_not_matched_by_source"):
+            self.cursor.execute("CREATE TABLE db.m_nms_tgt (id INT PRIMARY KEY, x STRING)")
+            self.cursor.execute("INSERT INTO db.m_nms_tgt VALUES (1, 'hello'), (2, 'world')")
+            self.cursor.execute("CREATE TABLE db.m_nms_src (id INT, x DOUBLE)")
+            self.cursor.execute("INSERT INTO db.m_nms_src VALUES (1, 1.5)")
+            self.cursor.execute(
+                """
+                MERGE INTO db.m_nms_tgt AS t
+                USING db.m_nms_src AS s
+                ON t.id = s.id
+                WHEN NOT MATCHED BY SOURCE AND x > 'a' THEN DELETE
+                """
+            )
+            self.cursor.execute("SELECT id, x FROM db.m_nms_tgt ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, "hello")])
+
+        with self.subTest("when_not_matched_by_target"):
+            self.cursor.execute("CREATE TABLE db.m_nmt_tgt (id INT PRIMARY KEY, x DOUBLE)")
+            self.cursor.execute("INSERT INTO db.m_nmt_tgt VALUES (1, 1.5)")
+            self.cursor.execute("CREATE TABLE db.m_nmt_src (id INT, x STRING)")
+            self.cursor.execute("INSERT INTO db.m_nmt_src VALUES (2, 'hello')")
+            self.cursor.execute(
+                """
+                MERGE INTO db.m_nmt_tgt AS t
+                USING db.m_nmt_src AS s
+                ON t.id = s.id
+                WHEN NOT MATCHED AND x > 'a' THEN INSERT (id, x) VALUES (s.id, 9.9)
+                """
+            )
+            self.cursor.execute("SELECT id, x FROM db.m_nmt_tgt ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, 1.5), (2, 9.9)])
+
 
 if __name__ == "__main__":
     unittest.main()

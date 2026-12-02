@@ -740,9 +740,9 @@ class IcebergSQLParser:
                             transform = IdentityTransform()
                             partition_field_name = col_name
                         elif isinstance(part_exp, (exp.Identifier, exp.Column)):
-                            col_name = part_exp.name
+                            col_name = IcebergSQLParser._extract_partition_col_path(part_exp)
                             transform = IdentityTransform()
-                            partition_field_name = col_name
+                            partition_field_name = col_name.replace(".", "_")
                         elif isinstance(part_exp, exp.Anonymous):
                             transform_name = part_exp.name.lower()
                             if transform_name in _UNARY_PARTITION_TRANSFORMS:

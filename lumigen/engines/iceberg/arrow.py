@@ -194,14 +194,26 @@ def _strip_validity_bitmap(arr: pa.Array) -> pa.Array:
     if isinstance(arr, pa.ExtensionArray):
         clean_storage = _strip_validity_bitmap(arr.storage)
         return pa.ExtensionArray.from_storage(arr.type, clean_storage) if clean_storage is not arr.storage else arr
+    if pa.types.is_dictionary(arr.type):
+        clean_indices = _strip_validity_bitmap(arr.indices)
+        return (
+            pa.DictionaryArray.from_arrays(clean_indices, arr.dictionary, ordered=arr.type.ordered)
+            if clean_indices is not arr.indices
+            else arr
+        )
     bufs = arr.buffers()
     if not bufs or bufs[0] is None:
         return arr
     if pa.types.is_struct(arr.type):
-        if arr.offset != 0:
-            return arr
         children: t.Optional[t.List[pa.Array]] = [arr.field(i) for i in range(arr.type.num_fields)]
-        top_buffers: t.List[t.Optional[pa.Buffer]] = [None]
+        return pa.Array.from_buffers(
+            arr.type,
+            len(arr),
+            [None],
+            null_count=0,
+            offset=0,
+            children=children,
+        )
     elif pa.types.is_list(arr.type) or pa.types.is_large_list(arr.type) or pa.types.is_fixed_size_list(arr.type):
         children = [arr.values]
         top_buffers = [None] if pa.types.is_fixed_size_list(arr.type) else [None, bufs[1]]

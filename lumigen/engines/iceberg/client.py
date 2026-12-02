@@ -20,7 +20,7 @@ from engines.iceberg.transaction import (
     StagedOperation,
     WAPTransactionManager,
 )
-from engines.iceberg.query import DuckDBQueryEngine
+from engines.iceberg.query import DuckDBQueryEngine, iter_case_fallback_ids, strip_catalog_prefix
 from engines.iceberg.dml import DMLExecutor, normalize_partition_overwrite_mode
 from engines.iceberg.ddl import CreateTableResult, DDLExecutor
 from utils.decorators import TimeoutProxy
@@ -166,9 +166,10 @@ class IcebergCursor:
 
         # USE DATABASE / SCHEMA
         if isinstance(parsed_exp, exp.Use):
-            self._query.default_namespace = IcebergSQLParser.extract_table_name(
+            raw_ns = IcebergSQLParser.extract_table_name(
                 parsed_exp.this, dialect=self.dialect, lowercase=self._lowercase_identifiers
             )
+            self._query.default_namespace = self._query.strip_catalog_prefix(raw_ns, is_namespace=True)
             return
 
         # DESCRIBE
@@ -237,6 +238,10 @@ class IcebergCursor:
                         df=df,
                         pa_table=create_result.pa_table,
                         is_auto_commit=is_auto_commit,
+                        props_to_set=create_result.props_to_set if create_result.props_sync_table is not None else None,
+                        props_to_remove=(
+                            create_result.props_to_remove if create_result.props_sync_table is not None else None
+                        ),
                     )
                 # UPDATE
                 elif isinstance(parsed_exp, exp.Update):
@@ -266,20 +271,6 @@ class IcebergCursor:
 
             if is_auto_commit:
                 self._txn.commit(refresh=False)
-                if create_result.props_sync_table is not None:
-                    sync_tbl = self._query.load_table(create_result.props_sync_table, refresh=True)
-                    with sync_tbl.transaction() as txn:
-                        if create_result.props_to_set:
-                            txn.set_properties(create_result.props_to_set)
-                        if create_result.props_to_remove:
-                            txn.remove_properties(*create_result.props_to_remove)
-                    self._query.evict_table_cache(create_result.props_sync_table)
-            elif create_result.props_sync_table is not None:
-                self._txn.stage_property_updates(
-                    create_result.props_sync_table,
-                    create_result.props_to_set,
-                    create_result.props_to_remove,
-                )
         except Exception:
             self._clear_cursor_state()
             if create_result.created_new_table is not None:
@@ -410,20 +401,20 @@ class IcebergConnection:
         namespace: t.Optional[str] = None,
     ) -> bool:
         def _try_exists(ident: str) -> bool:
-            if exists_fn(ident):
-                return True
-            if not self.lowercase_identifiers and ident != ident.lower():
-                return exists_fn(ident.lower())
-            return False
+            return any(exists_fn(cand) for cand in iter_case_fallback_ids(ident, self.lowercase_identifiers))
 
         if self.lowercase_identifiers:
             name = name.lower()
             namespace = namespace.lower() if namespace else None
         try:
             if not namespace and "." in name:
-                return _try_exists(name)
+                clean_name = strip_catalog_prefix(self.catalog, name, lowercase=self.lowercase_identifiers)
+                return _try_exists(clean_name)
             ns_target = namespace or self.default_namespace
             if ns_target:
+                ns_target = strip_catalog_prefix(
+                    self.catalog, ns_target, lowercase=self.lowercase_identifiers, is_namespace=True
+                )
                 return _try_exists(f"{ns_target}.{name}")
         except (NoSuchNamespaceError, ValueError):
             return False

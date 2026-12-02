@@ -253,19 +253,30 @@ class DMLExecutor:
                                     val = dt.isoformat()
                             except ValueError:
                                 pass
+                        elif isinstance(field.field_type, (FloatType, DoubleType)) and isinstance(val, str):
+                            try:
+                                val = float(val.strip())
+                            except ValueError:
+                                pass
                 static_partitions[field.name] = val
-                if isinstance(field.field_type, UUIDType) or (
+                is_nan_part = (
                     isinstance(field.field_type, (FloatType, DoubleType))
                     and isinstance(val, float)
                     and math.isnan(val)
-                ):
+                )
+                is_non_native_part = isinstance(field.field_type, UUIDType) or is_nan_part
+                if is_non_native_part:
                     has_non_native_static_part = True
                 if val is None:
                     preds.append(IsNull(field.name))
                     static_sql_preds.append(exp.Is(this=_qcol(field.name), expression=exp.Null()))
                 else:
-                    preds.append(EqualTo(field.name, val))
-                    static_sql_preds.append(exp.EQ(this=_qcol(field.name), expression=p_val_expr.copy()))
+                    if not is_non_native_part:
+                        preds.append(EqualTo(field.name, val))
+                    if is_nan_part:
+                        static_sql_preds.append(exp.Anonymous(this="isnan", expressions=[_qcol(field.name)]))
+                    else:
+                        static_sql_preds.append(exp.EQ(this=_qcol(field.name), expression=p_val_expr.copy()))
 
             has_dynamic_partition_col = bool(dynamic_partition_cols) and is_overwrite
             if has_dynamic_partition_col and not is_partitioned:
@@ -292,7 +303,7 @@ class DMLExecutor:
                 is_dynamic_overwrite = has_dynamic_partition_col or (
                     self.partition_overwrite_mode == "dynamic" and is_partitioned and not is_full_static_partition
                 )
-                if preds and not is_dynamic_overwrite:
+                if static_sql_preds and not is_dynamic_overwrite:
                     if has_non_native_static_part:
                         non_native_replace_where = (
                             exp.and_(*static_sql_preds) if len(static_sql_preds) > 1 else static_sql_preds[0]
@@ -432,7 +443,10 @@ class DMLExecutor:
         is_partitioned: bool,
         is_auto_commit: bool,
         with_exp: t.Optional[exp.With],
+        props_to_set: t.Optional[t.Dict[str, str]] = None,
+        props_to_remove: t.Optional[t.Sequence[str]] = None,
     ) -> int:
+        has_props = bool(props_to_set or props_to_remove)
         if clauses.non_native_replace_where is not None:
             incoming_chunks: t.List[pa.Table] = []
             for batch in reader:
@@ -442,7 +456,7 @@ class DMLExecutor:
                 if aligned.num_rows > 0:
                     incoming_chunks.append(aligned)
             self._query.clear_registered_tables()
-            return self._stage_non_native_replace_where(
+            written = self._stage_non_native_replace_where(
                 clauses.target_tbl_node,
                 target_table,
                 iceberg_tbl,
@@ -450,6 +464,9 @@ class DMLExecutor:
                 incoming_chunks,
                 with_exp=with_exp,
             )
+            if has_props:
+                self._txn.stage_property_updates(target_table, props_to_set, props_to_remove)
+            return written
 
         # Dynamic partition overwrite must inspect all partition values in a single pa.Table
         if clauses.is_dynamic_overwrite:
@@ -467,7 +484,11 @@ class DMLExecutor:
                     table=target_table,
                     data=full_tbl,
                 ))
+                if has_props:
+                    self._txn.stage_property_updates(target_table, props_to_set, props_to_remove)
                 return full_tbl.num_rows
+            if has_props:
+                self._txn.stage_property_updates(target_table, props_to_set, props_to_remove)
             return 0
 
         # Zero-buffer streaming fast path for auto-commit unpartitioned tables
@@ -481,6 +502,20 @@ class DMLExecutor:
             )
         ):
             first_aligned, stream_reader = build_aligned_record_batch_reader(reader, prep_batch)
+            if has_props:
+                props_remove_set = set(props_to_remove or ())
+                with iceberg_tbl.transaction() as tx:
+                    if first_aligned is None or stream_reader is None:
+                        if clauses.is_overwrite and iceberg_tbl.current_snapshot() is not None:
+                            tx.delete(delete_filter=clauses.overwrite_filter, case_sensitive=False)
+                    elif clauses.is_overwrite and iceberg_tbl.current_snapshot() is not None:
+                        tx.overwrite(stream_reader, overwrite_filter=clauses.overwrite_filter, case_sensitive=False)
+                    else:
+                        tx.append(stream_reader)
+                    self._txn.apply_pending_props_in_tx(tx, iceberg_tbl, props_to_set, props_remove_set)
+                self._query.evict_table_cache(target_table)
+                return 0 if (first_aligned is None or stream_reader is None) else rows_counter[0]
+
             if first_aligned is None or stream_reader is None:
                 if clauses.is_overwrite and iceberg_tbl.current_snapshot() is not None:
                     iceberg_tbl.delete(delete_filter=clauses.overwrite_filter, case_sensitive=False)
@@ -525,6 +560,8 @@ class DMLExecutor:
                     table=target_table,
                     overwrite_filter=clauses.overwrite_filter,
                 ))
+            if has_props:
+                self._txn.stage_property_updates(target_table, props_to_set, props_to_remove)
             return rows_counter[0]
         except Exception:
             self._txn.restore_table_state(target_table, savepoint)
@@ -544,6 +581,8 @@ class DMLExecutor:
         is_partitioned: bool,
         is_auto_commit: bool,
         with_exp: t.Optional[exp.With],
+        props_to_set: t.Optional[t.Dict[str, str]] = None,
+        props_to_remove: t.Optional[t.Sequence[str]] = None,
     ) -> int:
         static_partitions = clauses.static_partitions
         part_set = SQLIdentifierSet(static_partitions.keys())
@@ -645,6 +684,8 @@ class DMLExecutor:
                 is_partitioned,
                 is_auto_commit,
                 with_exp,
+                props_to_set=props_to_set,
+                props_to_remove=props_to_remove,
             )
         finally:
             self._query.clear_registered_tables()
@@ -753,6 +794,8 @@ class DMLExecutor:
         df: t.Optional[DataFrame] = None,
         pa_table: t.Optional[pa.Table] = None,
         is_auto_commit: bool = False,
+        props_to_set: t.Optional[t.Dict[str, str]] = None,
+        props_to_remove: t.Optional[t.Sequence[str]] = None,
     ) -> int:
         iceberg_schema = iceberg_tbl.schema()
         arrow_schema = iceberg_schema.as_arrow()
@@ -781,8 +824,10 @@ class DMLExecutor:
                 is_partitioned,
                 is_auto_commit,
                 with_exp,
+                props_to_set=props_to_set,
+                props_to_remove=props_to_remove,
             )
-        return self._execute_insert_from_dataframe(
+        written = self._execute_insert_from_dataframe(
             target_table,
             iceberg_tbl,
             iceberg_schema,
@@ -793,6 +838,9 @@ class DMLExecutor:
             pa_table,
             with_exp,
         )
+        if props_to_set or props_to_remove:
+            self._txn.stage_property_updates(target_table, props_to_set, props_to_remove)
+        return written
 
     def _execute_delete_by_condition(
         self,
@@ -1419,36 +1467,39 @@ class DMLExecutor:
         join_pairs: t.List[t.Tuple[str, str]] = []
         seen_target_cols: t.Set[str] = set()
         for node in IcebergSQLParser.flatten_and_conjuncts(on_condition):
+            if not isinstance(node, exp.EQ):
+                continue
+            left_col = IcebergSQLParser.unwrap_parens(node.left)
+            right_col = IcebergSQLParser.unwrap_parens(node.right)
             if (
-                isinstance(node, exp.EQ)
-                and isinstance(node.left, exp.Column)
-                and isinstance(node.right, exp.Column)
-                and not node.left.db
-                and not node.left.catalog
-                and not node.right.db
-                and not node.right.catalog
+                isinstance(left_col, exp.Column)
+                and isinstance(right_col, exp.Column)
+                and not left_col.db
+                and not left_col.catalog
+                and not right_col.db
+                and not right_col.catalog
             ):
-                lt = node.left.table.lower() if node.left.table else ""
-                rt = node.right.table.lower() if node.right.table else ""
+                lt = left_col.table.lower() if left_col.table else ""
+                rt = right_col.table.lower() if right_col.table else ""
                 pair: t.Optional[t.Tuple[str, str]] = None
                 if lt == ta_lower and rt == sa_lower:
-                    if node.left.name in target_col_set and node.right.name in source_col_set:
-                        pair = (node.left.name, node.right.name)
+                    if left_col.name in target_col_set and right_col.name in source_col_set:
+                        pair = (left_col.name, right_col.name)
                 elif lt == ta_lower and not rt:
-                    if node.left.name in target_col_set and node.right.name in source_col_set and node.right.name not in target_col_set:
-                        pair = (node.left.name, node.right.name)
+                    if left_col.name in target_col_set and right_col.name in source_col_set and right_col.name not in target_col_set:
+                        pair = (left_col.name, right_col.name)
                 elif not lt and rt == sa_lower:
-                    if node.right.name in source_col_set and node.left.name in target_col_set and node.left.name not in source_col_set:
-                        pair = (node.left.name, node.right.name)
+                    if right_col.name in source_col_set and left_col.name in target_col_set and left_col.name not in source_col_set:
+                        pair = (left_col.name, right_col.name)
                 elif rt == ta_lower and lt == sa_lower:
-                    if node.right.name in target_col_set and node.left.name in source_col_set:
-                        pair = (node.right.name, node.left.name)
+                    if right_col.name in target_col_set and left_col.name in source_col_set:
+                        pair = (right_col.name, left_col.name)
                 elif rt == ta_lower and not lt:
-                    if node.right.name in target_col_set and node.left.name in source_col_set and node.left.name not in target_col_set:
-                        pair = (node.right.name, node.left.name)
+                    if right_col.name in target_col_set and left_col.name in source_col_set and left_col.name not in target_col_set:
+                        pair = (right_col.name, left_col.name)
                 elif not rt and lt == sa_lower:
-                    if node.left.name in source_col_set and node.right.name in target_col_set and node.right.name not in source_col_set:
-                        pair = (node.right.name, node.left.name)
+                    if left_col.name in source_col_set and right_col.name in target_col_set and right_col.name not in source_col_set:
+                        pair = (right_col.name, left_col.name)
                 if pair and pair[0].lower() not in seen_target_cols:
                     seen_target_cols.add(pair[0].lower())
                     join_pairs.append(pair)

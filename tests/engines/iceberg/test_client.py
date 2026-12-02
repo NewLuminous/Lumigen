@@ -18,7 +18,7 @@ from pyiceberg.transforms import (
 from pyiceberg.types import DecimalType, DoubleType, LongType
 
 from engines.iceberg.client import connect
-from tests.engines.iceberg.helpers import IcebergTestCase
+from tests.engines.iceberg.helpers import IcebergTestCase, ViewCapableSqlCatalog
 
 
 class TestIcebergClientAndConnection(IcebergTestCase):
@@ -829,6 +829,220 @@ class TestIcebergClientAndConnection(IcebergTestCase):
         self.assertEqual(props.get("k1"), "v1")
         self.assertNotIn("k2", props)
         self.cursor.execute("DROP TABLE default.db.cat3")
+
+    def test_repeated_create_or_replace_in_transaction_replaces_staged_properties(self):
+        self.cursor.execute("CREATE TABLE db.rep_twice (id INT) TBLPROPERTIES ('k0'='v0')")
+        self.cursor.execute("INSERT INTO db.rep_twice VALUES (1)")
+        self.cursor.begin()
+        self.cursor.execute(
+            "CREATE OR REPLACE TABLE db.rep_twice (id INT) TBLPROPERTIES ('a'='1') AS SELECT 2 AS id"
+        )
+        self.cursor.execute(
+            "CREATE OR REPLACE TABLE db.rep_twice (id INT) TBLPROPERTIES ('b'='2') AS SELECT 3 AS id"
+        )
+        self.cursor.commit()
+        props = self.catalog.load_table("db.rep_twice").properties
+        self.assertEqual(props.get("b"), "2")
+        self.assertNotIn("a", props)
+        self.assertNotIn("k0", props)
+
+    def test_alter_table_update_then_drop_same_column_in_single_statement(self):
+        self.cursor.execute("CREATE TABLE db.alt_ud (id INT, a INT)")
+        self.cursor.execute("ALTER TABLE db.alt_ud ALTER COLUMN a COMMENT 'hi', DROP COLUMN a")
+        self.assertEqual(
+            [f.name for f in self.catalog.load_table("db.alt_ud").schema().fields],
+            ["id"],
+        )
+
+    def test_alter_table_add_or_rename_then_change_column_after_new_col(self):
+        with self.subTest("add_then_change_after_added"):
+            self.cursor.execute("CREATE TABLE db.alt_chg_add (a INT, x INT)")
+            self.cursor.execute("ALTER TABLE db.alt_chg_add ADD COLUMN b INT, CHANGE COLUMN a a_new BIGINT AFTER b")
+            self.assertEqual(
+                [(f.name, str(f.field_type)) for f in self.catalog.load_table("db.alt_chg_add").schema().fields],
+                [("x", "int"), ("b", "int"), ("a_new", "long")],
+            )
+        with self.subTest("rename_then_change_after_renamed"):
+            self.cursor.execute("CREATE TABLE db.alt_chg_ren (a INT, x INT)")
+            self.cursor.execute("ALTER TABLE db.alt_chg_ren RENAME COLUMN x TO b, CHANGE COLUMN a a_new BIGINT AFTER b")
+            self.assertEqual(
+                [(f.name, str(f.field_type)) for f in self.catalog.load_table("db.alt_chg_ren").schema().fields],
+                [("b", "int"), ("a_new", "long")],
+            )
+
+    def test_three_part_catalog_prefix_in_rename_show_use_and_table_exists(self):
+        with self.subTest("alter_table_rename_to_with_catalog_prefix"):
+            self.cursor.execute("CREATE TABLE db.ren_cat1 (id INT)")
+            self.cursor.execute("ALTER TABLE default.db.ren_cat1 RENAME TO default.db.ren_cat2")
+            self.assertTrue(self.catalog.table_exists("db.ren_cat2"))
+            self.assertFalse(self.catalog.table_exists("db.ren_cat1"))
+
+        with self.subTest("show_tables_in_catalog_prefixed_namespace"):
+            self.cursor.execute("CREATE TABLE db.show_cat_tbl (id INT)")
+            self.cursor.execute("SHOW TABLES IN default.db")
+            names = [row[0] for row in self.cursor.fetchall()]
+            self.assertIn("show_cat_tbl", names)
+
+        with self.subTest("use_catalog_prefixed_namespace_then_create_table"):
+            cur2 = self.make_cursor()
+            try:
+                cur2.execute("USE default.db")
+                cur2.execute("CREATE TABLE t_use_cat (id INT)")
+                self.assertTrue(self.catalog.table_exists("db.t_use_cat"))
+            finally:
+                cur2.close()
+
+        with self.subTest("connection_table_exists_with_catalog_prefix"):
+            conn = connect(
+                catalog_type="sql",
+                uri=f"sqlite:///{self.tmpdir}/cat_exists.db",
+                warehouse=f"file://{self.tmpdir}/cat_exists_wh",
+                connect_timeout=0,
+            )
+            try:
+                conn.catalog.create_namespace("db")
+                with conn.cursor() as c:
+                    c.execute("CREATE TABLE db.cat_exists_tbl (id INT)")
+                self.assertTrue(conn.table_exists("default.db.cat_exists_tbl"))
+            finally:
+                conn.close()
+
+    def test_auto_commit_create_or_replace_syncs_properties_atomically(self):
+        # Unpartitioned streaming path
+        self.cursor.execute("CREATE TABLE db.rep_atom_unp (id INT NOT NULL, v INT) TBLPROPERTIES ('old'='1')")
+        self.cursor.execute("INSERT INTO db.rep_atom_unp VALUES (1, 10)")
+
+        with patch.object(self.catalog, "commit_table", wraps=self.catalog.commit_table) as commit_spy:
+            self.cursor.execute(
+                "CREATE OR REPLACE TABLE db.rep_atom_unp (id INT NOT NULL, v INT) TBLPROPERTIES ('new'='2') "
+                "AS SELECT 2 AS id, 20 AS v"
+            )
+            self.assertEqual(commit_spy.call_count, 1)
+
+        tbl = self.catalog.load_table("db.rep_atom_unp")
+        self.assertEqual(tbl.properties.get("new"), "2")
+        self.assertNotIn("old", tbl.properties)
+        self.cursor.execute("SELECT id, v FROM db.rep_atom_unp")
+        self.assertEqual(self.cursor.fetchall(), [(2, 20)])
+
+        # Mid-stream NOT NULL failure on batch 2 must leave neither data nor properties altered
+        orig_bs = self.cursor._query.batch_size
+        self.cursor._query.batch_size = 1
+        try:
+            with self.assertRaises(ValueError):
+                self.cursor.execute(
+                    "CREATE OR REPLACE TABLE db.rep_atom_unp (id INT NOT NULL, v INT) TBLPROPERTIES ('bad'='9') "
+                    "AS SELECT 3 AS id, 30 AS v UNION ALL SELECT CAST(NULL AS INT), 40"
+                )
+        finally:
+            self.cursor._query.batch_size = orig_bs
+        tbl_after_err = self.catalog.load_table("db.rep_atom_unp")
+        self.assertEqual(tbl_after_err.properties.get("new"), "2")
+        self.assertNotIn("bad", tbl_after_err.properties)
+        self.cursor.execute("SELECT id, v FROM db.rep_atom_unp")
+        self.assertEqual(self.cursor.fetchall(), [(2, 20)])
+
+        # Partitioned staged auto-commit path
+        self.cursor.execute(
+            "CREATE TABLE db.rep_atom_part (id INT, p STRING) PARTITIONED BY (p) TBLPROPERTIES ('old'='1')"
+        )
+        self.cursor.execute("INSERT INTO db.rep_atom_part VALUES (1, 'a')")
+        with patch.object(self.catalog, "commit_table", wraps=self.catalog.commit_table) as commit_spy:
+            self.cursor.execute(
+                "CREATE OR REPLACE TABLE db.rep_atom_part (id INT, p STRING) PARTITIONED BY (p) "
+                "TBLPROPERTIES ('new'='2') AS SELECT 2 AS id, 'b' AS p"
+            )
+            self.assertEqual(commit_spy.call_count, 1)
+        part_tbl = self.catalog.load_table("db.rep_atom_part")
+        self.assertEqual(part_tbl.properties.get("new"), "2")
+        self.assertNotIn("old", part_tbl.properties)
+        self.cursor.execute("SELECT id, p FROM db.rep_atom_part")
+        self.assertEqual(self.cursor.fetchall(), [(2, "b")])
+
+    def test_partitioned_ctas_and_staging_fallback_chunked_within_threshold(self):
+        cur = self.make_cursor(flush_threshold_bytes=1)
+        orig_q_bs = cur._query.batch_size
+        orig_ddl_bs = cur._ddl._batch_size
+        cur._query.batch_size = 2
+        cur._ddl._batch_size = 2
+        try:
+            cur.execute("CREATE TABLE db.part_src (id INT, p STRING)")
+            cur.execute("INSERT INTO db.part_src VALUES (1, 'a'), (2, 'b'), (3, 'a'), (4, 'b'), (5, 'c')")
+
+            # Mismatched existing schema routes CREATE OR REPLACE through _replace_table_via_staging -> _append_reader_chunked
+            cur.execute("CREATE TABLE db.part_ctas (id INT, p STRING, old_col INT)")
+            with patch.object(self.catalog, "commit_table", wraps=self.catalog.commit_table) as commit_spy:
+                cur.execute(
+                    "CREATE OR REPLACE TABLE db.part_ctas (id INT, p STRING) PARTITIONED BY (p) "
+                    "AS SELECT id, p FROM db.part_src"
+                )
+                self.assertEqual(commit_spy.call_count, 1)
+
+            ctas_tbl = self.catalog.load_table("db.part_ctas")
+            self.assertGreaterEqual(len(ctas_tbl.metadata.snapshots), 2)
+            cur.execute("SELECT id, p FROM db.part_ctas ORDER BY id")
+            self.assertEqual(cur.fetchall(), [(1, "a"), (2, "b"), (3, "a"), (4, "b"), (5, "c")])
+
+            # Partitioned staging fallback when rename_table raises NotImplementedError (2 atomic transactions: stage + final)
+            with patch.object(self.catalog, "rename_table", side_effect=NotImplementedError("no rename")):
+                with patch.object(self.catalog, "commit_table", wraps=self.catalog.commit_table) as commit_spy:
+                    cur.execute(
+                        "CREATE OR REPLACE TABLE db.part_ctas (id INT, p STRING, tag STRING) PARTITIONED BY (p) "
+                        "TBLPROPERTIES ('replaced'='1') AS SELECT id * 10 AS id, p, 'x' AS tag FROM db.part_src"
+                    )
+                    self.assertEqual(commit_spy.call_count, 2)
+            replaced = self.catalog.load_table("db.part_ctas")
+            self.assertEqual(replaced.properties.get("replaced"), "1")
+            self.assertGreaterEqual(len(replaced.metadata.snapshots), 2)
+            cur.execute("SELECT id, p, tag FROM db.part_ctas ORDER BY id")
+            self.assertEqual(
+                cur.fetchall(),
+                [(10, "a", "x"), (20, "b", "x"), (30, "a", "x"), (40, "b", "x"), (50, "c", "x")],
+            )
+        finally:
+            cur._query.batch_size = orig_q_bs
+            cur._ddl._batch_size = orig_ddl_bs
+            cur.close()
+
+    def test_mixed_case_namespace_leaf_lowercase_fallback_and_fixed_end_to_end(self):
+        mixed_cat = ViewCapableSqlCatalog(
+            "default",
+            uri=f"sqlite:///{self.tmpdir}/mixed_ns.db",
+            warehouse=f"file://{self.tmpdir}/mixed_ns_wh",
+        )
+        conn = connect(
+            catalog_type="sql",
+            uri=f"sqlite:///{self.tmpdir}/mixed_ns.db",
+            warehouse=f"file://{self.tmpdir}/mixed_ns_wh",
+            lowercase_identifiers=False,
+            connect_timeout=0,
+        )
+        try:
+            with patch("engines.iceberg.client.load_catalog", return_value=mixed_cat):
+                conn.catalog.create_namespace("MixedNS")
+            with conn.cursor() as cur:
+                cur.execute("CREATE TABLE `MixedNS`.my_tbl (id INT, b FIXED(4))")
+                cur.execute("INSERT INTO `MixedNS`.my_tbl VALUES (1, X'01020304')")
+                cur.execute("CREATE VIEW `MixedNS`.my_view AS SELECT id, b FROM `MixedNS`.my_tbl")
+
+                cur.execute("SELECT id, b FROM `MixedNS`.MY_TBL")
+                self.assertEqual(cur.fetchall(), [(1, b"\x01\x02\x03\x04")])
+
+                cur.execute("SELECT id FROM `MixedNS`.MY_VIEW")
+                self.assertEqual(cur.fetchall(), [(1,)])
+
+                cur.execute("USE `MixedNS`")
+                cur.execute("SELECT id FROM MY_TBL")
+                self.assertEqual(cur.fetchall(), [(1,)])
+                cur.execute("SELECT id FROM MY_VIEW")
+                self.assertEqual(cur.fetchall(), [(1,)])
+
+            self.assertTrue(conn.table_exists("MixedNS.MY_TBL"))
+            self.assertTrue(conn.table_exists("MY_TBL", namespace="MixedNS"))
+            self.assertTrue(conn.view_exists("MixedNS.MY_VIEW"))
+            self.assertTrue(conn.view_exists("MY_VIEW", namespace="MixedNS"))
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ class Iceberg(Databricks):
             **Databricks.Tokenizer.KEYWORDS,
             "TIMESTAMP WITHOUT TIME ZONE": TokenType.TIMESTAMPNTZ,
             "TIMESTAMP WITH TIME ZONE": TokenType.TIMESTAMPTZ,
+            "FIXED": TokenType.BINARY,
         }
 
     # Reference: https://github.com/apache/iceberg-python/blob/main/pyiceberg/types.py

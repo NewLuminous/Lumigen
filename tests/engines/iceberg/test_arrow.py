@@ -1396,6 +1396,41 @@ class TestIcebergArrow(unittest.TestCase):
         self.assertFalse(unwrapped.type.value_field.nullable)
         self.assertEqual(unwrapped.type.value_field.metadata, {b"k": b"v"})
 
+    def test_strip_validity_bitmap_handles_sliced_struct_array(self):
+        s_arr = pa.StructArray.from_arrays(
+            [pa.array([1, 2, 3], type=pa.int64())],
+            names=["a"],
+            mask=pa.array([True, False, False]),
+        ).slice(1)
+        self.assertEqual(s_arr.null_count, 0)
+        self.assertIsNotNone(s_arr.buffers()[0])
+
+        clean_s = _strip_validity_bitmap(s_arr)
+        clean_s.validate(full=True)
+        self.assertIsNone(clean_s.buffers()[0])
+        self.assertEqual(clean_s.to_pylist(), [{"a": 2}, {"a": 3}])
+
+    def test_strip_validity_bitmap_handles_sliced_dictionary_array_without_abort(self):
+        script = (
+            "import pyarrow as pa\n"
+            "from engines.iceberg.arrow import _strip_validity_bitmap\n"
+            "d = pa.DictionaryArray.from_arrays(\n"
+            "    pa.array([None, 0, 1], type=pa.int32()),\n"
+            "    pa.array(['a', 'b']),\n"
+            ").slice(1)\n"
+            "assert d.null_count == 0 and d.buffers()[0] is not None\n"
+            "cleaned = _strip_validity_bitmap(d)\n"
+            "cleaned.validate(full=True)\n"
+            "assert cleaned.buffers()[0] is None\n"
+            "assert cleaned.to_pylist() == ['a', 'b']\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Child process aborted/failed (rc={proc.returncode}): {proc.stderr}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

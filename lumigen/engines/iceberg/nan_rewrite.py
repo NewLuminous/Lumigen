@@ -7,7 +7,9 @@ from pyiceberg.types import (
     DoubleType,
     FloatType,
     IntegerType,
+    ListType,
     LongType,
+    MapType,
     StructType,
 )
 
@@ -91,36 +93,63 @@ _LAG_LEAD_EXPRS = tuple(
 OrderedColInfo = t.Tuple[t.Optional[str], str, t.Set[str], t.Set[str], t.Set[str]]
 
 
+def _collect_iceberg_type_paths(
+    field_type: t.Any,
+    fpath: str,
+    float_paths: t.Set[str],
+    non_num_paths: t.Set[str],
+    all_paths: t.Set[str],
+) -> None:
+    all_paths.add(fpath)
+    if isinstance(field_type, (FloatType, DoubleType)):
+        float_paths.add(fpath)
+    elif isinstance(field_type, StructType):
+        non_num_paths.add(fpath)
+        for sf in field_type.fields:
+            _collect_iceberg_type_paths(
+                sf.field_type, f"{fpath}.{sf.name.lower()}", float_paths, non_num_paths, all_paths
+            )
+    elif isinstance(field_type, ListType):
+        non_num_paths.add(fpath)
+        _collect_iceberg_type_paths(
+            field_type.element_type, f"{fpath}.[]", float_paths, non_num_paths, all_paths
+        )
+    elif isinstance(field_type, MapType):
+        non_num_paths.add(fpath)
+        _collect_iceberg_type_paths(
+            field_type.value_type, f"{fpath}.[]", float_paths, non_num_paths, all_paths
+        )
+    elif not isinstance(field_type, (IntegerType, LongType, DecimalType)):
+        non_num_paths.add(fpath)
+
+
 def collect_float_paths(fields: t.Iterable[t.Any], prefix: str = "") -> t.Set[str]:
     paths: t.Set[str] = set()
+    nn_paths: t.Set[str] = set()
+    all_paths: t.Set[str] = set()
     for f in fields:
         fpath = f"{prefix}.{f.name.lower()}" if prefix else f.name.lower()
-        if isinstance(f.field_type, (FloatType, DoubleType)):
-            paths.add(fpath)
-        elif isinstance(f.field_type, StructType):
-            paths.update(collect_float_paths(f.field_type.fields, fpath))
+        _collect_iceberg_type_paths(f.field_type, fpath, paths, nn_paths, all_paths)
     return paths
 
 
 def collect_non_numeric_paths(fields: t.Iterable[t.Any], prefix: str = "") -> t.Set[str]:
+    f_paths: t.Set[str] = set()
     paths: t.Set[str] = set()
+    all_paths: t.Set[str] = set()
     for f in fields:
         fpath = f"{prefix}.{f.name.lower()}" if prefix else f.name.lower()
-        if isinstance(f.field_type, StructType):
-            paths.add(fpath)
-            paths.update(collect_non_numeric_paths(f.field_type.fields, fpath))
-        elif not isinstance(f.field_type, (IntegerType, LongType, FloatType, DoubleType, DecimalType)):
-            paths.add(fpath)
+        _collect_iceberg_type_paths(f.field_type, fpath, f_paths, paths, all_paths)
     return paths
 
 
 def collect_all_paths(fields: t.Iterable[t.Any], prefix: str = "") -> t.Set[str]:
+    f_paths: t.Set[str] = set()
+    nn_paths: t.Set[str] = set()
     paths: t.Set[str] = set()
     for f in fields:
         fpath = f"{prefix}.{f.name.lower()}" if prefix else f.name.lower()
-        paths.add(fpath)
-        if isinstance(f.field_type, StructType):
-            paths.update(collect_all_paths(f.field_type.fields, fpath))
+        _collect_iceberg_type_paths(f.field_type, fpath, f_paths, nn_paths, paths)
     return paths
 
 
@@ -128,22 +157,51 @@ def collect_ordered_cols(fields: t.Iterable[t.Any]) -> t.List[OrderedColInfo]:
     ordered: t.List[OrderedColInfo] = []
     for f in fields:
         cname = f.name.lower()
+        sub_f: t.Set[str] = set()
+        sub_nn: t.Set[str] = set()
+        sub_a: t.Set[str] = set()
         if isinstance(f.field_type, (FloatType, DoubleType)):
             kind = "float"
-            sub_f, sub_nn, sub_a = set(), set(), set()
         elif isinstance(f.field_type, (IntegerType, LongType, DecimalType)):
             kind = "numeric"
-            sub_f, sub_nn, sub_a = set(), set(), set()
         elif isinstance(f.field_type, StructType):
             kind = "other"
-            sub_f = collect_float_paths(f.field_type.fields)
-            sub_nn = collect_non_numeric_paths(f.field_type.fields)
-            sub_a = collect_all_paths(f.field_type.fields)
+            for sf in f.field_type.fields:
+                _collect_iceberg_type_paths(sf.field_type, sf.name.lower(), sub_f, sub_nn, sub_a)
+        elif isinstance(f.field_type, ListType):
+            kind = "other"
+            _collect_iceberg_type_paths(f.field_type.element_type, "[]", sub_f, sub_nn, sub_a)
+        elif isinstance(f.field_type, MapType):
+            kind = "other"
+            _collect_iceberg_type_paths(f.field_type.value_type, "[]", sub_f, sub_nn, sub_a)
         else:
             kind = "other"
-            sub_f, sub_nn, sub_a = set(), set(), set()
         ordered.append((cname, kind, sub_f, sub_nn, sub_a))
     return ordered
+
+
+def _collect_arrow_type_paths(
+    dtype: pa.DataType,
+    fpath: str,
+    float_paths: t.Set[str],
+    non_num_paths: t.Set[str],
+    all_paths: t.Set[str],
+) -> None:
+    all_paths.add(fpath)
+    if pa.types.is_floating(dtype):
+        float_paths.add(fpath)
+    elif pa.types.is_struct(dtype):
+        non_num_paths.add(fpath)
+        for sf in dtype:
+            _collect_arrow_type_paths(sf.type, f"{fpath}.{sf.name.lower()}", float_paths, non_num_paths, all_paths)
+    elif pa.types.is_list(dtype) or pa.types.is_large_list(dtype) or pa.types.is_fixed_size_list(dtype):
+        non_num_paths.add(fpath)
+        _collect_arrow_type_paths(dtype.value_type, f"{fpath}.[]", float_paths, non_num_paths, all_paths)
+    elif pa.types.is_map(dtype):
+        non_num_paths.add(fpath)
+        _collect_arrow_type_paths(dtype.item_type, f"{fpath}.[]", float_paths, non_num_paths, all_paths)
+    elif not (pa.types.is_integer(dtype) or pa.types.is_decimal(dtype)):
+        non_num_paths.add(fpath)
 
 
 def collect_arrow_paths(fields: t.Iterable[pa.Field], prefix: str = "") -> t.Tuple[t.Set[str], t.Set[str], t.Set[str]]:
@@ -152,17 +210,7 @@ def collect_arrow_paths(fields: t.Iterable[pa.Field], prefix: str = "") -> t.Tup
     all_paths: t.Set[str] = set()
     for f in fields:
         fpath = f"{prefix}.{f.name.lower()}" if prefix else f.name.lower()
-        all_paths.add(fpath)
-        if pa.types.is_floating(f.type):
-            float_paths.add(fpath)
-        elif pa.types.is_struct(f.type):
-            non_num_paths.add(fpath)
-            sub_f, sub_nn, sub_a = collect_arrow_paths(f.type, fpath)
-            float_paths.update(sub_f)
-            non_num_paths.update(sub_nn)
-            all_paths.update(sub_a)
-        elif not (pa.types.is_integer(f.type) or pa.types.is_decimal(f.type)):
-            non_num_paths.add(fpath)
+        _collect_arrow_type_paths(f.type, fpath, float_paths, non_num_paths, all_paths)
     return float_paths, non_num_paths, all_paths
 
 
@@ -261,6 +309,13 @@ def _ancestor_depth(node: exp.Expression) -> int:
 
 def _extract_col_parts(node: exp.Expression) -> t.Optional[t.List[str]]:
     node = IcebergSQLParser.unwrap_parens(node)
+    if isinstance(node, exp.Bracket):
+        prefix = _extract_col_parts(node.this)
+        if prefix is None:
+            return None
+        if any(isinstance(e, exp.Slice) for e in (node.expressions or ())):
+            return prefix
+        return [*prefix, "[]"]
     if isinstance(node, exp.Dot):
         prefix = _extract_col_parts(node.this)
         rhs = node.expression
@@ -275,6 +330,18 @@ def _extract_col_parts(node: exp.Expression) -> t.Optional[t.List[str]]:
         ]
         return parts or None
     return None
+
+
+def _is_in_join_on(node: t.Optional[exp.Expression], join: exp.Join) -> bool:
+    on_exp = join.args.get("on")
+    if node is None or on_exp is None:
+        return False
+    curr: t.Optional[exp.Expression] = node
+    while curr is not None and curr is not join:
+        if curr is on_exp:
+            return True
+        curr = curr.parent
+    return False
 
 
 def _candidate_rel_paths(
@@ -391,7 +458,8 @@ class _FloatNaNRewriter:
             for c in self.parsed_ast.find_all(exp.Cast, exp.TryCast)
         )
         has_sci_float_lit = any(_is_scientific_float_literal(lit) for lit in self.parsed_ast.find_all(exp.Literal))
-        if not self.tid_floats and not self.alias_floats and not has_float_cast and not has_sci_float_lit:
+        has_div = self.parsed_ast.find(exp.Div) is not None
+        if not self.tid_floats and not self.alias_floats and not has_float_cast and not has_sci_float_lit and not has_div:
             return
 
         self._resolve_query_node(self.parsed_ast)
@@ -402,6 +470,7 @@ class _FloatNaNRewriter:
         self,
         sel: exp.Select,
         rel_alias_lower: t.Optional[str],
+        ref_node: t.Optional[exp.Expression] = None,
     ) -> t.List[
         t.Tuple[
             t.Optional[exp.Table],
@@ -414,7 +483,17 @@ class _FloatNaNRewriter:
     ]:
         from_exp = sel.args.get("from_") or sel.args.get("from")
         sources: t.List[exp.Expression] = [from_exp.this] if isinstance(from_exp, exp.From) else []
-        sources.extend(j.this for j in (sel.args.get("joins") or []))
+        for j in (sel.args.get("joins") or []):
+            j_kind = (j.kind or "").upper()
+            j_side = (j.side or "").upper()
+            if j_kind in ("ANTI", "SEMI"):
+                if _is_in_join_on(ref_node, j):
+                    sources.append(j.this)
+                    break
+                if j_side == "RIGHT":
+                    sources = [j.this]
+            else:
+                sources.append(j.this)
         matched = []
         for src in sources:
             src_alias_l = src.alias_or_name.lower() if src.alias_or_name else None
@@ -495,9 +574,17 @@ class _FloatNaNRewriter:
         parts = _extract_col_parts(node)
         if not parts:
             return "other"
-        parts_lower = [p.lower() for p in parts]
+        return self._col_kind_for_parts([p.lower() for p in parts], node, start_scope)
+
+    def _col_kind_for_parts(
+        self,
+        parts_lower: t.List[str],
+        node: t.Optional[exp.Expression],
+        start_scope: t.Optional[exp.Expression],
+    ) -> str:
         if (
             len(parts_lower) == 1
+            and node is not None
             and isinstance(start_scope, exp.Select)
             and self._is_having_select_alias_ref(node, start_scope, parts_lower[0])
         ):
@@ -510,17 +597,33 @@ class _FloatNaNRewriter:
         if len(parts_lower) == 1 and isinstance(node, exp.Column) and self.extractor is not None:
             tbl = self.extractor.get_table_for_column(node)
             if tbl is not None and (id(tbl) in self.tid_floats or id(tbl) in self.tid_all or id(tbl) in self.tid_non_num):
-                if parts_lower[0] in self.tid_floats.get(id(tbl), ()):
-                    return "float"
-                if parts_lower[0] in self.tid_non_num.get(id(tbl), ()):
-                    return "other"
-                return "numeric"
+                tbl_visible = True
+                tbl_scope = tbl.find_ancestor(exp.Select)
+                if tbl_scope is not None:
+                    has_anti_semi = any(
+                        (j.kind or "").upper() in ("ANTI", "SEMI")
+                        for j in (tbl_scope.args.get("joins") or ())
+                    )
+                    if has_anti_semi:
+                        visible_ids = {
+                            id(tbl_node)
+                            for tbl_node, _, _, _, _, _ in self._direct_relation_sources(tbl_scope, None, ref_node=node)
+                            if tbl_node is not None
+                        }
+                        if id(tbl) not in visible_ids:
+                            tbl_visible = False
+                if tbl_visible:
+                    if parts_lower[0] in self.tid_floats.get(id(tbl), ()):
+                        return "float"
+                    if parts_lower[0] in self.tid_non_num.get(id(tbl), ()):
+                        return "other"
+                    return "numeric"
 
         curr = start_scope
         while True:
             sc_id = id(curr) if curr else "root"
             if isinstance(curr, exp.Select):
-                rel_sources = self._direct_relation_sources(curr, None)
+                rel_sources = self._direct_relation_sources(curr, None, ref_node=node)
                 # Prioritize explicit relation-qualified matches over unprefixed struct fields
                 if len(parts_lower) >= 2:
                     qual_float = False
@@ -642,7 +745,7 @@ class _FloatNaNRewriter:
         curr = start_scope
         while True:
             if isinstance(curr, exp.Select):
-                rel_sources = self._direct_relation_sources(curr, None)
+                rel_sources = self._direct_relation_sources(curr, None, ref_node=node)
                 matched_qual = False
                 if len(parts_lower) >= 2:
                     for tbl_node, rel_alias, fset, nnset, aset, _ in rel_sources:
@@ -709,6 +812,32 @@ class _FloatNaNRewriter:
             lit = IcebergSQLParser.unwrap_parens(unwrapped.this)
             return "other" if lit.is_string else "numeric"
         if isinstance(unwrapped, (exp.Column, exp.Dot)):
+            sc = start_scope if start_scope is not None else unwrapped.find_ancestor(*_SCOPE_TYPES)
+            return self._col_kind_in_scope(unwrapped, sc)
+        if isinstance(unwrapped, exp.Bracket):
+            if any(isinstance(e, exp.Slice) for e in (unwrapped.expressions or ())):
+                return "other"
+            base_u = IcebergSQLParser.unwrap_parens(unwrapped.this)
+            if isinstance(base_u, exp.Array):
+                if not base_u.expressions:
+                    return "null"
+                kinds = [self._expr_type_kind(e, start_scope) for e in base_u.expressions]
+                res = kinds[0]
+                for ek in kinds[1:]:
+                    res = _merge_kinds(res, ek)
+                return res
+            if isinstance(base_u, (exp.VarMap, exp.Map)):
+                vals = base_u.args.get("values")
+                val_exprs = vals.expressions if isinstance(vals, exp.Array) else (vals if isinstance(vals, list) else None)
+                if val_exprs is not None:
+                    if not val_exprs:
+                        return "null"
+                    kinds = [self._expr_type_kind(e, start_scope) for e in val_exprs]
+                    res = kinds[0]
+                    for ek in kinds[1:]:
+                        res = _merge_kinds(res, ek)
+                    return res
+                return "other"
             sc = start_scope if start_scope is not None else unwrapped.find_ancestor(*_SCOPE_TYPES)
             return self._col_kind_in_scope(unwrapped, sc)
         if isinstance(unwrapped, (exp.Subquery, exp.Select, exp.SetOperation, exp.Values)):
@@ -791,7 +920,13 @@ class _FloatNaNRewriter:
             for ek in kinds[1:]:
                 res = _merge_kinds(res, ek)
             return res
-        if isinstance(unwrapped, (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod)):
+        if isinstance(unwrapped, exp.Div):
+            lk = self._expr_type_kind(unwrapped.left, start_scope)
+            rk = self._expr_type_kind(unwrapped.right, start_scope)
+            if lk in ("float", "numeric", "null") and rk in ("float", "numeric", "null"):
+                return "float"
+            return "other"
+        if isinstance(unwrapped, (exp.Add, exp.Sub, exp.Mul, exp.Mod)):
             if self._is_float_expr(unwrapped.left, start_scope) or self._is_float_expr(unwrapped.right, start_scope):
                 return "float"
             return "numeric"
@@ -874,7 +1009,8 @@ class _FloatNaNRewriter:
         self.subquery_non_num_cols[id(node)] = out_nn
         self.subquery_all_cols[id(node)] = out_all
         self.subquery_pos_cols[id(node)] = out_pos
-        if node.alias:
+        in_anti_semi = isinstance(node.parent, exp.Join) and (node.parent.kind or "").upper() in ("ANTI", "SEMI")
+        if node.alias and not in_anti_semi:
             sc = node.find_ancestor(*_SCOPE_TYPES)
             sc_id = id(sc) if sc else "root"
             self.subq_by_scope.setdefault(sc_id, {})[node.alias.lower()] = out_set
@@ -939,7 +1075,7 @@ class _FloatNaNRewriter:
         for proj in node.expressions:
             if isinstance(proj, exp.Star) or (isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star)):
                 rel_l = proj.table.lower() if isinstance(proj, exp.Column) and proj.table else None
-                direct = self._direct_relation_sources(node, rel_l)
+                direct = self._direct_relation_sources(node, rel_l, ref_node=proj)
                 for _, _, fset, nnset, aset, src_pos in direct:
                     out_set.update(fset)
                     out_nn.update(nnset)
@@ -1088,12 +1224,15 @@ class _FloatNaNRewriter:
         if isinstance(rhs_inner, (exp.Select, exp.SetOperation, exp.Values)):
             rhs_is_float = self._is_float_expr(rhs_inner, cmp_scope)
         else:
-            rhs_elems = getattr(rhs_inner, "expressions", None)
-            rhs_is_float = (
-                any(self._is_float_expr(e, cmp_scope) for e in rhs_elems)
-                if rhs_elems
-                else self._is_float_expr(rhs_inner, cmp_scope)
-            )
+            rhs_u = IcebergSQLParser.unwrap_parens(rhs_inner)
+            if isinstance(rhs_u, exp.Array):
+                rhs_is_float = any(self._is_float_expr(e, cmp_scope) for e in rhs_u.expressions)
+            elif (rhs_parts := _extract_col_parts(rhs_u)) is not None:
+                rhs_is_float = (
+                    self._col_kind_for_parts([*(p.lower() for p in rhs_parts), "[]"], rhs_u, cmp_scope) == "float"
+                )
+            else:
+                rhs_is_float = self._is_float_expr(rhs_inner, cmp_scope)
         if not lhs_is_float and not rhs_is_float:
             return False
 

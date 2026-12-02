@@ -450,7 +450,7 @@ class WAPTransactionManager:
                 ow.append_data_file(new_file)
 
     @staticmethod
-    def _apply_pending_props_in_tx(
+    def apply_pending_props_in_tx(
         tx: t.Any,
         iceberg_tbl: PyIcebergTable,
         props_to_set: t.Optional[t.Dict[str, str]],
@@ -479,7 +479,7 @@ class WAPTransactionManager:
         branch_kwarg = {"branch": branch} if branch is not None else {}
 
         with iceberg_tbl.transaction() as tx:
-            self._apply_pending_props_in_tx(tx, iceberg_tbl, props_to_set, props_to_remove)
+            self.apply_pending_props_in_tx(tx, iceberg_tbl, props_to_set, props_to_remove)
             for op in coalesced_ops:
                 if op.action == DMLOperation.APPEND and op.data is not None:
                     tx.append(op.data, **branch_kwarg)
@@ -557,7 +557,7 @@ class WAPTransactionManager:
         if not state.wap_branch_created:
             post_snap = iceberg_tbl.current_snapshot()
             state.last_flushed_main_snapshot_id = post_snap.snapshot_id if post_snap is not None else None
-            if is_first_empty_flush:
+            if is_first_empty_flush and post_snap is not None:
                 state.flushed_to_main = True
         state.clear_queue()
         return True
@@ -690,7 +690,7 @@ class WAPTransactionManager:
                         needs_refresh = refresh and (table_name not in flushed_in_phase1)
                         iceberg_tbl = self._load_table(table_name, needs_refresh)
                     with iceberg_tbl.transaction() as tx:
-                        self._apply_pending_props_in_tx(
+                        self.apply_pending_props_in_tx(
                             tx, iceberg_tbl, state.pending_props_to_set, state.pending_props_to_remove
                         )
                     state.pending_props_to_set.clear()

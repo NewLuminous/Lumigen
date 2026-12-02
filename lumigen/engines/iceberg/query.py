@@ -49,6 +49,89 @@ _COMPACT_TYPES = (
     UUIDType,
 )
 
+_NON_AGG_WINDOW_EXPRS = tuple(
+    cls
+    for cls in (
+        getattr(exp, "RowNumber", None),
+        getattr(exp, "Rank", None),
+        getattr(exp, "DenseRank", None),
+        getattr(exp, "Ntile", None),
+        getattr(exp, "Lag", None),
+        getattr(exp, "Lead", None),
+        getattr(exp, "FirstValue", None),
+        getattr(exp, "LastValue", None),
+        getattr(exp, "NthValue", None),
+        getattr(exp, "PercentRank", None),
+        getattr(exp, "CumeDist", None),
+    )
+    if cls is not None
+)
+
+_NON_AGG_WINDOW_NAMES = frozenset({
+    "ROW_NUMBER",
+    "RANK",
+    "DENSE_RANK",
+    "NTILE",
+    "LAG",
+    "LEAD",
+    "FIRST_VALUE",
+    "LAST_VALUE",
+    "NTH_VALUE",
+    "PERCENT_RANK",
+    "CUME_DIST",
+})
+
+
+def strip_catalog_prefix(
+    catalog: Catalog,
+    identifier: str,
+    *,
+    lowercase: bool = False,
+    is_namespace: bool = False,
+) -> str:
+    """Strips redundant leading catalog name when it is not a real multi-part namespace."""
+    if "." not in identifier:
+        return identifier
+    parts = identifier.split(".")
+    if is_namespace:
+        if len(parts) < 2:
+            return identifier
+    elif len(parts) <= 2:
+        return identifier
+    cat_name = getattr(catalog, "name", None)
+    if not cat_name:
+        return identifier
+    matches = (
+        parts[0].lower() == cat_name.lower()
+        if lowercase
+        else parts[0] == cat_name
+    )
+    if not matches:
+        return identifier
+    ns_tuple = tuple(parts) if is_namespace else tuple(parts[:-1])
+    is_real_namespace = False
+    try:
+        is_real_namespace = catalog.namespace_exists(ns_tuple)
+    except Exception:
+        pass
+    return ".".join(parts[1:]) if not is_real_namespace else identifier
+
+
+def iter_case_fallback_ids(identifier: str, lowercase_identifiers: bool) -> t.Iterator[str]:
+    """Yields exact identifier, then preserved-namespace lower-leaf, then full lowercase when case-sensitive."""
+    yield identifier
+    if not lowercase_identifiers:
+        seen = {identifier}
+        if "." in identifier:
+            ns, leaf = identifier.rsplit(".", 1)
+            leaf_low = f"{ns}.{leaf.lower()}"
+            if leaf_low not in seen:
+                seen.add(leaf_low)
+                yield leaf_low
+        full_low = identifier.lower()
+        if full_low not in seen:
+            yield full_low
+
 
 class DuckDBQueryEngine:
     """Bridges PyIceberg tables/views/uncommitted WAP writes into an embedded DuckDB session."""
@@ -165,29 +248,14 @@ class DuckDBQueryEngine:
     def evict_view_cache(self, identifier: str) -> None:
         self._evict_cache_entries(self._view_cache, identifier)
 
-    def strip_catalog_prefix(self, identifier: str) -> str:
+    def strip_catalog_prefix(self, identifier: str, *, is_namespace: bool = False) -> str:
         """Strips redundant leading catalog name when it is not a real multi-part namespace."""
-        if "." not in identifier:
-            return identifier
-        parts = identifier.split(".")
-        if len(parts) <= 2:
-            return identifier
-        cat_name = getattr(self._catalog, "name", None)
-        if not cat_name:
-            return identifier
-        matches = (
-            parts[0].lower() == cat_name.lower()
-            if self._lowercase_identifiers
-            else parts[0] == cat_name
+        return strip_catalog_prefix(
+            self._catalog,
+            identifier,
+            lowercase=self._lowercase_identifiers,
+            is_namespace=is_namespace,
         )
-        if not matches:
-            return identifier
-        is_real_namespace = False
-        try:
-            is_real_namespace = self._catalog.namespace_exists(tuple(parts[:-1]))
-        except Exception:
-            pass
-        return ".".join(parts[1:]) if not is_real_namespace else identifier
 
     def load_table(self, identifier: str, refresh: bool = False) -> PyIcebergTable:
         if identifier in self._table_cache:
@@ -237,21 +305,22 @@ class DuckDBQueryEngine:
 
         try:
             tbl = self._catalog.load_table(resolved_id)
-        except NoSuchTableError:
-            if not self._lowercase_identifiers and resolved_id != resolved_id.lower():
-                low_id = resolved_id.lower()
-                if low_id in self._table_cache:
-                    tbl = self._table_cache[low_id]
-                    tbl = tbl.refresh() if refresh else tbl
-                else:
-                    try:
-                        tbl = self._catalog.load_table(low_id)
-                    except NoSuchTableError:
-                        self._missing_tables.add(miss_key)
-                        raise
-            else:
+        except NoSuchTableError as first_err:
+            fallback_cands = list(iter_case_fallback_ids(resolved_id, self._lowercase_identifiers))[1:]
+            tbl = None
+            for cand_id in fallback_cands:
+                if cand_id in self._table_cache:
+                    cached = self._table_cache[cand_id]
+                    tbl = cached.refresh() if refresh else cached
+                    break
+                try:
+                    tbl = self._catalog.load_table(cand_id)
+                    break
+                except NoSuchTableError:
+                    continue
+            if tbl is None:
                 self._missing_tables.add(miss_key)
-                raise
+                raise first_err
 
         canonical_id = self.canonical_table_id(tbl)
         self._missing_tables.discard(miss_key)
@@ -274,15 +343,12 @@ class DuckDBQueryEngine:
 
         def _iter_candidates() -> t.Iterator[str]:
             if "." in lookup_id:
-                yield lookup_id
-                if not self._lowercase_identifiers and lookup_id != lookup_id.lower():
-                    yield lookup_id.lower()
+                yield from iter_case_fallback_ids(lookup_id, self._lowercase_identifiers)
                 return
             if self.default_namespace:
-                candidate = f"{self.default_namespace}.{lookup_id}"
-                yield candidate
-                if not self._lowercase_identifiers and candidate != candidate.lower():
-                    yield candidate.lower()
+                yield from iter_case_fallback_ids(
+                    f"{self.default_namespace}.{lookup_id}", self._lowercase_identifiers
+                )
                 return
             candidates = [lookup_id]
             if not self._lowercase_identifiers and lookup_id != lookup_id.lower():
@@ -866,6 +932,66 @@ class DuckDBQueryEngine:
 
     rewrite_float_nan_comparisons = staticmethod(rewrite_float_nan_comparisons)
 
+    @staticmethod
+    def _should_materialize_window(win: exp.Window, win_scope: exp.Expression) -> bool:
+        """Returns True when DuckDB's window_self_join optimizer re-scans inputs (partitioned unordered aggregates)."""
+        if win.args.get("over") is None:
+            return False
+        fn = win.this.this if isinstance(win.this, exp.Filter) else win.this
+        if isinstance(fn, _NON_AGG_WINDOW_EXPRS):
+            return False
+        if isinstance(fn, exp.Anonymous) and (fn.name or "").upper() in _NON_AGG_WINDOW_NAMES:
+            return False
+        has_partition_by = bool(win.args.get("partition_by"))
+        has_order = bool(win.args.get("order"))
+        win_alias = win.args.get("alias")
+        if win_alias is not None and isinstance(win_scope, exp.Select):
+            named_wins = {
+                w.this.name.lower(): w
+                for w in (win_scope.args.get("windows") or ())
+                if isinstance(w, exp.Window) and isinstance(w.this, exp.Identifier) and w.this.name
+            }
+            visited: t.Set[str] = set()
+            curr_name: t.Optional[str] = (
+                win_alias.name.lower() if isinstance(win_alias, exp.Expression) else str(win_alias).lower()
+            )
+            while curr_name and curr_name not in visited:
+                visited.add(curr_name)
+                spec = named_wins.get(curr_name)
+                if spec is None:
+                    break
+                if spec.args.get("partition_by"):
+                    has_partition_by = True
+                if spec.args.get("order"):
+                    has_order = True
+                next_alias = spec.args.get("alias")
+                curr_name = (
+                    next_alias.name.lower()
+                    if isinstance(next_alias, exp.Expression) and next_alias.name
+                    else (str(next_alias).lower() if next_alias else None)
+                )
+        return has_partition_by and not has_order
+
+    @staticmethod
+    def _window_input_roots(win_scope: exp.Expression) -> t.List[exp.Expression]:
+        roots: t.List[exp.Expression] = []
+        from_exp = win_scope.args.get("from_") or win_scope.args.get("from")
+        if isinstance(from_exp, exp.Expression):
+            roots.append(from_exp)
+        for j in (win_scope.args.get("joins") or ()):
+            if isinstance(j, exp.Expression):
+                roots.append(j)
+        if isinstance(win_scope, (exp.Update, exp.Delete)):
+            if isinstance(win_scope.this, exp.Expression):
+                roots.append(win_scope.this)
+            for key in ("tables", "using"):
+                val = win_scope.args.get(key)
+                if isinstance(val, list):
+                    roots.extend(v for v in val if isinstance(v, exp.Expression))
+                elif isinstance(val, exp.Expression):
+                    roots.append(val)
+        return roots
+
     def register_tables_for_ast(
         self,
         parsed_ast: exp.Expression,
@@ -911,14 +1037,15 @@ class DuckDBQueryEngine:
 
             for win in parsed_ast.find_all(exp.Window):
                 win_scope = win.find_ancestor(exp.Select, exp.Update, exp.Delete)
-                if win_scope is None:
+                if win_scope is None or not self._should_materialize_window(win, win_scope):
                     continue
-                for inner_tbl in win_scope.find_all(exp.Table):
-                    resolved_cte = _resolve_cte_node(inner_tbl)
-                    if resolved_cte is not None:
-                        to_mat_cids.add(id(resolved_cte))
-                    elif inner_tbl.name:
-                        materialize_table_ids.add(id(inner_tbl))
+                for input_root in self._window_input_roots(win_scope):
+                    for inner_tbl in input_root.find_all(exp.Table):
+                        resolved_cte = _resolve_cte_node(inner_tbl)
+                        if resolved_cte is not None:
+                            to_mat_cids.add(id(resolved_cte))
+                        elif inner_tbl.name:
+                            materialize_table_ids.add(id(inner_tbl))
 
             # Scalar/quantified subqueries inside comparisons may be duplicated by NaN rewrite CASE expressions
             for cmp_or_bet in parsed_ast.find_all(exp.LT, exp.LTE, exp.GT, exp.GTE, exp.Between):

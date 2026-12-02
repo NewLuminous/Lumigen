@@ -607,6 +607,18 @@ class TestIcebergSQLParser(unittest.TestCase):
                 ast = parse_one(sql, dialect=Iceberg)
                 self.assertEqual(IcebergSQLParser.extract_pushable_limit(ast, 1), expected)
 
+    def test_parse_create_table_preserves_nested_struct_path_for_identity_partition_column(self):
+        create_ast = parse_one(
+            "CREATE TABLE db.t (id INT, region STRING, s STRUCT<region: STRING>) PARTITIONED BY (region)",
+            dialect=Iceberg,
+        )
+        part_prop = create_ast.args["properties"].find(exp.PartitionedByProperty)
+        part_prop.this.set("expressions", [exp.column("region", table="s")])
+
+        meta = IcebergSQLParser.parse_create_table(create_ast, Iceberg)
+        pf = meta.partition_spec.fields[0]
+        self.assertEqual(meta.schema.find_column_name(pf.source_id), "s.region")
+
 
 if __name__ == "__main__":
     unittest.main()

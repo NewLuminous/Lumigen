@@ -788,6 +788,103 @@ class TestDuckDBQueryEngine(IcebergTestCase):
         self.cursor.execute("SELECT fb, vb FROM db.v_bin_cast")
         self.assertEqual(self.cursor.fetchall(), [(b"\x03\x04", b"\xcc\xdd")])
 
+    def test_nan_rewrite_does_not_leak_float_col_from_anti_or_semi_join(self):
+        self.cursor.execute("CREATE TABLE db.aj_str (id INT, x STRING)")
+        self.cursor.execute("INSERT INTO db.aj_str VALUES (1, 'hello'), (2, 'world')")
+        self.cursor.execute("CREATE TABLE db.aj_flt (id INT, x DOUBLE)")
+        self.cursor.execute("INSERT INTO db.aj_flt VALUES (1, 1.5)")
+
+        with self.subTest("anti_join"):
+            self.cursor.execute(
+                "SELECT id FROM db.aj_str ANTI JOIN db.aj_flt ON aj_str.id = aj_flt.id WHERE x > 'a'"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+        with self.subTest("semi_join"):
+            self.cursor.execute(
+                "SELECT id FROM db.aj_str SEMI JOIN db.aj_flt ON aj_str.id = aj_flt.id WHERE x > 'a'"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+    def test_nan_rewrite_handles_array_map_float_elements_any_array_and_int_division(self):
+        with self.subTest("array_double_index"):
+            self.cursor.execute("CREATE TABLE db.arr_nan (id INT, arr ARRAY<DOUBLE>)")
+            self.cursor.execute(
+                "INSERT INTO db.arr_nan VALUES (1, ARRAY(CAST('NaN' AS DOUBLE))), (2, ARRAY(2.0))"
+            )
+            self.cursor.execute("SELECT id FROM db.arr_nan WHERE arr[0] > 0.0 ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+        with self.subTest("map_double_lookup"):
+            self.cursor.execute("CREATE TABLE db.map_nan (id INT, m MAP<STRING, DOUBLE>)")
+            self.cursor.execute(
+                "INSERT INTO db.map_nan VALUES (1, MAP('k', CAST('NaN' AS DOUBLE))), (2, MAP('k', 2.0))"
+            )
+            self.cursor.execute("SELECT id FROM db.map_nan WHERE m['k'] > 0.0 ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+        with self.subTest("quantified_any_on_float_array"):
+            self.cursor.execute("CREATE TABLE db.any_arr_nan (id INT, f DOUBLE, arr ARRAY<DOUBLE>)")
+            self.cursor.execute(
+                "INSERT INTO db.any_arr_nan VALUES (1, 1.0, ARRAY(CAST('NaN' AS DOUBLE))), (2, 1.0, ARRAY(2.0))"
+            )
+            self.cursor.execute("SELECT id FROM db.any_arr_nan WHERE f < ANY (arr) ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(2,)])
+            self.cursor.execute("SELECT id FROM db.any_arr_nan WHERE 1 < ANY (arr) ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+        with self.subTest("integer_division_producing_nan"):
+            self.cursor.execute("CREATE TABLE db.div_nan (id INT, a INT, b INT)")
+            self.cursor.execute("INSERT INTO db.div_nan VALUES (1, 0, 0), (2, 10, 2), (3, 1, 2)")
+            self.cursor.execute("SELECT id FROM db.div_nan WHERE a / b > 1.0 ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+    def test_window_stream_materialization_narrowed_to_partitioned_unordered_aggregates(self):
+        self.cursor.execute("CREATE TABLE db.win_n (id INT, grp STRING, v DOUBLE)")
+        self.cursor.execute(
+            "INSERT INTO db.win_n VALUES (1, 'a', 10.0), (2, 'a', 20.0), (3, 'b', 30.0), (4, 'b', 40.0)"
+        )
+        self.cursor.execute("CREATE TABLE db.win_aux (k INT)")
+        self.cursor.execute("INSERT INTO db.win_aux VALUES (5)")
+
+        calls = []
+        orig_reg = self.cursor._query.register_single_table
+
+        def _spy_reg(*args, **kwargs):
+            origin = kwargs.get("origin_table") if "origin_table" in kwargs else args[0]
+            mat = kwargs.get("materialize", False)
+            calls.append((origin, mat))
+            return orig_reg(*args, **kwargs)
+
+        with patch.object(self.cursor._query, "register_single_table", side_effect=_spy_reg):
+            calls.clear()
+            self.cursor.execute("SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM db.win_n ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, 1), (2, 2), (3, 3), (4, 4)])
+            self.assertEqual(calls, [("db.win_n", False)])
+
+            calls.clear()
+            self.cursor.execute("SELECT id, SUM(v) OVER (ORDER BY id) FROM db.win_n ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, 10.0), (2, 30.0), (3, 60.0), (4, 100.0)])
+            self.assertEqual(calls, [("db.win_n", False)])
+
+            calls.clear()
+            self.cursor.execute("SELECT id, SUM(v) OVER () FROM db.win_n ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, 100.0), (2, 100.0), (3, 100.0), (4, 100.0)])
+            self.assertEqual(calls, [("db.win_n", False)])
+
+            calls.clear()
+            self.cursor.execute(
+                "SELECT t1.id, SUM(t1.v) OVER (PARTITION BY t1.grp), (SELECT MAX(k) FROM db.win_aux) "
+                "FROM db.win_n t1 ORDER BY t1.id"
+            )
+            self.assertEqual(
+                self.cursor.fetchall(),
+                [(1, 30.0, 5), (2, 30.0, 5), (3, 70.0, 5), (4, 70.0, 5)],
+            )
+            mat_by_tbl = dict(calls)
+            self.assertTrue(mat_by_tbl["db.win_n"])
+            self.assertFalse(mat_by_tbl["db.win_aux"])
+
 
 if __name__ == "__main__":
     unittest.main()

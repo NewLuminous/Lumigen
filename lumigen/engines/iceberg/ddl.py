@@ -1,4 +1,5 @@
 from __future__ import annotations
+import contextlib
 from dataclasses import dataclass, field
 import logging
 import typing as t
@@ -127,9 +128,16 @@ def _table_metadata_matches(existing_tbl: PyIcebergTable, create_meta: CreateTab
 
 
 def _compute_property_diff(
-    existing_tbl: PyIcebergTable, create_meta: CreateTableMetadata
+    existing_tbl: PyIcebergTable,
+    create_meta: CreateTableMetadata,
+    pending_props_to_set: t.Optional[t.Dict[str, str]] = None,
+    pending_props_to_remove: t.Optional[t.Iterable[str]] = None,
 ) -> t.Tuple[t.Dict[str, str], t.List[str]]:
     existing_props = {str(k): str(v) for k, v in existing_tbl.properties.items()}
+    for k in (pending_props_to_remove or ()):
+        existing_props.pop(str(k), None)
+    for k, v in (pending_props_to_set or {}).items():
+        existing_props[str(k)] = str(v)
     requested_props = {str(k): str(v) for k, v in (create_meta.properties or {}).items()}
     existing_props.pop("format-version", None)
     requested_props.pop("format-version", None)
@@ -242,60 +250,90 @@ def _filter_conditional_alter_actions(
 
 def _split_alter_action_batches(actions: t.List[t.Any]) -> t.List[t.List[t.Any]]:
     """Splits ALTER schema actions into sequential `update_schema` commits when paths depend on prior edits."""
+    units: t.List[t.List[t.Any]] = []
+    idx = 0
+    while idx < len(actions):
+        action = actions[idx]
+        if isinstance(action, RenameColumnAction):
+            fp = _norm_col_path(action.from_path)
+            unit = [action]
+            nxt_idx = idx + 1
+            while nxt_idx < len(actions):
+                nxt = actions[nxt_idx]
+                if isinstance(nxt, (UpdateColumnAction, MoveColumnAction)) and _norm_col_path(nxt.path) == fp:
+                    unit.append(nxt)
+                    nxt_idx += 1
+                else:
+                    break
+            units.append(unit)
+            idx = nxt_idx
+        else:
+            units.append([action])
+            idx += 1
+
     action_batches: t.List[t.List[t.Any]] = [[]]
     renamed_targets: t.Set[t.Tuple[str, ...]] = set()
     renamed_sources: t.Set[t.Tuple[str, ...]] = set()
     moved_paths: t.Set[t.Tuple[str, ...]] = set()
     added_paths: t.Set[t.Tuple[str, ...]] = set()
+    updated_paths: t.Set[t.Tuple[str, ...]] = set()
 
-    for action in actions:
+    def _action_needs_split(action: t.Any) -> bool:
         refs = _referenced_norm_paths(action)
-        need_split = bool(
-            renamed_targets
-            and any(_paths_overlap(np, rt) for np in refs for rt in renamed_targets)
-        )
+        if renamed_targets and any(_paths_overlap(np, rt) for np in refs for rt in renamed_targets):
+            return True
         if (
-            not need_split
-            and moved_paths
+            moved_paths
             and isinstance(action, (DeleteColumnAction, RenameColumnAction))
             and any(_paths_overlap(np, mp) for np in refs for mp in moved_paths)
         ):
-            need_split = True
+            return True
         if (
-            not need_split
-            and renamed_sources
+            updated_paths
+            and isinstance(action, DeleteColumnAction)
+            and any(_paths_overlap(np, up) for np in refs for up in updated_paths)
+        ):
+            return True
+        if (
+            renamed_sources
             and isinstance(action, AddColumnAction)
             and any(_paths_overlap(np, rs) for np in refs for rs in renamed_sources)
         ):
-            need_split = True
-        if not need_split and added_paths:
+            return True
+        if added_paths:
             if isinstance(action, (RenameColumnAction, UpdateColumnAction, DeleteColumnAction)) or (
                 isinstance(action, MoveColumnAction) and not action.from_add_column
             ):
                 if any(_paths_overlap(np, ap) for np in refs for ap in added_paths):
-                    need_split = True
+                    return True
             elif isinstance(action, AddColumnAction):
                 if any(np != ap and np[: len(ap)] == ap for np in refs for ap in added_paths):
-                    need_split = True
+                    return True
+        return False
 
-        if need_split:
+    for unit in units:
+        if any(_action_needs_split(action) for action in unit):
             action_batches.append([])
             renamed_targets.clear()
             renamed_sources.clear()
             moved_paths.clear()
             added_paths.clear()
+            updated_paths.clear()
 
-        action_batches[-1].append(action)
-        if isinstance(action, RenameColumnAction):
-            fp = _norm_col_path(action.from_path)
-            renamed_sources.add(fp)
-            renamed_targets.add((*fp[:-1], action.to_name.lower()))
-        elif isinstance(action, AddColumnAction):
-            added_paths.add(_norm_col_path(action.path))
-        elif isinstance(action, MoveColumnAction):
-            moved_paths.add(_norm_col_path(action.path))
-            if action.after_path is not None:
-                moved_paths.add(_norm_col_path(action.after_path))
+        for action in unit:
+            action_batches[-1].append(action)
+            if isinstance(action, RenameColumnAction):
+                fp = _norm_col_path(action.from_path)
+                renamed_sources.add(fp)
+                renamed_targets.add((*fp[:-1], action.to_name.lower()))
+            elif isinstance(action, AddColumnAction):
+                added_paths.add(_norm_col_path(action.path))
+            elif isinstance(action, UpdateColumnAction):
+                updated_paths.add(_norm_col_path(action.path))
+            elif isinstance(action, MoveColumnAction):
+                moved_paths.add(_norm_col_path(action.path))
+                if action.after_path is not None:
+                    moved_paths.add(_norm_col_path(action.after_path))
 
     return action_batches
 
@@ -347,6 +385,41 @@ class DDLExecutor:
                 create_meta.namespace, properties=create_meta.properties
             )
 
+    def _append_reader_chunked(
+        self,
+        target_tbl: PyIcebergTable,
+        reader: pa.RecordBatchReader,
+        prep_batch: t.Callable[[pa.RecordBatch], pa.Table],
+    ) -> int:
+        """Flushes reader batches in flush_threshold_bytes-bounded pa.Table chunks inside one transaction."""
+        threshold = self._txn.flush_threshold_bytes
+        rows_written = 0
+        chunks: t.List[pa.Table] = []
+        chunk_bytes = 0
+        tx: t.Any = None
+
+        with contextlib.ExitStack() as stack:
+            for batch in reader:
+                if batch.num_rows == 0:
+                    continue
+                aligned = prep_batch(batch)
+                if aligned.num_rows == 0:
+                    continue
+                chunks.append(aligned)
+                chunk_bytes += aligned.nbytes
+                rows_written += aligned.num_rows
+                if chunk_bytes >= threshold:
+                    if tx is None:
+                        tx = stack.enter_context(target_tbl.transaction())
+                    tx.append(chunks[0] if len(chunks) == 1 else pa.concat_tables(chunks))
+                    chunks.clear()
+                    chunk_bytes = 0
+            if chunks:
+                if tx is None:
+                    tx = stack.enter_context(target_tbl.transaction())
+                tx.append(chunks[0] if len(chunks) == 1 else pa.concat_tables(chunks))
+        return rows_written
+
     def _populate_table_from_source(
         self,
         target_tbl: PyIcebergTable,
@@ -386,23 +459,16 @@ class DDLExecutor:
                         target_tbl.append(stream_reader)
                     rows_written = rows_counter[0]
                 else:
-                    chunks: t.List[pa.Table] = []
-                    for batch in reader:
-                        if batch.num_rows == 0:
-                            continue
-                        aligned = align_arrow_table_to_schema(
-                            pa.Table.from_batches([batch]),
+                    def _prep_part(b: pa.RecordBatch) -> pa.Table:
+                        return align_arrow_table_to_schema(
+                            pa.Table.from_batches([b]),
                             target_tbl,
                             is_positional_insert=is_positional,
                             arrow_schema=arrow_schema,
                             iceberg_schema=iceberg_schema,
                         )
-                        if aligned.num_rows > 0:
-                            chunks.append(aligned)
-                    if chunks:
-                        full_tbl = chunks[0] if len(chunks) == 1 else pa.concat_tables(chunks)
-                        target_tbl.append(full_tbl)
-                        rows_written = full_tbl.num_rows
+
+                    rows_written = self._append_reader_chunked(target_tbl, reader, _prep_part)
             finally:
                 self._query.clear_registered_tables()
         elif pa_table is not None:
@@ -475,9 +541,11 @@ class DDLExecutor:
                     if create_meta.partition_spec.is_unpartitioned():
                         new_tbl.append(scan.to_arrow_batch_reader())
                     else:
-                        staged_data = scan.to_arrow()
-                        if staged_data.num_rows > 0:
-                            new_tbl.append(staged_data)
+                        self._append_reader_chunked(
+                            new_tbl,
+                            scan.to_arrow_batch_reader(),
+                            lambda b: pa.Table.from_batches([b]),
+                        )
             finally:
                 self.drop_temp_table(staging_name, "temporary staging table")
         except Exception:
@@ -509,9 +577,9 @@ class DDLExecutor:
     ) -> int:
         # Explicit identical location cannot coexist with staging table; validate & align BEFORE drop
         target_arrow_schema = create_meta.schema.as_arrow()
-        materialized_data: t.Optional[pa.Table] = None
+        aligned_chunks: t.List[pa.Table] = []
+        total_rows = 0
         if is_ctas:
-            raw_data: t.Optional[pa.Table] = None
             if reader is not None:
                 try:
                     validate_arrow_schema(
@@ -520,16 +588,19 @@ class DDLExecutor:
                         reader.schema,
                         is_positional_insert=is_positional,
                     )
-                    chunks = [
-                        pa.Table.from_batches([batch])
-                        for batch in reader
-                        if batch.num_rows > 0
-                    ]
-                    raw_data = (
-                        chunks[0]
-                        if len(chunks) == 1
-                        else (pa.concat_tables(chunks) if chunks else pa.Table.from_pylist([], schema=target_arrow_schema))
-                    )
+                    for batch in reader:
+                        if batch.num_rows == 0:
+                            continue
+                        aligned = align_arrow_table_to_schema(
+                            pa.Table.from_batches([batch]),
+                            None,
+                            is_positional_insert=is_positional,
+                            arrow_schema=target_arrow_schema,
+                            iceberg_schema=create_meta.schema,
+                        )
+                        if aligned.num_rows > 0:
+                            aligned_chunks.append(aligned)
+                            total_rows += aligned.num_rows
                 finally:
                     self._query.clear_registered_tables()
             elif pa_table is not None:
@@ -539,16 +610,16 @@ class DDLExecutor:
                     pa_table,
                     is_positional_insert=is_positional,
                 )
-                raw_data = pa_table
-
-            if raw_data is not None:
-                materialized_data = align_arrow_table_to_schema(
-                    raw_data,
+                aligned = align_arrow_table_to_schema(
+                    pa_table,
                     None,
                     is_positional_insert=is_positional,
                     arrow_schema=target_arrow_schema,
                     iceberg_schema=create_meta.schema,
                 )
+                if aligned.num_rows > 0:
+                    aligned_chunks.append(aligned)
+                    total_rows = aligned.num_rows
 
         self._catalog.drop_table(create_meta.table_name)
         new_tbl = self._catalog.create_table(
@@ -558,9 +629,30 @@ class DDLExecutor:
             partition_spec=create_meta.partition_spec,
             properties=create_meta.properties,
         )
-        if materialized_data is not None and materialized_data.num_rows > 0:
-            new_tbl.append(materialized_data)
-            return materialized_data.num_rows
+        if aligned_chunks:
+            if create_meta.partition_spec.is_unpartitioned():
+                out_reader = pa.RecordBatchReader.from_batches(
+                    aligned_chunks[0].schema,
+                    (b for c in aligned_chunks for b in c.to_batches()),
+                )
+                new_tbl.append(out_reader)
+            elif len(aligned_chunks) == 1:
+                new_tbl.append(aligned_chunks[0])
+            else:
+                threshold = self._txn.flush_threshold_bytes
+                pending: t.List[pa.Table] = []
+                pending_bytes = 0
+                with new_tbl.transaction() as tx:
+                    for chunk in aligned_chunks:
+                        pending.append(chunk)
+                        pending_bytes += chunk.nbytes
+                        if pending_bytes >= threshold:
+                            tx.append(pending[0] if len(pending) == 1 else pa.concat_tables(pending))
+                            pending.clear()
+                            pending_bytes = 0
+                    if pending:
+                        tx.append(pending[0] if len(pending) == 1 else pa.concat_tables(pending))
+            return total_rows
         return 0 if is_ctas else -1
 
     def execute_create_table(
@@ -631,7 +723,13 @@ class DDLExecutor:
                 canonical_old_id = self._query.canonical_table_id(existing_tbl)
                 if _table_metadata_matches(existing_tbl, create_meta):
                     # Preserve Table UUID & snapshot history via in-place overwrite/truncate and property sync
-                    to_set, to_remove = _compute_property_diff(existing_tbl, create_meta)
+                    txn_state = self._txn.get_state(canonical_old_id) if self._txn.is_active else None
+                    to_set, to_remove = _compute_property_diff(
+                        existing_tbl,
+                        create_meta,
+                        pending_props_to_set=txn_state.pending_props_to_set if txn_state is not None else None,
+                        pending_props_to_remove=txn_state.pending_props_to_remove if txn_state is not None else None,
+                    )
                     if is_ctas:
                         return CreateTableResult(
                             reader=reader,
@@ -903,14 +1001,17 @@ class DDLExecutor:
     def execute_alter(self, query: str) -> None:
         alter_meta = IcebergSQLParser.parse_alter_table(query, dialect=self.dialect, lowercase=self._lowercase_identifiers)
         alter_meta.target_table = self.qualify_identifier(alter_meta.target_table)
-        if alter_meta.rename_table_to is not None and "." not in alter_meta.rename_table_to:
-            ns = (
-                alter_meta.target_table.rsplit(".", 1)[0]
-                if "." in alter_meta.target_table
-                else self._query.default_namespace
-            )
-            if ns:
-                alter_meta.rename_table_to = f"{ns}.{alter_meta.rename_table_to}"
+        if alter_meta.rename_table_to is not None:
+            if "." not in alter_meta.rename_table_to:
+                ns = (
+                    alter_meta.target_table.rsplit(".", 1)[0]
+                    if "." in alter_meta.target_table
+                    else self._query.default_namespace
+                )
+                if ns:
+                    alter_meta.rename_table_to = f"{ns}.{alter_meta.rename_table_to}"
+            else:
+                alter_meta.rename_table_to = self._query.strip_catalog_prefix(alter_meta.rename_table_to)
         has_table_updates = bool(
             alter_meta.schema_actions
             or alter_meta.properties_to_set
@@ -1067,7 +1168,11 @@ class DDLExecutor:
                 if db_lit:
                     db_lit.set("quoted", False)
                     db_name = db_lit.name or db_lit.sql()
-                    namespaces.add(db_name.lower() if self._lowercase_identifiers else db_name)
+                    db_name = self._query.strip_catalog_prefix(
+                        db_name.lower() if self._lowercase_identifiers else db_name,
+                        is_namespace=True,
+                    )
+                    namespaces.add(db_name)
                 elif self._query.default_namespace:
                     namespaces.add(self._query.default_namespace)
                 else:

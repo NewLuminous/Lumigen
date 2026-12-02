@@ -524,6 +524,43 @@ class TestWAPTransactionManager(IcebergTestCase):
         self.assertEqual(simplified.action, DMLOperation.APPEND)
         self.assertEqual(simplified.data, non_empty)
 
+    def test_empty_table_noop_flush_rollback_does_not_wipe_concurrent_commit(self):
+        self.cursor.execute("CREATE TABLE db.emp_noop_rb (id INT, v STRING)")
+        cur1 = self.make_cursor()
+        cur2 = self.make_cursor()
+        try:
+            cur1.begin()
+            cur1.execute("DELETE FROM db.emp_noop_rb WHERE id = 1")
+            cur1.execute("SELECT * FROM db.emp_noop_rb")  # triggers flush_if_partial_ops on empty table
+
+            # Concurrent session commits data to the previously empty table
+            cur2.execute("INSERT INTO db.emp_noop_rb VALUES (42, 'committed_by_c2')")
+
+            # Rolling back cur1 must NOT wipe cur2's committed rows
+            cur1.rollback()
+            cur2.execute("SELECT id, v FROM db.emp_noop_rb ORDER BY id")
+            self.assertEqual(cur2.fetchall(), [(42, "committed_by_c2")])
+        finally:
+            cur1.close()
+            cur2.close()
+
+    def test_empty_table_noop_flush_commit_detects_concurrent_conflict(self):
+        self.cursor.execute("CREATE TABLE db.emp_noop_cc (id INT, v STRING)")
+        cur1 = self.make_cursor()
+        cur2 = self.make_cursor()
+        try:
+            cur1.begin()
+            cur1.execute("DELETE FROM db.emp_noop_cc WHERE id = 1")
+            cur1.execute("SELECT * FROM db.emp_noop_cc")  # no-op flush on empty table
+
+            cur2.execute("INSERT INTO db.emp_noop_cc VALUES (42, 'committed_by_c2')")
+            cur1.execute("INSERT INTO db.emp_noop_cc VALUES (99, 'by_c1')")
+            with self.assertRaises(RuntimeError):
+                cur1.commit()
+        finally:
+            cur1.close()
+            cur2.close()
+
 
 if __name__ == "__main__":
     unittest.main()
