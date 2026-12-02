@@ -90,6 +90,11 @@ class SparkIcebergConfigurator(SparkAdapterConfigurator):
             spark.conf.set(f"spark.sql.catalog.{catalog}.warehouse", external_db_config.warehouse)
         if external_db_config.uri:
             spark.conf.set(f"spark.sql.catalog.{catalog}.uri", external_db_config.uri)
+
+        sc = getattr(spark, "sparkContext", None)
+        jsc = getattr(sc, "_jsc", None)
+        hadoop_conf = jsc.hadoopConfiguration() if (jsc is not None and hasattr(jsc, "hadoopConfiguration")) else None
+
         for prop in hadoop_config:
             spark.conf.set(f"spark.sql.catalog.{catalog}.hadoop.{prop}", hadoop_config[prop])
             
@@ -97,6 +102,8 @@ class SparkIcebergConfigurator(SparkAdapterConfigurator):
             new_common_val = str(hadoop_config[prop])
             if existing_common_val is None:
                 spark.conf.set(f"spark.hadoop.{prop}", new_common_val)
+                if hadoop_conf is not None:
+                    hadoop_conf.set(prop, new_common_val)
             elif external_db_config.catalog_type == IcebergCatalogType.HIVE.value and str(existing_common_val) != new_common_val:
                 raise ConfigError(
                     f"Hadoop configuration conflict detected for property '{prop}'. "
@@ -107,6 +114,8 @@ class SparkIcebergConfigurator(SparkAdapterConfigurator):
                     f"Suggestion: Align the 'hadoop_config' across your connections, "
                     f"or change one of the catalogs to a type that supports isolated configurations (e.g., 'hadoop', 'rest', etc)."
                 )
+            elif hadoop_conf is not None and hadoop_conf.get(prop) is None:
+                hadoop_conf.set(prop, str(existing_common_val))
 
 
         # Inferred configurations
@@ -158,6 +167,22 @@ class SparkIcebergConfigurator(SparkAdapterConfigurator):
 
         if external_db_config.catalog_type == IcebergCatalogType.REST.value:
             self._set_conf_default(spark, f"spark.sql.catalog.{catalog}.token-exchange-enabled", "false")
+
+        def _set_hadoop_default(prop: str, val: str) -> None:
+            self._set_conf_default(spark, f"spark.sql.catalog.{catalog}.hadoop.{prop}", val)
+            self._set_conf_default(spark, f"spark.hadoop.{prop}", val)
+            if hadoop_conf is not None and hadoop_conf.get(prop) is None:
+                hadoop_conf.set(prop, str(spark.conf.get(f"spark.hadoop.{prop}", val)))
+
+        is_s3_warehouse = bool(
+            external_db_config.warehouse
+            and str(external_db_config.warehouse).strip().lower().startswith(("s3://", "s3a://", "s3n://"))
+        )
+        if is_s3_warehouse or any(k.startswith("fs.s3a.") for k in hadoop_config) or any(k.startswith("s3.") for k in catalog_properties):
+            _set_hadoop_default("fs.s3.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
+            _set_hadoop_default("fs.s3n.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
+        if str(hadoop_config.get("fs.s3a.endpoint", "")).strip().lower().startswith("http://"):
+            _set_hadoop_default("fs.s3a.connection.ssl.enabled", "false")
 
 
         # System properties

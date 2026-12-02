@@ -311,6 +311,9 @@ class HadoopS3PropertiesSyncer:
                 if h_k not in hadoop_properties:
                     hadoop_properties[h_k] = str(s3_v)
 
+        if "client.region" in s3_properties and "fs.s3a.endpoint.region" not in hadoop_properties:
+            hadoop_properties["fs.s3a.endpoint.region"] = str(s3_properties["client.region"])
+
         # Iceberg's unified SSE key maps to two different keys in Hadoop depending on the SSE algorithm
         if "s3.sse.key" in s3_properties:
             sse_type = str(s3_properties.get("s3.sse.type", "")).upper()
@@ -369,3 +372,8 @@ class HadoopS3PropertiesSyncer:
             
         if "fs.s3a.path.style.access" in hadoop_properties:
             hadoop_properties["fs.s3a.path.style.access"] = "true" if str(hadoop_properties["fs.s3a.path.style.access"]).lower() == "true" else "false"
+
+        if "fs.s3a.connection.ssl.enabled" in hadoop_properties:
+            hadoop_properties["fs.s3a.connection.ssl.enabled"] = (
+                "true" if str(hadoop_properties["fs.s3a.connection.ssl.enabled"]).lower() == "true" else "false"
+            )
