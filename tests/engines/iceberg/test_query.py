@@ -1089,6 +1089,249 @@ class TestDuckDBQueryEngine(IcebergTestCase):
         self.assertIsNone(spill_cur._query._temp_dir)
         self.assertFalse(os.path.exists(temp_dir))
 
+    def test_nested_uuid_empty_table_limit_zero_view_and_spill_do_not_crash(self):
+        table_ddls = [
+            ("db.nu_struct", "CREATE TABLE db.nu_struct (id INT, s STRUCT<a: INT, u: UUID>)"),
+            ("db.nu_list", "CREATE TABLE db.nu_list (id INT, arr ARRAY<UUID>)"),
+            ("db.nu_map", "CREATE TABLE db.nu_map (id INT, m MAP<STRING, UUID>)"),
+        ]
+        for tname, ddl in table_ddls:
+            self.cursor.execute(ddl)
+            with self.subTest(table=tname, op="empty_select"):
+                self.cursor.execute(f"SELECT * FROM {tname}")
+                self.assertEqual(self.cursor.fetchall(), [])
+            with self.subTest(table=tname, op="limit_zero"):
+                self.cursor.execute(f"SELECT * FROM {tname} LIMIT 0")
+                self.assertEqual(self.cursor.fetchall(), [])
+            with self.subTest(table=tname, op="create_view"):
+                self.cursor.execute(f"CREATE VIEW {tname}_v AS SELECT * FROM {tname}")
+
+        self.cursor.execute(
+            "INSERT INTO db.nu_struct VALUES (1, named_struct('a', 1, 'u', '11111111-1111-1111-1111-111111111111'))"
+        )
+        with self.subTest(table="db.nu_struct", op="uncommitted_truncate_select"):
+            self.cursor.begin()
+            try:
+                self.cursor.execute("TRUNCATE TABLE db.nu_struct")
+                self.cursor.execute("SELECT * FROM db.nu_struct")
+                self.assertEqual(self.cursor.fetchall(), [])
+            finally:
+                self.cursor.rollback()
+
+        with self.subTest(table="db.nu_struct", op="temp_table_spill"):
+            spill_cur = self.make_cursor(flush_threshold_bytes=1)
+            try:
+                spill_cur.execute("SELECT * FROM db.nu_struct")
+                rows = spill_cur.fetchall()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0][0], 1)
+            finally:
+                spill_cur.close()
+
+    def test_expand_views_preserves_pivot_unpivot_and_tablesample(self):
+        self.cursor.execute("CREATE TABLE db.pv_src (k STRING, v INT)")
+        self.cursor.execute("INSERT INTO db.pv_src VALUES ('a', 10), ('b', 20)")
+        self.cursor.execute("CREATE VIEW db.pv_view AS SELECT k, v FROM db.pv_src")
+
+        with self.subTest("pivot_on_view"):
+            self.cursor.execute("SELECT * FROM db.pv_view PIVOT (SUM(v) FOR k IN ('a', 'b'))")
+            self.assertEqual(self.cursor.fetchall(), [(10, 20)])
+
+        self.cursor.execute("CREATE TABLE db.uv_src (id INT, a INT, b INT)")
+        self.cursor.execute("INSERT INTO db.uv_src VALUES (1, 10, 20)")
+        self.cursor.execute("CREATE VIEW db.uv_view AS SELECT id, a, b FROM db.uv_src")
+
+        with self.subTest("unpivot_on_view"):
+            self.cursor.execute("SELECT * FROM db.uv_view UNPIVOT (val FOR col IN (a, b)) ORDER BY col")
+            self.assertEqual(self.cursor.fetchall(), [(1, "a", 10), (1, "b", 20)])
+
+        with self.subTest("tablesample_on_view"):
+            self.cursor.execute("SELECT * FROM db.uv_view TABLESAMPLE 0 PERCENT")
+            self.assertEqual(self.cursor.fetchall(), [])
+
+    def test_nan_rewrite_handles_select_star_replace_and_exclude(self):
+        self.cursor.execute("CREATE TABLE db.nr_star (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.nr_star VALUES (1, CAST('NaN' AS DOUBLE)), (2, 2.0)")
+
+        with self.subTest("replace_float_with_varchar"):
+            self.cursor.execute(
+                "SELECT * FROM (SELECT * REPLACE (CAST(f AS VARCHAR) AS f) FROM db.nr_star) sub "
+                "WHERE sub.f > '1' ORDER BY sub.id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1, "nan"), (2, "2.0")])
+
+        with self.subTest("exclude_float_and_join_varchar"):
+            self.cursor.execute(
+                "SELECT s1.id, f FROM (SELECT * EXCLUDE (f) FROM db.nr_star) s1 "
+                "JOIN (SELECT 'z' AS f) s2 ON TRUE WHERE f > 'a' ORDER BY s1.id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1, "z"), (2, "z")])
+
+        with self.subTest("replace_int_with_double_nan"):
+            self.cursor.execute(
+                "SELECT sub.id FROM (SELECT * REPLACE (CASE WHEN id = 1 THEN CAST('NaN' AS DOUBLE) "
+                "ELSE CAST(id AS DOUBLE) END AS id) FROM db.nr_star) sub WHERE sub.id > 1.0 ORDER BY sub.id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(2.0,)])
+
+    def test_nan_rewrite_handles_union_by_name_swapped_and_asymmetric_columns(self):
+        self.cursor.execute("CREATE TABLE db.nr_u1 (s STRING, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.nr_u1 VALUES ('b', CAST('NaN' AS DOUBLE)), ('c', 2.0)")
+        self.cursor.execute("CREATE TABLE db.nr_u2 (f DOUBLE, s STRING)")
+        self.cursor.execute("INSERT INTO db.nr_u2 VALUES (3.0, 'd'), (CAST('NaN' AS DOUBLE), 'e')")
+
+        with self.subTest("swapped_columns_select_cmp"):
+            self.cursor.execute(
+                "SELECT u.s, u.f > 1.0 FROM "
+                "(SELECT s, f FROM db.nr_u1 UNION ALL BY NAME SELECT f, s FROM db.nr_u2) u ORDER BY u.s"
+            )
+            self.assertEqual(
+                self.cursor.fetchall(),
+                [("b", False), ("c", True), ("d", True), ("e", False)],
+            )
+
+        with self.subTest("swapped_columns_or_where"):
+            self.cursor.execute(
+                "SELECT u.s FROM "
+                "(SELECT s, f FROM db.nr_u1 UNION ALL BY NAME SELECT f, s FROM db.nr_u2) u "
+                "WHERE u.f > 1.0 OR u.s = 'z' ORDER BY u.s"
+            )
+            self.assertEqual(self.cursor.fetchall(), [("c",), ("d",)])
+
+        self.cursor.execute("CREATE TABLE db.nr_u3 (id INT, s STRING)")
+        self.cursor.execute("INSERT INTO db.nr_u3 VALUES (1, 'a')")
+        self.cursor.execute("CREATE TABLE db.nr_u4 (id INT, g DOUBLE)")
+        self.cursor.execute("INSERT INTO db.nr_u4 VALUES (2, CAST('NaN' AS DOUBLE)), (3, 5.0)")
+
+        with self.subTest("asymmetric_columns"):
+            self.cursor.execute(
+                "SELECT u.id, u.g > 1.0 FROM "
+                "(SELECT id, s FROM db.nr_u3 UNION ALL BY NAME SELECT id, g FROM db.nr_u4) u ORDER BY u.id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1, None), (2, False), (3, True)])
+
+    def test_nan_rewrite_handles_unnest_in_from_and_select(self):
+        self.cursor.execute("CREATE TABLE db.nr_arr (id INT, arr ARRAY<DOUBLE>)")
+        self.cursor.execute(
+            "INSERT INTO db.nr_arr VALUES (1, ARRAY(CAST('NaN' AS DOUBLE), 1.0)), (2, ARRAY(0.5))"
+        )
+
+        with self.subTest("unnest_in_from"):
+            self.cursor.execute(
+                "SELECT id, elem FROM db.nr_arr, UNNEST(db.nr_arr.arr) AS u(elem) "
+                "WHERE u.elem > 0.0 ORDER BY id, elem"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1, 1.0), (2, 0.5)])
+
+        with self.subTest("unnest_in_select_subquery"):
+            self.cursor.execute(
+                "SELECT id, elem FROM (SELECT id, UNNEST(arr) AS elem FROM db.nr_arr) s "
+                "WHERE s.elem > 0.0 ORDER BY id, elem"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1, 1.0), (2, 0.5)])
+
+    def test_nan_rewrite_handles_quantified_all_and_some_on_arrays(self):
+        self.cursor.execute("CREATE TABLE db.nr_q (id INT, f DOUBLE, arr ARRAY<DOUBLE>)")
+        self.cursor.execute(
+            "INSERT INTO db.nr_q VALUES "
+            "(1, CAST('NaN' AS DOUBLE), ARRAY(1.0)), "
+            "(2, 2.0, ARRAY(1.0, 1.5)), "
+            "(3, 2.0, ARRAY(1.0, CAST('NaN' AS DOUBLE)))"
+        )
+
+        with self.subTest("quantified_all_array"):
+            self.cursor.execute("SELECT id, f > ALL (arr) FROM db.nr_q ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, False), (2, True), (3, False)])
+
+        with self.subTest("quantified_some_array"):
+            self.cursor.execute("SELECT id, f > SOME (arr) FROM db.nr_q ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, False), (2, True), (3, True)])
+
+    def test_nan_rewrite_quantified_any_on_null_array_returns_null_not_false(self):
+        self.cursor.execute("CREATE TABLE db.nr_qnull (id INT, f DOUBLE, arr ARRAY<DOUBLE>)")
+        self.cursor.execute("INSERT INTO db.nr_qnull VALUES (1, 2.0, NULL), (2, 2.0, ARRAY(1.0))")
+        self.cursor.execute("SELECT id, f > ANY (arr) FROM db.nr_qnull ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, None), (2, True)])
+
+    def test_nan_rewrite_handles_corr_pow_and_list_extract_nan_comparisons(self):
+        self.cursor.execute("CREATE TABLE db.nr_ints (id INT, x INT, y INT)")
+        self.cursor.execute("INSERT INTO db.nr_ints VALUES (1, 1, 1), (2, 1, 1)")
+
+        with self.subTest("corr_on_int_only_table"):
+            self.cursor.execute("SELECT CORR(x, y) > 0 FROM db.nr_ints")
+            self.assertEqual(self.cursor.fetchall(), [(False,)])
+
+        with self.subTest("pow_producing_nan_without_float_col"):
+            self.cursor.execute("SELECT POW(-1, 0.5) > 0 FROM db.nr_ints LIMIT 1")
+            self.assertEqual(self.cursor.fetchall(), [(False,)])
+
+        self.cursor.execute("CREATE TABLE db.nr_ext (id INT, arr ARRAY<DOUBLE>)")
+        self.cursor.execute(
+            "INSERT INTO db.nr_ext VALUES (1, ARRAY(CAST('NaN' AS DOUBLE), 1.0)), (2, ARRAY(2.0))"
+        )
+
+        with self.subTest("list_extract"):
+            self.cursor.execute("SELECT id, list_extract(arr, 1) > 0.5 FROM db.nr_ext ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, False), (2, True)])
+
+        with self.subTest("array_extract"):
+            self.cursor.execute("SELECT id, array_extract(arr, 1) > 0.5 FROM db.nr_ext ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, False), (2, True)])
+
+    def test_non_ordering_queries_short_circuit_nan_schema_walk(self):
+        with patch("engines.iceberg.query.collect_schema_path_info", wraps=__import__("engines.iceberg.nan_rewrite", fromlist=["collect_schema_path_info"]).collect_schema_path_info) as spy_collect:
+            self.cursor.execute("SELECT id, note FROM db.t1 WHERE id = 1")
+            self.assertEqual(self.cursor.fetchall(), [(1, "alpha")])
+            self.assertEqual(spy_collect.call_count, 0)
+
+            self.cursor.execute("SELECT id FROM db.t1 WHERE amt > 10 ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(2,)])
+            self.assertEqual(spy_collect.call_count, 1)
+
+    def test_register_batch_stream_unregisters_scratch_on_create_temp_table_error(self):
+        schema = pa.schema([("id", pa.int32()), ("val", pa.string())])
+        batch = pa.RecordBatch.from_pydict({"id": [1, 2], "val": ["a", "b"]}, schema=schema)
+        engine = DuckDBQueryEngine(
+            catalog=self.catalog,
+            dialect=Iceberg,
+            spill_threshold_bytes=1,
+        )
+        try:
+            real_conn = engine._duckdb_conn
+            registered_scratch = []
+            unregistered_scratch = []
+
+            class _SpyConn:
+                def register(self, name, obj):
+                    if name.startswith("__iceberg_spill_batch_"):
+                        registered_scratch.append(name)
+                    return real_conn.register(name, obj)
+
+                def unregister(self, name):
+                    if name.startswith("__iceberg_spill_batch_"):
+                        unregistered_scratch.append(name)
+                    return real_conn.unregister(name)
+
+                def execute(self, sql, *args, **kwargs):
+                    if isinstance(sql, str) and sql.startswith("CREATE TEMP TABLE"):
+                        raise duckdb.Error("Simulated CREATE TEMP TABLE failure")
+                    return real_conn.execute(sql, *args, **kwargs)
+
+                def __getattr__(self, item):
+                    return getattr(real_conn, item)
+
+            engine._duckdb_conn = _SpyConn()
+            try:
+                with self.assertRaises(duckdb.Error):
+                    engine.register_batch_stream("spill_err", schema, [batch])
+            finally:
+                engine._duckdb_conn = real_conn
+
+            self.assertEqual(len(registered_scratch), 1)
+            self.assertEqual(unregistered_scratch, registered_scratch)
+        finally:
+            engine.close()
+
 
 if __name__ == "__main__":
     unittest.main()

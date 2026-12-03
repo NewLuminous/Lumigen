@@ -41,7 +41,7 @@ from engines.iceberg.parser import (
     RenameColumnAction,
     UpdateColumnAction,
 )
-from engines.iceberg.query import DEFAULT_SPILL_THRESHOLD_BYTES
+from engines.iceberg.query import DEFAULT_SPILL_THRESHOLD_BYTES, iter_case_fallback_ids
 from engines.iceberg.transaction import DMLOperation, StagedOperation
 from utils.sql import visible_cte_map
 
@@ -168,6 +168,22 @@ def _norm_col_path(path: t.Union[str, t.Tuple[str, ...]]) -> t.Tuple[str, ...]:
     return tuple(p.lower() for p in path) if isinstance(path, tuple) else (path.lower(),)
 
 
+def _find_schema_field_by_path(schema: Schema, path: t.Union[str, t.Tuple[str, ...]]) -> t.Optional[NestedField]:
+    parts = (path,) if isinstance(path, str) else tuple(path)
+    fields: t.Sequence[NestedField] = schema.fields
+    matched: t.Optional[NestedField] = None
+    for idx, seg in enumerate(parts):
+        seg_l = seg.lower()
+        matched = next((f for f in fields if f.name.lower() == seg_l), None)
+        if matched is None:
+            return None
+        if idx < len(parts) - 1:
+            if not isinstance(matched.field_type, StructType):
+                return None
+            fields = matched.field_type.fields
+    return matched
+
+
 def _referenced_norm_paths(action: t.Any) -> t.List[t.Tuple[str, ...]]:
     if isinstance(action, RenameColumnAction):
         return [_norm_col_path(action.from_path)]
@@ -281,9 +297,12 @@ def _split_alter_action_batches(actions: t.List[t.Any]) -> t.List[t.List[t.Any]]
     moved_paths: t.Set[t.Tuple[str, ...]] = set()
     added_paths: t.Set[t.Tuple[str, ...]] = set()
     updated_paths: t.Set[t.Tuple[str, ...]] = set()
+    deleted_paths: t.Set[t.Tuple[str, ...]] = set()
 
     def _action_needs_split(action: t.Any) -> bool:
         refs = _referenced_norm_paths(action)
+        if deleted_paths and any(_paths_overlap(np, dp) for np in refs for dp in deleted_paths):
+            return True
         if renamed_targets and any(_paths_overlap(np, rt) for np in refs for rt in renamed_targets):
             return True
         if (
@@ -323,6 +342,7 @@ def _split_alter_action_batches(actions: t.List[t.Any]) -> t.List[t.List[t.Any]]
             moved_paths.clear()
             added_paths.clear()
             updated_paths.clear()
+            deleted_paths.clear()
 
         for action in unit:
             action_batches[-1].append(action)
@@ -334,6 +354,8 @@ def _split_alter_action_batches(actions: t.List[t.Any]) -> t.List[t.List[t.Any]]
                 added_paths.add(_norm_col_path(action.path))
             elif isinstance(action, UpdateColumnAction):
                 updated_paths.add(_norm_col_path(action.path))
+            elif isinstance(action, DeleteColumnAction):
+                deleted_paths.add(_norm_col_path(action.path))
             elif isinstance(action, MoveColumnAction):
                 moved_paths.add(_norm_col_path(action.path))
                 if action.after_path is not None:
@@ -894,11 +916,12 @@ class DDLExecutor:
         replace = bool(create_exp.args.get("replace"))
 
         if if_not_exists and not replace:
-            try:
-                if self._catalog.view_exists(view_name):
-                    return
-            except (NoSuchNamespaceError, ValueError):
-                pass
+            for cand in iter_case_fallback_ids(view_name, self._lowercase_identifiers):
+                try:
+                    if self._catalog.view_exists(cand):
+                        return
+                except (NoSuchNamespaceError, ValueError):
+                    continue
 
         # Support optional header aliases & comments: CREATE VIEW db.v (col_a COMMENT '...', col_b) AS SELECT ...
         view_query = create_exp.expression.copy()
@@ -1159,6 +1182,7 @@ class DDLExecutor:
                 with iceberg_tbl.transaction() as txn:
                     if effective_actions:
                         for batch in _split_alter_action_batches(effective_actions):
+                            batch_schema = txn.table_metadata.schema()
                             with txn.update_schema(allow_incompatible_changes=True) as st:
                                 for action in batch:
                                     if isinstance(action, AddColumnAction):
@@ -1172,9 +1196,22 @@ class DDLExecutor:
                                     elif isinstance(action, RenameColumnAction):
                                         st.rename_column(action.from_path, action.to_name)
                                     elif isinstance(action, UpdateColumnAction):
+                                        effective_field_type = action.field_type
+                                        if effective_field_type is not None and not effective_field_type.is_primitive:
+                                            existing_field = _find_schema_field_by_path(batch_schema, action.path)
+                                            if existing_field is not None and _iceberg_types_match(
+                                                existing_field.field_type, effective_field_type
+                                            ):
+                                                effective_field_type = None
+                                        if (
+                                            effective_field_type is None
+                                            and action.required is None
+                                            and action.doc is None
+                                        ):
+                                            continue
                                         st.update_column(
                                             path=action.path,
-                                            field_type=action.field_type,
+                                            field_type=effective_field_type,
                                             required=action.required,
                                             doc=action.doc,
                                         )

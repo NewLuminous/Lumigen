@@ -1158,6 +1158,88 @@ class TestIcebergClientAndConnection(IcebergTestCase):
         finally:
             low_cur.close()
 
+    def test_truncate_table_partition_does_not_wipe_other_partitions(self):
+        self.cursor.execute("CREATE TABLE db.trunc_part (id INT, p INT) PARTITIONED BY (p)")
+        self.cursor.execute("INSERT INTO db.trunc_part VALUES (1, 1), (2, 2)")
+        self.cursor.execute("TRUNCATE TABLE db.trunc_part PARTITION (p = 1)")
+        self.cursor.execute("SELECT id, p FROM db.trunc_part ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(2, 2)])
+
+    def test_truncate_table_multiple_tables_does_not_silently_skip_second_table(self):
+        self.cursor.execute("CREATE TABLE db.tr_multi_1 (id INT)")
+        self.cursor.execute("CREATE TABLE db.tr_multi_2 (id INT)")
+        self.cursor.execute("INSERT INTO db.tr_multi_1 VALUES (1)")
+        self.cursor.execute("INSERT INTO db.tr_multi_2 VALUES (2)")
+        self.cursor.execute("TRUNCATE TABLE db.tr_multi_1, db.tr_multi_2")
+        self.cursor.execute("SELECT COUNT(*) FROM db.tr_multi_1")
+        self.assertEqual(self.cursor.fetchone()[0], 0)
+        self.cursor.execute("SELECT COUNT(*) FROM db.tr_multi_2")
+        self.assertEqual(self.cursor.fetchone()[0], 0)
+
+    def test_alter_table_drop_and_readd_column_with_position_does_not_crash(self):
+        with self.subTest("drop_then_add_first"):
+            self.cursor.execute("CREATE TABLE db.alt_readd_1 (id INT, a INT, b INT)")
+            self.cursor.execute("ALTER TABLE db.alt_readd_1 DROP COLUMN a, ADD COLUMN a STRING FIRST")
+            fields = [(f.name, str(f.field_type)) for f in self.catalog.load_table("db.alt_readd_1").schema().fields]
+            self.assertEqual(fields, [("a", "string"), ("id", "int"), ("b", "int")])
+
+        with self.subTest("drop_then_add_after"):
+            self.cursor.execute("CREATE TABLE db.alt_readd_2 (id INT, a INT, b INT)")
+            self.cursor.execute("ALTER TABLE db.alt_readd_2 DROP COLUMN a, ADD COLUMN a STRING AFTER b")
+            fields = [(f.name, str(f.field_type)) for f in self.catalog.load_table("db.alt_readd_2").schema().fields]
+            self.assertEqual(fields, [("id", "int"), ("b", "int"), ("a", "string")])
+
+    def test_alter_table_change_and_modify_complex_column_without_type_change(self):
+        with self.subTest("change_column_rename_struct"):
+            self.cursor.execute("CREATE TABLE db.alt_cplx_1 (id INT, s STRUCT<x: INT>)")
+            self.cursor.execute("ALTER TABLE db.alt_cplx_1 CHANGE COLUMN s s2 STRUCT<x: INT>")
+            names = [f.name for f in self.catalog.load_table("db.alt_cplx_1").schema().fields]
+            self.assertEqual(names, ["id", "s2"])
+
+        with self.subTest("modify_column_comment_array"):
+            self.cursor.execute("CREATE TABLE db.alt_cplx_2 (id INT, arr ARRAY<INT>)")
+            self.cursor.execute("ALTER TABLE db.alt_cplx_2 MODIFY COLUMN arr ARRAY<INT> COMMENT 'items'")
+            arr_field = self.catalog.load_table("db.alt_cplx_2").schema().find_field("arr")
+            self.assertEqual(arr_field.doc, "items")
+
+    def test_flush_threshold_bytes_validation_and_create_if_not_exists_case_fallback(self):
+        from engines.iceberg.client import IcebergCursor
+        from engines.iceberg.transaction import WAPTransactionManager
+
+        for bad_val in (-1, True, False, "10", 1.5):
+            with self.subTest(bad_val=bad_val):
+                with self.assertRaises(ValueError):
+                    IcebergCursor(self.catalog, flush_threshold_bytes=bad_val)
+                with self.assertRaises(ValueError):
+                    WAPTransactionManager(lambda n, r=False: self.catalog.load_table(n), flush_threshold_bytes=bad_val)
+                with IcebergConnection("sql", {"uri": f"sqlite:///{self.tmpdir}/cat.db"}) as conn_local:
+                    with self.assertRaises(ValueError):
+                        conn_local.cursor(flush_threshold_bytes=bad_val)
+
+        zero_cur = self.make_cursor(flush_threshold_bytes=0)
+        try:
+            self.assertEqual(zero_cur.flush_threshold_bytes, 0)
+        finally:
+            zero_cur.close()
+
+        self.catalog.create_namespace("MixedCaseNS")
+        cur = IcebergCursor(self.catalog, flush_threshold_bytes=128 * 1024 * 1024, lowercase_identifiers=False)
+        try:
+            cur.execute("CREATE TABLE MixedCaseNS.mixed_t (id INT)")
+            cur.execute("INSERT INTO MixedCaseNS.mixed_t VALUES (42)")
+            # Existing mixed-case namespace + lowercase leaf should be found by MixedCaseNS.MIXED_T
+            cur.execute("CREATE TABLE IF NOT EXISTS MixedCaseNS.MIXED_T AS SELECT 999 AS id")
+            cur.execute("SELECT id FROM MixedCaseNS.mixed_t")
+            self.assertEqual(cur.fetchall(), [(42,)])
+
+            if isinstance(self.catalog, ViewCapableSqlCatalog):
+                cur.execute("CREATE VIEW MixedCaseNS.mixed_v AS SELECT 1 AS v")
+                cur.execute("CREATE VIEW IF NOT EXISTS MixedCaseNS.MIXED_V AS SELECT 2 AS v")
+                cur.execute("SELECT v FROM MixedCaseNS.mixed_v")
+                self.assertEqual(cur.fetchall(), [(1,)])
+        finally:
+            cur.close()
+
 
 if __name__ == "__main__":
     unittest.main()

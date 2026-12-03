@@ -1,4 +1,5 @@
 import traceback
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -8,7 +9,7 @@ from pyiceberg.expressions import AlwaysFalse, EqualTo
 from pyiceberg.manifest import ManifestFile
 from pyiceberg.schema import Schema
 from pyiceberg.table import ALWAYS_TRUE
-from pyiceberg.types import IntegerType, NestedField, StringType
+from pyiceberg.types import IntegerType, NestedField, StringType, StructType
 
 from engines.iceberg.arrow import align_arrow_table_to_schema
 from engines.iceberg.transaction import (
@@ -614,6 +615,23 @@ class TestWAPTransactionManager(IcebergTestCase):
             self.assertEqual(p2_a.scan().to_arrow()["id"].to_pylist(), [1])
         finally:
             cur1.close()
+
+    def test_manifest_may_match_partitions_does_not_skip_manifest_with_omitted_bounds(self):
+        part_type = StructType(NestedField(1000, "p_bucket", IntegerType(), required=False))
+        manifest = SimpleNamespace(
+            partition_spec_id=0,
+            partitions=[
+                SimpleNamespace(
+                    contains_null=False,
+                    contains_nan=None,
+                    lower_bound=None,
+                    upper_bound=None,
+                )
+            ],
+        )
+        self.assertTrue(
+            WAPTransactionManager._manifest_may_match_partitions(manifest, part_type, [(2,)], 0)
+        )
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from sqlglot import exp
 from pyiceberg.expressions import AlwaysFalse, And, BooleanExpression, EqualTo, IsNull, NotNaN
+from pyiceberg.expressions.visitors import bind as bind_iceberg_expr
 from pyiceberg.table import ALWAYS_TRUE
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.types import (
@@ -246,62 +247,12 @@ class DMLExecutor:
             else:
                 non_native_replace_where = replace_where_exp
         else:
-            preds: t.List[BooleanExpression] = []
-            static_sql_preds: t.List[exp.Expression] = []
-            has_non_native_static_part = False
-            for p_col, p_val_expr in static_partition_exprs.items():
-                field = iceberg_schema.find_field(p_col, case_sensitive=False)
-                if isinstance(p_val_expr, exp.Null):
-                    val = None
-                else:
-                    ok, val = extract_pushdown_literal(p_val_expr, field.field_type)
-                    if not ok:
-                        val = IcebergSQLParser.extract_literal_value(p_val_expr)
-                        if isinstance(field.field_type, TimestamptzType) and isinstance(val, str):
-                            try:
-                                dt = datetime.datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
-                                if dt.tzinfo is not None:
-                                    val = dt.isoformat()
-                            except ValueError:
-                                pass
-                        elif isinstance(field.field_type, (FloatType, DoubleType)) and isinstance(val, str):
-                            try:
-                                val = float(val.strip())
-                            except ValueError:
-                                pass
-                static_partitions[field.name] = val
-                is_nan_part = (
-                    isinstance(field.field_type, (FloatType, DoubleType))
-                    and isinstance(val, float)
-                    and math.isnan(val)
-                )
-                is_non_native_part = isinstance(field.field_type, UUIDType) or is_nan_part
-                is_finite_float_part = (
-                    isinstance(field.field_type, (FloatType, DoubleType))
-                    and val is not None
-                    and not is_nan_part
-                )
-                if is_non_native_part:
-                    has_non_native_static_part = True
-                if val is None:
-                    preds.append(IsNull(field.name))
-                    static_sql_preds.append(exp.Is(this=_qcol(field.name), expression=exp.Null()))
-                else:
-                    if is_finite_float_part:
-                        preds.append(And(NotNaN(field.name), EqualTo(field.name, val)))
-                        static_sql_preds.append(
-                            exp.and_(
-                                exp.Not(this=exp.Anonymous(this="isnan", expressions=[_qcol(field.name)])),
-                                exp.EQ(this=_qcol(field.name), expression=p_val_expr.copy()),
-                            )
-                        )
-                    else:
-                        if not is_non_native_part:
-                            preds.append(EqualTo(field.name, val))
-                        if is_nan_part:
-                            static_sql_preds.append(exp.Anonymous(this="isnan", expressions=[_qcol(field.name)]))
-                        else:
-                            static_sql_preds.append(exp.EQ(this=_qcol(field.name), expression=p_val_expr.copy()))
+            (
+                static_partitions,
+                preds,
+                static_sql_preds,
+                has_non_native_static_part,
+            ) = _build_static_partition_filters(iceberg_schema, static_partition_exprs)
 
             has_dynamic_partition_col = bool(dynamic_partition_cols) and is_overwrite
             if has_dynamic_partition_col and not is_partitioned:
@@ -885,7 +836,7 @@ class DMLExecutor:
 
         target_alias = target_node.alias_or_name
         join_cols = [iceberg_schema.find_column_name(fid) for fid in pk_fields]
-        if _has_uuid_cols(iceberg_schema, join_cols):
+        if _has_unfilterable_dml_cols(iceberg_schema, join_cols):
             dummy_delete = exp.Delete(this=target_node.copy(), where=where_exp.copy())
             self._execute_full_cow(dummy_delete, target_table, iceberg_tbl, where_exp, with_exp=with_exp)
             return
@@ -1026,8 +977,8 @@ class DMLExecutor:
         target_columns = [field.name for field in schema_fields]
         has_nested_cols = any(isinstance(f.field_type, (ListType, MapType, StructType)) for f in schema_fields)
 
-        # Complex nested columns or UUID columns cannot be used in PyIceberg row-level equality filters -> full-table CoW
-        if has_nested_cols or _has_uuid_cols(iceberg_schema, target_columns):
+        # Complex nested columns, UUID columns, or dotted column names cannot be pushed as PyIceberg row filters -> full-table CoW
+        if has_nested_cols or _has_unfilterable_dml_cols(iceberg_schema, target_columns):
             return self._execute_full_cow(
                 parsed_exp, target_table, iceberg_tbl, where_exp, update_assignments, with_exp=with_exp
             )
@@ -1293,7 +1244,7 @@ class DMLExecutor:
             )
 
         join_cols = [iceberg_schema.find_column_name(fid) for fid in pk_fields]
-        if _has_uuid_cols(iceberg_schema, join_cols):
+        if _has_unfilterable_dml_cols(iceberg_schema, join_cols):
             return self._execute_full_cow(
                 update_exp, target_table, iceberg_tbl, where_exp, update_assignments, with_exp=with_exp
             )
@@ -1306,6 +1257,74 @@ class DMLExecutor:
             update_assignments=update_assignments,
             with_exp=with_exp,
         )
+
+    def execute_truncate(
+        self,
+        parsed_exp: exp.TruncateTable,
+        target_table: str,
+        iceberg_tbl: PyIcebergTable,
+        target_node: exp.Table,
+    ) -> int:
+        partition_exp = parsed_exp.args.get("partition")
+        if not isinstance(partition_exp, exp.Partition):
+            self._txn.stage(target_table, StagedOperation(action=DMLOperation.TRUNCATE, table=target_table))
+            return -1
+
+        if not partition_exp.expressions:
+            raise ValueError("TRUNCATE TABLE ... PARTITION (...) requires at least one static partition predicate.")
+
+        spec = iceberg_tbl.spec()
+        if spec.is_unpartitioned():
+            raise ValueError(f"Cannot truncate partition on unpartitioned table '{target_table}'.")
+
+        iceberg_schema = iceberg_tbl.schema()
+        part_source_cols = set()
+        for pf in spec.fields:
+            col_name = iceberg_schema.find_column_name(pf.source_id)
+            if col_name is not None:
+                part_source_cols.add(col_name.lower())
+
+        static_partition_exprs: t.Dict[str, exp.Expression] = {}
+        for p_expr in partition_exp.expressions:
+            if (
+                isinstance(p_expr, exp.EQ)
+                and isinstance(p_expr.this, (exp.Column, exp.Identifier))
+                and not isinstance(p_expr.expression, exp.Column)
+            ):
+                p_col, p_val_expr = p_expr.this.name, p_expr.expression
+            elif isinstance(p_expr, exp.Property) and "value" in p_expr.args:
+                p_col, p_val_expr = p_expr.this.name, p_expr.args["value"]
+            else:
+                raise ValueError(
+                    f"TRUNCATE TABLE ... PARTITION (...) requires static equality predicates, got: {p_expr.sql(self.dialect)}"
+                )
+            if p_col.lower() not in part_source_cols:
+                raise ValueError(f"Unknown partition column '{p_col}' in TRUNCATE TABLE on '{target_table}'.")
+            static_partition_exprs[p_col] = p_val_expr
+
+        _, preds, static_sql_preds, has_non_native_static_part = _build_static_partition_filters(
+            iceberg_schema, static_partition_exprs
+        )
+        if not has_non_native_static_part and preds:
+            filter_expr = preds[0]
+            for pred in preds[1:]:
+                filter_expr = And(filter_expr, pred)
+            try:
+                bind_iceberg_expr(iceberg_schema, filter_expr, case_sensitive=False)
+                self._txn.stage(
+                    target_table,
+                    StagedOperation(action=DMLOperation.DELETE, table=target_table, filter_expr=filter_expr),
+                )
+                return -1
+            except Exception:
+                pass
+
+        combined_sql_pred = (
+            exp.and_(*static_sql_preds) if len(static_sql_preds) > 1 else static_sql_preds[0]
+        )
+        del_exp = exp.Delete(this=target_node.copy(), where=exp.Where(this=combined_sql_pred))
+        self.execute_delete(del_exp)
+        return -1
 
     def execute_delete(self, delete_exp: exp.Delete) -> int:
         if delete_exp.args.get("tables") or delete_exp.args.get("using") or delete_exp.args.get("joins"):
@@ -1647,6 +1666,7 @@ class DMLExecutor:
     def _build_merge_target_pushdown_filter(
         self,
         iceberg_schema: t.Any,
+        source_schema: pa.Schema,
         source_temp_table: str,
         resolved_target_join_cols: t.List[str],
         resolved_source_join_cols: t.List[str],
@@ -1655,14 +1675,21 @@ class DMLExecutor:
     ) -> t.Optional[BooleanExpression]:
         if not_matched_by_source_exists or not has_and_join_keys:
             return None
-        has_unpushable_join_col = any(
-            isinstance(
-                iceberg_schema.find_field(c, case_sensitive=False).field_type,
-                (TimestamptzType, UUIDType, StructType, ListType, MapType),
+        has_unpushable_target_col = any(
+            (
+                isinstance(
+                    (f := iceberg_schema.find_field(c, case_sensitive=False)).field_type,
+                    (TimestamptzType, UUIDType, StructType, ListType, MapType),
+                )
+                or "." in f.name
             )
             for c in resolved_target_join_cols
         )
-        if has_unpushable_join_col:
+        has_unpushable_source_col = any(
+            pa.types.is_timestamp((dt := source_schema.field(sc).type)) and dt.tz is not None
+            for sc in resolved_source_join_cols
+        )
+        if has_unpushable_target_col or has_unpushable_source_col:
             return None
         num_cols = len(resolved_target_join_cols)
         cap = self.max_single_key_rows if num_cols == 1 else self.max_composite_rows
@@ -2027,7 +2054,12 @@ class DMLExecutor:
             self._execute_merge_group_per_branch(ctx, reachable, include_rid, check_matched_cardinality)
             return
 
-        branch_col = _make_internal_col(ctx.target_columns, "__iceberg_merge_branch")
+        src_col_names = list(ctx.all_by_alias.get(ctx.source_alias.lower(), ()))
+        branch_col = _make_internal_col([*ctx.target_columns, *src_col_names], "__iceberg_merge_branch")
+        branch_alias = _make_internal_col(
+            [*ctx.target_columns, *src_col_names, ctx.target_alias, ctx.source_alias, branch_col],
+            "__merge_branch",
+        )
         case_branch = exp.Case()
         has_unconditional = False
         for b in reachable:
@@ -2039,46 +2071,47 @@ class DMLExecutor:
         if not has_unconditional:
             case_branch = case_branch.else_(exp.Literal.number(0))
 
+        branch_ref = _qcol(branch_col, table=branch_alias)
+        lat_join = exp.Join(
+            this=exp.Lateral(
+                this=exp.Subquery(this=exp.select(_qalias(case_branch, branch_col))),
+                alias=exp.TableAlias(this=exp.Identifier(this=branch_alias, quoted=True)),
+            ),
+            kind="CROSS",
+        )
         active_ids = [b.branch_id for b in active]
         branch_filter = exp.In(
-            this=_qcol(branch_col),
+            this=branch_ref.copy(),
             expressions=[exp.Literal.number(bid) for bid in active_ids],
         )
 
         if not is_matched and not by_source:
-            select_exprs: t.List[exp.Expression] = [_qalias(case_branch, branch_col)]
+            select_exprs: t.List[exp.Expression] = [_qalias(branch_ref.copy(), branch_col)]
             for col in ctx.target_columns:
-                col_case = exp.Case()
-                uncond_seen = False
-                for b in reachable:
-                    w_cond = exp.true() if b.condition is None else b.condition.copy()
-                    ins_val = (
-                        b.insert_exprs[col].copy()
-                        if b.action_kind == "INSERT" and b.insert_exprs is not None
-                        else exp.Null()
-                    )
-                    col_case = col_case.when(w_cond, ins_val)
-                    if b.condition is None:
-                        uncond_seen = True
-                        break
-                if not uncond_seen:
-                    col_case = col_case.else_(exp.Null())
-                select_exprs.append(_qalias(col_case, col))
+                col_case = exp.Case(this=branch_ref.copy())
+                has_when = False
+                for b in active:
+                    if b.action_kind == "INSERT" and b.insert_exprs is not None:
+                        col_case = col_case.when(exp.Literal.number(b.branch_id), b.insert_exprs[col].copy())
+                        has_when = True
+                if has_when:
+                    col_expr: exp.Expression = col_case.else_(exp.Null())
+                else:
+                    col_expr = exp.Null()
+                select_exprs.append(_qalias(col_expr, col))
 
             join_exp = exp.Join(this=ctx.target_ref_node.copy(), on=ctx.on_condition.copy(), kind="ANTI")
-            inner_select = exp.select(*select_exprs).from_(ctx.source_ref_node.copy()).join(join_exp)
-            self._register_merge_branch_tables(ctx, inner_select)
-            outer_with = inner_select.args.pop("with_", None)
-            outer_sel = (
-                exp.select(exp.Star())
-                .from_(exp.Subquery(this=inner_select, alias=exp.TableAlias(this=exp.to_identifier("__merge_fused"))))
+            fused_sel = (
+                exp.select(*select_exprs)
+                .from_(ctx.source_ref_node.copy())
+                .join(join_exp)
+                .join(lat_join)
                 .where(branch_filter)
             )
-            if outer_with is not None:
-                outer_sel.set("with_", outer_with)
+            self._register_merge_branch_tables(ctx, fused_sel)
 
             try:
-                fused_df = self._query.conn.sql(outer_sel.sql(IcebergDuckDB)).to_arrow_table()
+                fused_df = self._query.conn.sql(fused_sel.sql(IcebergDuckDB)).to_arrow_table()
             except (duckdb.ConversionException, duckdb.BinderException):
                 self._execute_merge_group_per_branch(ctx, reachable, include_rid, check_matched_cardinality)
                 return
@@ -2106,45 +2139,38 @@ class DMLExecutor:
             select_exprs.append(_qalias(_qcol(col, table=ctx.target_alias), alias_name))
         if include_rid:
             select_exprs.append(_qcol(ctx.rid_col, table=ctx.target_alias))
-        select_exprs.append(_qalias(case_branch, branch_col))
+        select_exprs.append(_qalias(branch_ref.copy(), branch_col))
 
         if has_updates:
             for col in ctx.target_columns:
-                col_case = exp.Case()
-                uncond_seen = False
-                for b in reachable:
-                    w_cond = exp.true() if b.condition is None else b.condition.copy()
-                    val_expr = (
-                        b.assignments[col].copy()
-                        if b.action_kind == "UPDATE" and b.assignments is not None and col in b.assignments
-                        else _qcol(col, table=ctx.target_alias)
-                    )
-                    col_case = col_case.when(w_cond, val_expr)
-                    if b.condition is None:
-                        uncond_seen = True
-                        break
-                if not uncond_seen:
-                    col_case = col_case.else_(_qcol(col, table=ctx.target_alias))
-                select_exprs.append(_qalias(col_case, col))
+                col_case = exp.Case(this=branch_ref.copy())
+                has_when = False
+                for b in active:
+                    if b.action_kind == "UPDATE" and b.assignments is not None and col in b.assignments:
+                        col_case = col_case.when(exp.Literal.number(b.branch_id), b.assignments[col].copy())
+                        has_when = True
+                if has_when:
+                    col_expr: exp.Expression = col_case.else_(_qcol(col, table=ctx.target_alias))
+                    select_exprs.append(_qalias(col_expr, col))
+                else:
+                    select_exprs.append(_qcol(col, table=ctx.target_alias))
 
         join_exp = exp.Join(
             this=ctx.source_ref_node.copy(),
             on=ctx.on_condition.copy(),
             kind="INNER" if not by_source else "ANTI",
         )
-        inner_select = exp.select(*select_exprs).from_(ctx.target_ref_node.copy()).join(join_exp)
-        self._register_merge_branch_tables(ctx, inner_select)
-        outer_with = inner_select.args.pop("with_", None)
-        outer_sel = (
-            exp.select(exp.Star())
-            .from_(exp.Subquery(this=inner_select, alias=exp.TableAlias(this=exp.to_identifier("__merge_fused"))))
+        fused_sel = (
+            exp.select(*select_exprs)
+            .from_(ctx.target_ref_node.copy())
+            .join(join_exp)
+            .join(lat_join)
             .where(branch_filter)
         )
-        if outer_with is not None:
-            outer_sel.set("with_", outer_with)
+        self._register_merge_branch_tables(ctx, fused_sel)
 
         try:
-            fused_df = self._query.conn.sql(outer_sel.sql(IcebergDuckDB)).to_arrow_table()
+            fused_df = self._query.conn.sql(fused_sel.sql(IcebergDuckDB)).to_arrow_table()
         except (duckdb.ConversionException, duckdb.BinderException):
             self._execute_merge_group_per_branch(ctx, reachable, include_rid, check_matched_cardinality)
             return
@@ -2329,6 +2355,7 @@ class DMLExecutor:
 
             target_row_filter = self._build_merge_target_pushdown_filter(
                 iceberg_schema,
+                source_schema,
                 source_temp_table,
                 resolved_target_join_cols,
                 resolved_source_join_cols,
@@ -2635,13 +2662,86 @@ def _is_default_expr(
     return False
 
 
-def _has_uuid_cols(schema: t.Any, cols: t.Sequence[str]) -> bool:
-    return any(isinstance(schema.find_field(c, case_sensitive=False).field_type, UUIDType) for c in cols)
+def _build_static_partition_filters(
+    iceberg_schema: t.Any,
+    static_partition_exprs: t.Dict[str, exp.Expression],
+) -> t.Tuple[t.Dict[str, t.Any], t.List[BooleanExpression], t.List[exp.Expression], bool]:
+    static_partitions: t.Dict[str, t.Any] = {}
+    preds: t.List[BooleanExpression] = []
+    static_sql_preds: t.List[exp.Expression] = []
+    has_non_native_static_part = False
+    for p_col, p_val_expr in static_partition_exprs.items():
+        field = iceberg_schema.find_field(p_col, case_sensitive=False)
+        if isinstance(p_val_expr, exp.Null):
+            val = None
+        else:
+            ok, val = extract_pushdown_literal(p_val_expr, field.field_type)
+            if not ok:
+                val = IcebergSQLParser.extract_literal_value(p_val_expr)
+                if isinstance(field.field_type, TimestamptzType) and isinstance(val, str):
+                    try:
+                        dt = datetime.datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+                        if dt.tzinfo is not None:
+                            val = dt.isoformat()
+                    except ValueError:
+                        pass
+                elif isinstance(field.field_type, (FloatType, DoubleType)) and isinstance(val, str):
+                    try:
+                        val = float(val.strip())
+                    except ValueError:
+                        pass
+        static_partitions[field.name] = val
+        is_nan_part = (
+            isinstance(field.field_type, (FloatType, DoubleType))
+            and isinstance(val, float)
+            and math.isnan(val)
+        )
+        is_non_native_part = isinstance(field.field_type, UUIDType) or is_nan_part or "." in field.name
+        is_finite_float_part = (
+            isinstance(field.field_type, (FloatType, DoubleType))
+            and val is not None
+            and not is_nan_part
+        )
+        if is_non_native_part:
+            has_non_native_static_part = True
+        if val is None:
+            preds.append(IsNull(field.name))
+            static_sql_preds.append(exp.Is(this=_qcol(field.name), expression=exp.Null()))
+        else:
+            if is_finite_float_part:
+                preds.append(And(NotNaN(field.name), EqualTo(field.name, val)))
+                static_sql_preds.append(
+                    exp.and_(
+                        exp.Not(this=exp.Anonymous(this="isnan", expressions=[_qcol(field.name)])),
+                        exp.EQ(this=_qcol(field.name), expression=p_val_expr.copy()),
+                    )
+                )
+            else:
+                if not is_non_native_part:
+                    preds.append(EqualTo(field.name, val))
+                if is_nan_part:
+                    static_sql_preds.append(exp.Anonymous(this="isnan", expressions=[_qcol(field.name)]))
+                else:
+                    static_sql_preds.append(exp.EQ(this=_qcol(field.name), expression=p_val_expr.copy()))
+    return static_partitions, preds, static_sql_preds, has_non_native_static_part
+
+
+def _has_unfilterable_dml_cols(schema: t.Any, cols: t.Sequence[str]) -> bool:
+    return any(
+        isinstance((f := schema.find_field(c, case_sensitive=False)).field_type, UUIDType) or "." in f.name
+        for c in cols
+    )
 
 
 def _has_non_filterable_key_cols(schema: t.Any, cols: t.Sequence[str]) -> bool:
     return any(
-        isinstance(schema.find_field(c, case_sensitive=False).field_type, (UUIDType, StructType, ListType, MapType))
+        (
+            isinstance(
+                (f := schema.find_field(c, case_sensitive=False)).field_type,
+                (UUIDType, StructType, ListType, MapType),
+            )
+            or "." in f.name
+        )
         for c in cols
     )
 

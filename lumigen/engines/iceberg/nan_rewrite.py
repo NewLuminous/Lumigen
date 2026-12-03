@@ -22,6 +22,36 @@ from utils.sql import visible_cte_map
 
 _SCOPE_TYPES = (exp.Select, exp.Update, exp.Delete)
 
+_ALWAYS_FLOAT_EXPRS = tuple(
+    cls
+    for cls in (
+        exp.Corr,
+        getattr(exp, "Pow", None),
+        getattr(exp, "Sqrt", None),
+        getattr(exp, "Cbrt", None),
+        getattr(exp, "Exp", None),
+        getattr(exp, "Ln", None),
+        getattr(exp, "Log", None),
+        getattr(exp, "Sin", None),
+        getattr(exp, "Cos", None),
+        getattr(exp, "Tan", None),
+        getattr(exp, "Asin", None),
+        getattr(exp, "Acos", None),
+        getattr(exp, "Atan", None),
+        getattr(exp, "Atan2", None),
+        getattr(exp, "Sinh", None),
+        getattr(exp, "Cosh", None),
+        getattr(exp, "Tanh", None),
+        exp.Avg,
+        exp.Stddev,
+        exp.StddevPop,
+        exp.StddevSamp,
+        exp.Variance,
+        exp.VariancePop,
+    )
+    if cls is not None
+)
+
 _UNARY_FLOAT_EXPRS = tuple(
     cls
     for cls in (
@@ -31,19 +61,6 @@ _UNARY_FLOAT_EXPRS = tuple(
         getattr(exp, "Floor", None),
         getattr(exp, "Ceil", None),
         getattr(exp, "Trunc", None),
-        getattr(exp, "Sqrt", None),
-        getattr(exp, "Cbrt", None),
-        getattr(exp, "Exp", None),
-        getattr(exp, "Ln", None),
-        getattr(exp, "Sin", None),
-        getattr(exp, "Cos", None),
-        getattr(exp, "Tan", None),
-        getattr(exp, "Asin", None),
-        getattr(exp, "Acos", None),
-        getattr(exp, "Atan", None),
-        getattr(exp, "Sinh", None),
-        getattr(exp, "Cosh", None),
-        getattr(exp, "Tanh", None),
         getattr(exp, "FirstValue", None),
         getattr(exp, "LastValue", None),
         getattr(exp, "NthValue", None),
@@ -56,15 +73,9 @@ _UNARY_FLOAT_EXPRS = tuple(
         exp.Min,
         exp.Max,
         exp.Sum,
-        exp.Avg,
         exp.First,
         exp.Last,
         exp.AnyValue,
-        exp.Stddev,
-        exp.StddevPop,
-        exp.StddevSamp,
-        exp.Variance,
-        exp.VariancePop,
         exp.Median,
         exp.Quantile,
         exp.PercentileCont,
@@ -75,20 +86,26 @@ _UNARY_FLOAT_EXPRS = tuple(
     if cls is not None
 )
 
-_BINARY_FLOAT_EXPRS = tuple(
-    cls
-    for cls in (
-        exp.Corr,
-        getattr(exp, "Pow", None),
-        getattr(exp, "Log", None),
-        getattr(exp, "Atan2", None),
-    )
-    if cls is not None
-)
-
 _LAG_LEAD_EXPRS = tuple(
     cls for cls in (getattr(exp, "Lag", None), getattr(exp, "Lead", None)) if cls is not None
 )
+
+_ALWAYS_FLOAT_ANON_NAMES = frozenset({
+    "CORR", "POW", "POWER", "SQRT", "CBRT", "EXP", "LN", "LOG", "LOG2", "LOG10",
+    "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN", "ATAN2", "SINH", "COSH", "TANH",
+    "FMOD", "AVG",
+})
+
+
+def _is_always_float_anon_name(fname: str) -> bool:
+    return fname in _ALWAYS_FLOAT_ANON_NAMES or fname.startswith(
+        ("STDDEV", "VARIANCE", "VAR_", "COVAR_", "REGR_")
+    )
+
+
+def has_ordering_comparisons(parsed_ast: exp.Expression) -> bool:
+    """Returns True when parsed_ast contains at least one ordering comparison or BETWEEN."""
+    return parsed_ast.find(exp.LT, exp.LTE, exp.GT, exp.GTE, exp.Between) is not None
 
 OrderedColInfo = t.Tuple[t.Optional[str], str, t.Set[str], t.Set[str], t.Set[str]]
 
@@ -335,6 +352,29 @@ def _ancestor_depth(node: exp.Expression) -> int:
     return d
 
 
+def _extract_quantified_rhs(expr: t.Optional[exp.Expression]) -> t.Optional[t.Tuple[bool, exp.Expression]]:
+    if isinstance(expr, exp.All):
+        return True, expr.this
+    if isinstance(expr, exp.Any):
+        return False, expr.this
+    if (
+        isinstance(expr, exp.Anonymous)
+        and len(expr.expressions) == 1
+        and (expr.name or "").upper() in ("ALL", "ANY", "SOME")
+    ):
+        return (expr.name or "").upper() == "ALL", expr.expressions[0]
+    return None
+
+
+def _contains_quantified_expr(node: exp.Expression) -> bool:
+    if node.find(exp.Any, exp.All) is not None:
+        return True
+    return any(
+        len(a.expressions) == 1 and (a.name or "").upper() in ("ALL", "ANY", "SOME")
+        for a in node.find_all(exp.Anonymous)
+    )
+
+
 def _extract_col_parts(node: exp.Expression) -> t.Optional[t.List[str]]:
     node = IcebergSQLParser.unwrap_parens(node)
     if isinstance(node, exp.Bracket):
@@ -344,6 +384,16 @@ def _extract_col_parts(node: exp.Expression) -> t.Optional[t.List[str]]:
         if any(isinstance(e, exp.Slice) for e in (node.expressions or ())):
             return prefix
         return [*prefix, "[]"]
+    if isinstance(node, exp.Anonymous) and (node.name or "").upper() in (
+        "LIST_EXTRACT",
+        "ARRAY_EXTRACT",
+        "ELEMENT_AT",
+    ):
+        if node.expressions:
+            prefix = _extract_col_parts(node.expressions[0])
+            if prefix is not None:
+                return [*prefix, "[]"]
+        return None
     if isinstance(node, exp.Dot):
         prefix = _extract_col_parts(node.this)
         rhs = node.expression
@@ -549,8 +599,11 @@ class _FloatNaNRewriter:
         self.subq_all_by_scope: t.Dict[t.Any, t.Dict[str, t.Set[str]]] = {}
         self.resolved_nodes: t.Set[int] = set()
         self._expr_kind_cache: t.Dict[t.Tuple[int, t.Optional[int]], str] = {}
+        self._resolving_unnests: t.Set[int] = set()
 
     def rewrite(self) -> None:
+        if not has_ordering_comparisons(self.parsed_ast):
+            return
         has_float_cast = any(
             isinstance(c.to, exp.DataType)
             and (
@@ -564,7 +617,18 @@ class _FloatNaNRewriter:
         )
         has_sci_float_lit = any(_is_scientific_float_literal(lit) for lit in self.parsed_ast.find_all(exp.Literal))
         has_div = self.parsed_ast.find(exp.Div) is not None
-        if not self.tid_floats and not self.alias_floats and not has_float_cast and not has_sci_float_lit and not has_div:
+        has_always_float_fn = (
+            (bool(_ALWAYS_FLOAT_EXPRS) and self.parsed_ast.find(*_ALWAYS_FLOAT_EXPRS) is not None)
+            or any(_is_always_float_anon_name((a.name or "").upper()) for a in self.parsed_ast.find_all(exp.Anonymous))
+        )
+        if (
+            not self.tid_floats
+            and not self.alias_floats
+            and not has_float_cast
+            and not has_sci_float_lit
+            and not has_div
+            and not has_always_float_fn
+        ):
             return
 
         self._resolve_query_node(self.parsed_ast)
@@ -603,10 +667,47 @@ class _FloatNaNRewriter:
                 sources.append(j.this)
         matched = []
         for src in sources:
-            src_alias_l = src.alias_or_name.lower() if src.alias_or_name else None
+            tbl_alias_node = src.args.get("alias")
+            if isinstance(src, exp.Lateral) and isinstance(src.this, exp.Unnest) and tbl_alias_node is None:
+                tbl_alias_node = src.this.args.get("alias")
+            src_alias_l = (
+                tbl_alias_node.name.lower()
+                if isinstance(tbl_alias_node, exp.TableAlias) and tbl_alias_node.name
+                else (src.alias_or_name.lower() if src.alias_or_name else None)
+            )
             if rel_alias_lower is not None and src_alias_l != rel_alias_lower:
                 continue
-            if isinstance(src, exp.Subquery):
+            if isinstance(src, exp.Unnest) or (isinstance(src, exp.Lateral) and isinstance(src.this, exp.Unnest)):
+                unnest_node = src if isinstance(src, exp.Unnest) else src.this
+                if id(unnest_node) in self._resolving_unnests:
+                    continue
+                self._resolving_unnests.add(id(unnest_node))
+                try:
+                    alias_cols = (
+                        [c.name.lower() for c in tbl_alias_node.columns if getattr(c, "name", None)]
+                        if isinstance(tbl_alias_node, exp.TableAlias) and tbl_alias_node.columns
+                        else []
+                    )
+                    u_exprs = unnest_node.expressions or ()
+                    u_pos: t.List[OrderedColInfo] = []
+                    for idx, arg_expr in enumerate(u_exprs):
+                        if idx < len(alias_cols):
+                            cname = alias_cols[idx]
+                        elif (
+                            isinstance(tbl_alias_node, exp.TableAlias)
+                            and tbl_alias_node.name
+                            and len(u_exprs) == 1
+                        ):
+                            cname = tbl_alias_node.name.lower()
+                        else:
+                            cname = "unnest"
+                        ekind, sf, snn, sa = self._unnest_elem_info(arg_expr, sel)
+                        u_pos.append((cname, ekind, sf, snn, sa))
+                    u_f, u_nn, u_all = _pos_to_col_sets(u_pos)
+                    matched.append((None, src_alias_l, u_f, u_nn, u_all, u_pos))
+                finally:
+                    self._resolving_unnests.discard(id(unnest_node))
+            elif isinstance(src, exp.Subquery):
                 matched.append((
                     None,
                     src_alias_l,
@@ -843,17 +944,28 @@ class _FloatNaNRewriter:
         node: exp.Expression,
         start_scope: t.Optional[exp.Expression],
     ) -> t.Tuple[t.Set[str], t.Set[str], t.Set[str]]:
-        parts = _extract_col_parts(node)
+        unwrapped = IcebergSQLParser.unwrap_parens(node)
+        if isinstance(unwrapped, exp.Unnest) and unwrapped.expressions:
+            _, sub_f, sub_nn, sub_a = self._unnest_elem_info(unwrapped.expressions[0], start_scope)
+            return sub_f, sub_nn, sub_a
+        parts = _extract_col_parts(unwrapped)
         if not parts:
             return set(), set(), set()
-        parts_lower = [p.lower() for p in parts]
+        return self._subpaths_for_parts([p.lower() for p in parts], unwrapped, start_scope)
+
+    def _subpaths_for_parts(
+        self,
+        parts_lower: t.List[str],
+        ref_node: exp.Expression,
+        start_scope: t.Optional[exp.Expression],
+    ) -> t.Tuple[t.Set[str], t.Set[str], t.Set[str]]:
         float_subpaths: t.Set[str] = set()
         nn_subpaths: t.Set[str] = set()
         all_subpaths: t.Set[str] = set()
         curr = start_scope
         while True:
             if isinstance(curr, exp.Select):
-                rel_sources = self._direct_relation_sources(curr, None, ref_node=node)
+                rel_sources = self._direct_relation_sources(curr, None, ref_node=ref_node)
                 matched_qual = False
                 if len(parts_lower) >= 2:
                     for tbl_node, rel_alias, fset, nnset, aset, _ in rel_sources:
@@ -891,6 +1003,51 @@ class _FloatNaNRewriter:
             else:
                 break
         return float_subpaths, nn_subpaths, all_subpaths
+
+    def _container_element_kind(
+        self,
+        container_expr: exp.Expression,
+        start_scope: t.Optional[exp.Expression],
+    ) -> str:
+        base_u = IcebergSQLParser.unwrap_parens(container_expr)
+        if isinstance(base_u, exp.Array):
+            if not base_u.expressions:
+                return "null"
+            kinds = [self._expr_type_kind(e, start_scope) for e in base_u.expressions]
+            res = kinds[0]
+            for ek in kinds[1:]:
+                res = _merge_kinds(res, ek)
+            return res
+        if isinstance(base_u, (exp.VarMap, exp.Map)):
+            vals = base_u.args.get("values")
+            val_exprs = vals.expressions if isinstance(vals, exp.Array) else (vals if isinstance(vals, list) else None)
+            if val_exprs is not None:
+                if not val_exprs:
+                    return "null"
+                kinds = [self._expr_type_kind(e, start_scope) for e in val_exprs]
+                res = kinds[0]
+                for ek in kinds[1:]:
+                    res = _merge_kinds(res, ek)
+                return res
+            return "other"
+        parts = _extract_col_parts(base_u)
+        if parts is not None:
+            sc = start_scope if start_scope is not None else base_u.find_ancestor(*_SCOPE_TYPES)
+            return self._col_kind_for_parts([*(p.lower() for p in parts), "[]"], base_u, sc)
+        return "other"
+
+    def _unnest_elem_info(
+        self,
+        arg_expr: exp.Expression,
+        scope: t.Optional[exp.Expression],
+    ) -> t.Tuple[str, t.Set[str], t.Set[str], t.Set[str]]:
+        ekind = self._container_element_kind(arg_expr, scope)
+        parts = _extract_col_parts(arg_expr)
+        if parts is not None:
+            sub_f, sub_nn, sub_a = self._subpaths_for_parts([*(p.lower() for p in parts), "[]"], arg_expr, scope)
+        else:
+            sub_f, sub_nn, sub_a = set(), set(), set()
+        return ekind, sub_f, sub_nn, sub_a
 
     def _expr_type_kind(
         self,
@@ -939,32 +1096,14 @@ class _FloatNaNRewriter:
                     return self._expr_type_kind(resolved_struct_field, start_scope)
             sc = start_scope if start_scope is not None else unwrapped.find_ancestor(*_SCOPE_TYPES)
             return self._col_kind_in_scope(unwrapped, sc)
+        if isinstance(unwrapped, exp.Unnest):
+            if unwrapped.expressions:
+                return self._unnest_elem_info(unwrapped.expressions[0], start_scope)[0]
+            return "other"
         if isinstance(unwrapped, exp.Bracket):
             if any(isinstance(e, exp.Slice) for e in (unwrapped.expressions or ())):
                 return "other"
-            base_u = IcebergSQLParser.unwrap_parens(unwrapped.this)
-            if isinstance(base_u, exp.Array):
-                if not base_u.expressions:
-                    return "null"
-                kinds = [self._expr_type_kind(e, start_scope) for e in base_u.expressions]
-                res = kinds[0]
-                for ek in kinds[1:]:
-                    res = _merge_kinds(res, ek)
-                return res
-            if isinstance(base_u, (exp.VarMap, exp.Map)):
-                vals = base_u.args.get("values")
-                val_exprs = vals.expressions if isinstance(vals, exp.Array) else (vals if isinstance(vals, list) else None)
-                if val_exprs is not None:
-                    if not val_exprs:
-                        return "null"
-                    kinds = [self._expr_type_kind(e, start_scope) for e in val_exprs]
-                    res = kinds[0]
-                    for ek in kinds[1:]:
-                        res = _merge_kinds(res, ek)
-                    return res
-                return "other"
-            sc = start_scope if start_scope is not None else unwrapped.find_ancestor(*_SCOPE_TYPES)
-            return self._col_kind_in_scope(unwrapped, sc)
+            return self._container_element_kind(unwrapped.this, start_scope)
         if isinstance(unwrapped, (exp.Subquery, exp.Select, exp.SetOperation, exp.Values)):
             qid = id(unwrapped.this) if isinstance(unwrapped, exp.Subquery) else id(unwrapped)
             pos = self.query_pos_cols.get(qid)
@@ -994,6 +1133,16 @@ class _FloatNaNRewriter:
                     res = _merge_kinds(res, ek)
                 return res
             return self._expr_type_kind(unwrapped.this, start_scope)
+        if _ALWAYS_FLOAT_EXPRS and isinstance(unwrapped, _ALWAYS_FLOAT_EXPRS):
+            args: t.List[exp.Expression] = []
+            if unwrapped.this is not None:
+                args.append(unwrapped.this)
+            if unwrapped.expression is not None:
+                args.append(unwrapped.expression)
+            args.extend(e for e in (unwrapped.expressions or ()) if e is not None)
+            if args and all(self._expr_type_kind(a, start_scope) in ("float", "numeric", "null") for a in args):
+                return "float"
+            return "other"
         if isinstance(unwrapped, _UNARY_FLOAT_EXPRS):
             return self._expr_type_kind(unwrapped.this, start_scope)
         if _LAG_LEAD_EXPRS and isinstance(unwrapped, _LAG_LEAD_EXPRS):
@@ -1004,25 +1153,28 @@ class _FloatNaNRewriter:
             for extra_k in kinds[1:]:
                 k = _merge_kinds(k, extra_k)
             return k
-        if _BINARY_FLOAT_EXPRS and isinstance(unwrapped, _BINARY_FLOAT_EXPRS):
-            return (
-                "float"
-                if (self._is_float_expr(unwrapped.this, start_scope) or self._is_float_expr(unwrapped.expression, start_scope))
-                else "numeric"
-            )
         if isinstance(unwrapped, exp.Anonymous):
             fname = (unwrapped.name or "").upper()
-            if fname.startswith(
-                ("STDDEV", "VARIANCE", "VAR_", "MEDIAN", "QUANTILE", "PERCENTILE", "ARG_MAX", "ARG_MIN", "CORR")
-            ):
-                args_to_check = unwrapped.expressions[:2] if fname.startswith("CORR") else unwrapped.expressions[:1]
-                return "float" if any(self._is_float_expr(arg, start_scope) for arg in args_to_check) else "numeric"
+            if fname in ("LIST_EXTRACT", "ARRAY_EXTRACT", "ELEMENT_AT"):
+                if unwrapped.expressions:
+                    return self._container_element_kind(unwrapped.expressions[0], start_scope)
+                return "other"
+            if _is_always_float_anon_name(fname):
+                if unwrapped.expressions and all(
+                    self._expr_type_kind(arg, start_scope) in ("float", "numeric", "null")
+                    for arg in unwrapped.expressions
+                ):
+                    return "float"
+                return "other"
+            if fname.startswith(("MEDIAN", "QUANTILE", "PERCENTILE", "ARG_MAX", "ARG_MIN")):
+                return (
+                    "float"
+                    if any(self._is_float_expr(arg, start_scope) for arg in unwrapped.expressions[:1])
+                    else "numeric"
+                )
             if fname in (
                 "FLOOR", "CEIL", "CEILING", "TRUNC", "TRUNCATE",
-                "SQRT", "CBRT", "EXP", "LN", "LOG", "LOG2", "LOG10",
-                "POW", "POWER", "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN", "ATAN2",
-                "SINH", "COSH", "TANH", "HYPOT", "FMOD", "MODE",
-                "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE", "LAG", "LEAD",
+                "MODE", "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE", "LAG", "LEAD",
             ):
                 return "float" if any(self._is_float_expr(arg, start_scope) for arg in unwrapped.expressions) else "numeric"
             return "other"
@@ -1167,7 +1319,33 @@ class _FloatNaNRewriter:
         left_id, right_id = id(node.left), id(node.right)
         lpos = self.query_pos_cols.get(left_id)
         rpos = self.query_pos_cols.get(right_id)
-        if lpos is not None and rpos is not None and len(lpos) == len(rpos):
+        is_by_name = bool(node.args.get("by_name"))
+        if is_by_name and lpos is not None and rpos is not None and all(e[0] for e in lpos) and all(e[0] for e in rpos):
+            l_by_name = {e[0]: e for e in lpos}
+            r_by_name = {e[0]: e for e in rpos}
+            ordered_names = list(l_by_name.keys()) + [k for k in r_by_name if k not in l_by_name]
+            merged_pos = []
+            for col_name in ordered_names:
+                l_entry = l_by_name.get(col_name)
+                r_entry = r_by_name.get(col_name)
+                if l_entry is not None and r_entry is not None:
+                    merged_nn_sub = l_entry[3] | r_entry[3]
+                    merged_f_sub = (l_entry[2] | r_entry[2]) - merged_nn_sub
+                    merged_pos.append((
+                        col_name,
+                        _merge_kinds(l_entry[1], r_entry[1]),
+                        merged_f_sub,
+                        merged_nn_sub,
+                        l_entry[4] | r_entry[4],
+                    ))
+                else:
+                    merged_pos.append(l_entry if l_entry is not None else r_entry)
+            self.query_pos_cols[id(node)] = merged_pos
+            out_f, out_nn, out_a = _pos_to_col_sets(merged_pos)
+            self.query_float_cols[id(node)] = out_f
+            self.query_non_num_cols[id(node)] = out_nn
+            self.query_all_cols[id(node)] = out_a
+        elif not is_by_name and lpos is not None and rpos is not None and len(lpos) == len(rpos):
             merged_pos = []
             for l_entry, r_entry in zip(lpos, rpos):
                 merged_nn_sub = l_entry[3] | r_entry[3]
@@ -1212,18 +1390,95 @@ class _FloatNaNRewriter:
         for proj in node.expressions:
             if isinstance(proj, exp.Star) or (isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star)):
                 rel_l = proj.table.lower() if isinstance(proj, exp.Column) and proj.table else None
+                star_node = proj if isinstance(proj, exp.Star) else proj.this
                 direct = self._direct_relation_sources(node, rel_l, ref_node=proj)
+                star_f: t.Set[str] = set()
+                star_nn: t.Set[str] = set()
+                star_all: t.Set[str] = set()
+                star_pos: t.Optional[t.List[OrderedColInfo]] = [] if direct else None
                 for _, _, fset, nnset, aset, src_pos in direct:
-                    out_set.update(fset)
-                    out_nn.update(nnset)
-                    out_all.update(aset)
-                    if pos_list is not None:
+                    star_f.update(fset)
+                    star_nn.update(nnset)
+                    star_all.update(aset)
+                    if star_pos is not None:
                         if src_pos is not None:
-                            pos_list.extend(src_pos)
+                            star_pos.extend(src_pos)
                         else:
-                            pos_list = None
-                if not direct:
-                    pos_list = None
+                            star_pos = None
+
+                except_cols = star_node.args.get("except_") or ()
+                if except_cols:
+                    excl = {e.name.lower() for e in except_cols if getattr(e, "name", None)}
+                    star_f = {p for p in star_f if p not in excl and p.split(".", 1)[0] not in excl}
+                    star_nn = {p for p in star_nn if p not in excl and p.split(".", 1)[0] not in excl}
+                    star_all = {p for p in star_all if p not in excl and p.split(".", 1)[0] not in excl}
+                    if star_pos is not None:
+                        star_pos = [entry for entry in star_pos if entry[0] not in excl]
+
+                replace_cols = star_node.args.get("replace") or ()
+                for rep in replace_cols:
+                    if not isinstance(rep, exp.Alias) or not rep.alias:
+                        continue
+                    rname = rep.alias.lower()
+                    rkind = self._expr_type_kind(rep.this, node)
+                    rf, rnn, ra = self._expr_struct_subpaths(rep.this, node)
+                    prefix = f"{rname}."
+                    star_f = {p for p in star_f if p != rname and not p.startswith(prefix)}
+                    star_nn = {p for p in star_nn if p != rname and not p.startswith(prefix)}
+                    star_all = {p for p in star_all if p != rname and not p.startswith(prefix)}
+                    star_all.add(rname)
+                    if rkind == "float":
+                        star_f.add(rname)
+                    elif rkind == "other":
+                        star_nn.add(rname)
+                    for sp in rf:
+                        star_f.add(f"{prefix}{sp}")
+                    for sp in rnn:
+                        star_nn.add(f"{prefix}{sp}")
+                    for sp in ra:
+                        star_all.add(f"{prefix}{sp}")
+                    if star_pos is not None:
+                        star_pos = [
+                            (rname, rkind, rf, rnn, ra) if entry[0] == rname else entry
+                            for entry in star_pos
+                        ]
+
+                rename_cols = star_node.args.get("rename") or ()
+                for ren in rename_cols:
+                    if not isinstance(ren, exp.Alias) or not getattr(ren.this, "name", None) or not ren.alias:
+                        continue
+                    old_n = ren.this.name.lower()
+                    new_n = ren.alias.lower()
+                    if old_n == new_n:
+                        continue
+                    old_prefix = f"{old_n}."
+                    new_prefix = f"{new_n}."
+                    star_f = {
+                        (new_n if p == old_n else f"{new_prefix}{p[len(old_prefix):]}" if p.startswith(old_prefix) else p)
+                        for p in star_f
+                    }
+                    star_nn = {
+                        (new_n if p == old_n else f"{new_prefix}{p[len(old_prefix):]}" if p.startswith(old_prefix) else p)
+                        for p in star_nn
+                    }
+                    star_all = {
+                        (new_n if p == old_n else f"{new_prefix}{p[len(old_prefix):]}" if p.startswith(old_prefix) else p)
+                        for p in star_all
+                    }
+                    if star_pos is not None:
+                        star_pos = [
+                            (new_n, entry[1], entry[2], entry[3], entry[4]) if entry[0] == old_n else entry
+                            for entry in star_pos
+                        ]
+
+                out_set.update(star_f)
+                out_nn.update(star_nn)
+                out_all.update(star_all)
+                if pos_list is not None:
+                    if star_pos is not None:
+                        pos_list.extend(star_pos)
+                    else:
+                        pos_list = None
             elif isinstance(proj, exp.Alias):
                 kind = self._expr_type_kind(proj.this, node)
                 sub_f, sub_nn, sub_a = self._expr_struct_subpaths(proj.this, node)
@@ -1311,7 +1566,7 @@ class _FloatNaNRewriter:
             key=_ancestor_depth,
             reverse=True,
         ):
-            if bet_node.find(exp.Any, exp.All) is not None:
+            if _contains_quantified_expr(bet_node):
                 continue
             bet_scope = bet_node.find_ancestor(*_SCOPE_TYPES)
             if (
@@ -1351,14 +1606,16 @@ class _FloatNaNRewriter:
         cmp_scope: t.Optional[exp.Expression],
         quant_idx: int,
     ) -> bool:
-        if cmp_node.this.find(exp.Any, exp.All) is not None:
+        if _contains_quantified_expr(cmp_node.this):
             return False
-        quant = cmp_node.expression
-        is_all = isinstance(quant, exp.All)
-        inner = quant.this
+        parsed_quant = _extract_quantified_rhs(cmp_node.expression)
+        if parsed_quant is None:
+            return False
+        is_all, inner = parsed_quant
         rhs_inner = inner.this if isinstance(inner, exp.Subquery) else inner
         lhs_is_float = self._is_float_expr(cmp_node.this, cmp_scope)
-        if isinstance(rhs_inner, (exp.Select, exp.SetOperation, exp.Values)):
+        is_array_rhs = not isinstance(rhs_inner, (exp.Select, exp.SetOperation, exp.Values))
+        if not is_array_rhs:
             rhs_is_float = self._is_float_expr(rhs_inner, cmp_scope)
         else:
             rhs_u = IcebergSQLParser.unwrap_parens(rhs_inner)
@@ -1380,7 +1637,7 @@ class _FloatNaNRewriter:
             this=exp.to_identifier(q_alias),
             columns=[exp.to_identifier(v_alias)],
         )
-        if isinstance(rhs_inner, (exp.Select, exp.SetOperation, exp.Values)):
+        if not is_array_rhs:
             from_src: exp.Expression = exp.Subquery(this=rhs_inner.copy(), alias=table_alias)
         else:
             from_src = exp.Unnest(expressions=[rhs_inner.copy()], alias=table_alias)
@@ -1409,7 +1666,14 @@ class _FloatNaNRewriter:
         )
         inner_sel = exp.select(inner_case).from_(from_src)
         quant_wrapped = exp.All(this=inner_sel) if is_all else exp.Any(this=exp.Subquery(this=inner_sel))
-        cmp_node.replace(exp.Paren(this=exp.EQ(this=exp.true(), expression=quant_wrapped)))
+        quant_expr: exp.Expression = exp.Paren(this=exp.EQ(this=exp.true(), expression=quant_wrapped))
+        if is_array_rhs:
+            quant_expr = exp.Paren(
+                this=exp.Case()
+                .when(exp.Is(this=exp.Paren(this=rhs_inner.copy()), expression=exp.Null()), exp.Null())
+                .else_(quant_expr)
+            )
+        cmp_node.replace(quant_expr)
         return True
 
     def _rewrite_comparisons(self) -> None:
@@ -1420,12 +1684,12 @@ class _FloatNaNRewriter:
             reverse=True,
         ):
             cmp_scope = cmp_node.find_ancestor(*_SCOPE_TYPES)
-            if isinstance(cmp_node.expression, (exp.All, exp.Any)):
+            if _extract_quantified_rhs(cmp_node.expression) is not None:
                 if self._rewrite_quantified_comparison(cmp_node, cmp_scope, quant_counter + 1):
                     quant_counter += 1
                 continue
 
-            if cmp_node.find(exp.Any, exp.All) is not None:
+            if _contains_quantified_expr(cmp_node):
                 continue
             if not (self._is_float_expr(cmp_node.this, cmp_scope) or self._is_float_expr(cmp_node.expression, cmp_scope)):
                 continue

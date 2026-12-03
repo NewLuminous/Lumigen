@@ -28,9 +28,11 @@ if t.TYPE_CHECKING:
     from pyiceberg.view import View as PyIcebergView
     from pyiceberg.expressions import BooleanExpression
 
+from engines.iceberg.arrow import empty_arrow_table
 from engines.iceberg.dialect import IcebergDuckDB
 from engines.iceberg.nan_rewrite import (
     collect_schema_path_info,
+    has_ordering_comparisons,
     rewrite_float_nan_comparisons,
 )
 from engines.iceberg.parser import IcebergSQLParser
@@ -400,6 +402,7 @@ class DuckDBQueryEngine:
         buffered_batches: t.List[pa.RecordBatch] = []
         buffered_bytes = 0
         spilled = False
+        scratch_registered = False
 
         try:
             for batch in batches:
@@ -418,8 +421,9 @@ class DuckDBQueryEngine:
                         buffered_bytes += cb.nbytes
                         if buffered_bytes > threshold:
                             self._ensure_temp_directory()
-                            empty_tbl = pa.Table.from_pylist([], schema=target_schema)
+                            empty_tbl = empty_arrow_table(target_schema)
                             self._duckdb_conn.register(scratch_name, empty_tbl)
+                            scratch_registered = True
                             self._duckdb_conn.execute(
                                 f'CREATE TEMP TABLE "{qname}" AS SELECT * FROM "{scratch_name}" WHERE 1=0'
                             )
@@ -434,9 +438,10 @@ class DuckDBQueryEngine:
                         self._duckdb_conn.register(
                             scratch_name, pa.Table.from_batches([cb], schema=target_schema)
                         )
+                        scratch_registered = True
                         self._duckdb_conn.execute(f'INSERT INTO "{qname}" SELECT * FROM "{scratch_name}"')
         finally:
-            if spilled:
+            if scratch_registered:
                 try:
                     self._duckdb_conn.unregister(scratch_name)
                 except duckdb.CatalogException:
@@ -446,7 +451,7 @@ class DuckDBQueryEngine:
             pa_tbl = (
                 pa.Table.from_batches(buffered_batches, schema=target_schema)
                 if buffered_batches
-                else pa.Table.from_pylist([], schema=target_schema)
+                else empty_arrow_table(target_schema)
             )
             self.register_temp_table(name, pa_tbl)
 
@@ -715,7 +720,16 @@ class DuckDBQueryEngine:
                     "columns",
                     [exp.Identifier(this=f.name, quoted=True) for f in view.schema().fields],
                 )
-            subquery = exp.Subquery(this=view_ast, alias=alias_node)
+            pivots = table_exp.args.get("pivots")
+            sample = table_exp.args.get("sample")
+            laterals = table_exp.args.get("laterals")
+            subquery = exp.Subquery(
+                this=view_ast,
+                alias=alias_node,
+                pivots=[p.copy() for p in pivots] if pivots else None,
+                sample=sample.copy() if sample is not None else None,
+                laterals=[lat.copy() for lat in laterals] if laterals else None,
+            )
             table_exp.replace(subquery)
 
     def _extract_selected_fields(
@@ -939,7 +953,7 @@ class DuckDBQueryEngine:
             projected_col_names = None
 
         if schema_only or scan_limit == 0:
-            empty_tbl = pa.Table.from_pylist([], schema=arrow_schema)
+            empty_tbl = empty_arrow_table(arrow_schema)
             self.register_temp_table(temp_table, empty_tbl)
             return empty_tbl if materialize else None
 
@@ -1006,7 +1020,7 @@ class DuckDBQueryEngine:
             combined_tbl = (
                 pa.concat_tables([tbl.cast(arrow_schema) for tbl in uncommitted_pa_tables])
                 if uncommitted_pa_tables
-                else pa.Table.from_pylist([], schema=arrow_schema)
+                else empty_arrow_table(arrow_schema)
             )
             self.register_temp_table(temp_table, combined_tbl)
             return None
@@ -1020,7 +1034,7 @@ class DuckDBQueryEngine:
             combined = (
                 pa.concat_tables(tables_to_concat)
                 if tables_to_concat
-                else pa.Table.from_pylist([], schema=target_schema)
+                else empty_arrow_table(target_schema)
             )
             self.register_temp_table(temp_table, combined)
             return combined
@@ -1068,19 +1082,21 @@ class DuckDBQueryEngine:
         selected_fields_map = self._extract_selected_fields(parsed_ast, extractor, tbl_dict, exclude_ids)
         scan_limit = IcebergSQLParser.extract_pushable_limit(parsed_ast, len(tbl_dict)) if not schema_only else None
 
+        needs_nan_rewrite = has_ordering_comparisons(parsed_ast)
         float_cols_by_tid: t.Dict[int, t.Set[str]] = {}
         non_numeric_cols_by_tid: t.Dict[int, t.Set[str]] = {}
         all_cols_by_tid: t.Dict[int, t.Set[str]] = {}
         ordered_cols_by_tid: t.Dict[int, t.List[t.Tuple[t.Optional[str], str, t.Set[str], t.Set[str], t.Set[str]]]] = {}
-        for tid, (origin_table, _, _, _) in tbl_dict.items():
-            tbl_fields = self.load_table(origin_table).schema().fields
-            fcols, nncols, acols, ocols = collect_schema_path_info(tbl_fields)
-            if fcols:
-                float_cols_by_tid[tid] = fcols
-            if nncols:
-                non_numeric_cols_by_tid[tid] = nncols
-            all_cols_by_tid[tid] = acols
-            ordered_cols_by_tid[tid] = ocols
+        if needs_nan_rewrite:
+            for tid, (origin_table, _, _, _) in tbl_dict.items():
+                tbl_fields = self.load_table(origin_table).schema().fields
+                fcols, nncols, acols, ocols = collect_schema_path_info(tbl_fields)
+                if fcols:
+                    float_cols_by_tid[tid] = fcols
+                if nncols:
+                    non_numeric_cols_by_tid[tid] = nncols
+                all_cols_by_tid[tid] = acols
+                ordered_cols_by_tid[tid] = ocols
 
         # Note: columns in AST are modified in-place
         for column_exp in parsed_ast.find_all(exp.Column):
@@ -1147,17 +1163,18 @@ class DuckDBQueryEngine:
             table_exp.args["db"] = None
             table_exp.args["this"] = exp.Identifier(this=temp_table, quoted=False)
 
-        self.rewrite_float_nan_comparisons(
-            parsed_ast,
-            extractor=extractor,
-            float_cols_by_tid=float_cols_by_tid,
-            float_cols_by_alias=extra_float_cols_by_alias,
-            all_cols_by_tid=all_cols_by_tid,
-            all_cols_by_alias=extra_all_cols_by_alias,
-            non_numeric_cols_by_tid=non_numeric_cols_by_tid,
-            non_numeric_cols_by_alias=extra_non_numeric_cols_by_alias,
-            ordered_cols_by_tid=ordered_cols_by_tid,
-        )
+        if needs_nan_rewrite:
+            self.rewrite_float_nan_comparisons(
+                parsed_ast,
+                extractor=extractor,
+                float_cols_by_tid=float_cols_by_tid,
+                float_cols_by_alias=extra_float_cols_by_alias,
+                all_cols_by_tid=all_cols_by_tid,
+                all_cols_by_alias=extra_all_cols_by_alias,
+                non_numeric_cols_by_tid=non_numeric_cols_by_tid,
+                non_numeric_cols_by_alias=extra_non_numeric_cols_by_alias,
+                ordered_cols_by_tid=ordered_cols_by_tid,
+            )
 
         for tid, (origin_table, temp_table, condition_node, table_alias) in tbl_dict.items():
             if temp_table not in self._registered_tables and temp_table not in self._temp_tables:

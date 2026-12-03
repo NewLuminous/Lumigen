@@ -1,3 +1,4 @@
+import datetime
 import math
 import unittest
 from unittest.mock import patch
@@ -1429,6 +1430,143 @@ class TestIcebergDML(IcebergTestCase):
                 """)
         finally:
             cur.close()
+
+    def test_merge_timestamptz_source_into_date_and_timestamp_ntz_target_under_non_utc_tz(self):
+        with self.subTest("date_target_timestamptz_source"):
+            self.cursor._query.conn.execute("SET TimeZone = 'Asia/Ho_Chi_Minh'")
+            self.cursor.execute("CREATE TABLE db.m_tz_dt (d DATE, v INT)")
+            self.cursor.execute("INSERT INTO db.m_tz_dt VALUES (DATE '2024-01-01', 1)")
+            self.cursor.execute(
+                """
+                MERGE INTO db.m_tz_dt t
+                USING (SELECT TIMESTAMPTZ '2024-01-01 00:00:00+07:00' AS d, 10 AS v) s
+                ON t.d = s.d
+                WHEN MATCHED THEN UPDATE SET v = s.v
+                WHEN NOT MATCHED THEN INSERT VALUES (CAST(s.d AS DATE), s.v)
+                """
+            )
+            self.cursor.execute("SELECT d, v FROM db.m_tz_dt ORDER BY d, v")
+            self.assertEqual(self.cursor.fetchall(), [(datetime.date(2024, 1, 1), 10)])
+
+        with self.subTest("timestamp_ntz_target_timestamptz_source"):
+            self.cursor._query.conn.execute("SET TimeZone = 'America/New_York'")
+            self.cursor.execute("CREATE TABLE db.m_tz_ts (ts TIMESTAMP_NTZ, v INT)")
+            self.cursor.execute("INSERT INTO db.m_tz_ts VALUES (TIMESTAMP_NTZ '2024-01-01 12:00:00', 1)")
+            self.cursor.execute(
+                """
+                MERGE INTO db.m_tz_ts t
+                USING (SELECT TIMESTAMPTZ '2024-01-01 12:00:00-05:00' AS ts, 10 AS v) s
+                ON t.ts = s.ts
+                WHEN MATCHED THEN UPDATE SET v = s.v
+                WHEN NOT MATCHED THEN INSERT VALUES (CAST(s.ts AS TIMESTAMP_NTZ), s.v)
+                """
+            )
+            self.cursor.execute("SELECT ts, v FROM db.m_tz_ts ORDER BY ts, v")
+            self.assertEqual(self.cursor.fetchall(), [(datetime.datetime(2024, 1, 1, 12, 0), 10)])
+
+    def test_dml_on_quoted_column_name_containing_literal_dot(self):
+        self.cursor.execute("CREATE TABLE db.dot_tbl (id INT, `a.b` INT)")
+        self.cursor.execute("INSERT INTO db.dot_tbl VALUES (1, 10), (2, 20), (3, 30)")
+
+        with self.subTest("native_delete_on_dotted_column"):
+            self.cursor.execute("DELETE FROM db.dot_tbl WHERE `a.b` = 10")
+            self.cursor.execute("SELECT id, `a.b` FROM db.dot_tbl ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(2, 20), (3, 30)])
+
+        with self.subTest("native_update_on_dotted_column"):
+            self.cursor.execute("UPDATE db.dot_tbl SET `a.b` = 99 WHERE `a.b` = 20")
+            self.cursor.execute("SELECT id, `a.b` FROM db.dot_tbl ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(2, 99), (3, 30)])
+
+        with self.subTest("non_native_keyless_delete_with_dotted_column"):
+            self.cursor.execute("DELETE FROM db.dot_tbl WHERE id + 0 = 3")
+            self.cursor.execute("SELECT id, `a.b` FROM db.dot_tbl ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(2, 99)])
+
+        with self.subTest("merge_on_dotted_column_key"):
+            self.cursor.execute("CREATE TABLE db.dot_m (`a.b` INT, v INT)")
+            self.cursor.execute("INSERT INTO db.dot_m VALUES (1, 10), (2, 20)")
+            self.cursor.execute(
+                """
+                MERGE INTO db.dot_m t
+                USING (SELECT 1 AS `a.b`, 99 AS v) s
+                ON t.`a.b` = s.`a.b`
+                WHEN MATCHED THEN UPDATE SET v = s.v
+                """
+            )
+            self.cursor.execute("SELECT `a.b`, v FROM db.dot_m ORDER BY `a.b`")
+            self.assertEqual(self.cursor.fetchall(), [(1, 99), (2, 20)])
+
+    def test_merge_fused_group_evaluates_when_subqueries_once_via_lateral(self):
+        self.cursor.execute("CREATE TABLE db.mf_tgt (id INT, v DOUBLE, note STRING)")
+        self.cursor.execute(
+            "INSERT INTO db.mf_tgt VALUES (1, 10.0, 'a'), (2, CAST('NaN' AS DOUBLE), 'b'), (3, 30.0, 'c')"
+        )
+        self.cursor.execute("CREATE TABLE db.mf_src (id INT, v DOUBLE, note STRING)")
+        self.cursor.execute(
+            "INSERT INTO db.mf_src VALUES (1, 100.0, 's1'), (2, 200.0, 's2'), (3, 300.0, 's3'), (4, 400.0, 's4'), (5, 500.0, 's5')"
+        )
+        self.cursor.execute("CREATE TABLE db.mf_lkp_m (k INT)")
+        self.cursor.execute("INSERT INTO db.mf_lkp_m VALUES (1)")
+        self.cursor.execute("CREATE TABLE db.mf_lkp_i (k INT)")
+        self.cursor.execute("INSERT INTO db.mf_lkp_i VALUES (4)")
+
+        reg_calls = []
+        orig_reg = self.cursor._query.register_single_table
+
+        def spy_reg(origin_table, *args, **kwargs):
+            reg_calls.append(origin_table)
+            return orig_reg(origin_table, *args, **kwargs)
+
+        with patch.object(self.cursor._query, "register_single_table", side_effect=spy_reg):
+            self.cursor.execute(
+                """
+                MERGE INTO db.mf_tgt t
+                USING db.mf_src s
+                ON t.id = s.id
+                WHEN MATCHED AND t.id IN (SELECT k FROM db.mf_lkp_m) THEN UPDATE SET v = s.v, note = 'upd1'
+                WHEN MATCHED AND t.v > 25.0 THEN DELETE
+                WHEN NOT MATCHED AND s.id IN (SELECT k FROM db.mf_lkp_i) THEN INSERT (id, v, note) VALUES (s.id, s.v, 'ins4')
+                WHEN NOT MATCHED THEN INSERT (id, v, note) VALUES (s.id, s.v + 1.0, s.note)
+                """
+            )
+
+        self.assertEqual(reg_calls.count("db.mf_lkp_m"), 1)
+        self.assertEqual(reg_calls.count("db.mf_lkp_i"), 1)
+        self.cursor.execute("SELECT id, v, note FROM db.mf_tgt ORDER BY id")
+        rows = self.cursor.fetchall()
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[0], (1, 100.0, "upd1"))
+        self.assertEqual(rows[1][0], 2)
+        self.assertTrue(math.isnan(rows[1][1]))
+        self.assertEqual(rows[2], (4, 400.0, "ins4"))
+        self.assertEqual(rows[3], (5, 501.0, "s5"))
+
+    def test_truncate_table_partition_validation_and_non_native_partitions(self):
+        self.cursor.execute("CREATE TABLE db.tr_unpart (id INT)")
+        with self.assertRaises(ValueError):
+            self.cursor.execute("TRUNCATE TABLE db.tr_unpart PARTITION (id = 1)")
+
+        self.cursor.execute("CREATE TABLE db.tr_p (id INT, p INT) PARTITIONED BY (p)")
+        self.cursor.execute("CREATE TABLE db.tr_p2 (id INT, p INT) PARTITIONED BY (p)")
+        with self.assertRaises(ValueError):
+            self.cursor.execute("TRUNCATE TABLE db.tr_p, db.tr_p2 PARTITION (p = 1)")
+        with self.assertRaises(ValueError):
+            self.cursor.execute("TRUNCATE TABLE db.tr_p PARTITION (id = 1)")
+        with self.assertRaises(ValueError):
+            self.cursor.execute("TRUNCATE TABLE db.tr_p PARTITION (p > 1)")
+
+        self.cursor.execute("CREATE TABLE db.tr_null (id INT, p INT) PARTITIONED BY (p)")
+        self.cursor.execute("INSERT INTO db.tr_null VALUES (1, NULL), (2, 1), (3, 2)")
+        self.cursor.execute("TRUNCATE TABLE db.tr_null PARTITION (p = NULL)")
+        self.cursor.execute("SELECT id, p FROM db.tr_null ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(2, 1), (3, 2)])
+
+        self.cursor.execute("CREATE TABLE db.tr_dot (id INT, `p.k` INT) PARTITIONED BY (`p.k`)")
+        self.cursor.execute("INSERT INTO db.tr_dot VALUES (1, 1), (2, 2)")
+        self.cursor.execute("TRUNCATE TABLE db.tr_dot PARTITION (`p.k` = 1)")
+        self.cursor.execute("SELECT id, `p.k` FROM db.tr_dot ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(2, 2)])
 
 
 if __name__ == "__main__":

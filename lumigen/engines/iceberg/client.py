@@ -19,6 +19,7 @@ from engines.iceberg.transaction import (
     DMLOperation,
     StagedOperation,
     WAPTransactionManager,
+    validate_flush_threshold_bytes,
 )
 from engines.iceberg.query import (
     DEFAULT_SPILL_THRESHOLD_BYTES,
@@ -54,6 +55,7 @@ class IcebergCursor:
         self._catalog = catalog
         self.dialect = Iceberg
         self._lowercase_identifiers = lowercase_identifiers
+        flush_threshold_bytes = validate_flush_threshold_bytes(flush_threshold_bytes)
         validated_threads = validate_duckdb_threads(duckdb_threads)
         spill_threshold_bytes = (
             flush_threshold_bytes if flush_threshold_bytes > 0 else DEFAULT_SPILL_THRESHOLD_BYTES
@@ -200,11 +202,12 @@ class IcebergCursor:
             existing_target = self._ddl.qualify_identifier(
                 IcebergSQLParser.extract_table_name(parsed_exp, self.dialect, lowercase=self._lowercase_identifiers)
             )
-            try:
-                if self._catalog.table_exists(existing_target):
-                    return
-            except (NoSuchNamespaceError, ValueError):
-                pass
+            for cand in iter_case_fallback_ids(existing_target, self._lowercase_identifiers):
+                try:
+                    if self._catalog.table_exists(cand):
+                        return
+                except (NoSuchNamespaceError, ValueError):
+                    continue
 
         # CREATE TABLE ... AS SELECT / VALUES
         if isinstance(parsed_exp, exp.Create) and isinstance(parsed_exp.expression, (exp.Query, exp.Values)):
@@ -222,8 +225,7 @@ class IcebergCursor:
 
         create_result = CreateTableResult()
         ctas_txn_table: t.Optional[str] = None
-        dml_target_table: t.Optional[str] = None
-        had_dml_table_state = False
+        newly_registered_dml_tables: t.List[str] = []
         try:
             # DDL operations
             is_ddl = True
@@ -236,45 +238,59 @@ class IcebergCursor:
 
             # DML operations
             if is_dml and not create_result.already_populated:
-                raw_target_table = IcebergSQLParser.extract_table_name(parsed_exp, self.dialect, lowercase=self._lowercase_identifiers)
-                iceberg_tbl = self._query.load_table(raw_target_table)
-                target_table = self._query.canonical_table_id(iceberg_tbl)
-                dml_target_table = target_table
-                had_dml_table_state = self._txn.has_table(target_table)
-                # Setup Transaction State Tracking for this table
-                self._txn.ensure_table(target_table, iceberg_tbl)
-                if is_ctas and create_result.created_new_table is not None:
-                    ctas_txn_table = target_table
-                if isinstance(parsed_exp, (exp.Insert, exp.Create)):
-                    self._rowcount = self._dml.execute_insert(
-                        parsed_exp,
-                        target_table,
-                        iceberg_tbl,
-                        is_ctas=is_ctas,
-                        reader=create_result.reader,
-                        df=df,
-                        pa_table=create_result.pa_table,
-                        is_auto_commit=is_auto_commit,
-                        props_to_set=create_result.props_to_set if create_result.props_sync_table is not None else None,
-                        props_to_remove=(
-                            create_result.props_to_remove if create_result.props_sync_table is not None else None
-                        ),
+                if isinstance(parsed_exp, exp.TruncateTable):
+                    truncate_targets = IcebergSQLParser.extract_truncate_targets(
+                        parsed_exp, self.dialect, lowercase=self._lowercase_identifiers
                     )
-                # UPDATE
-                elif isinstance(parsed_exp, exp.Update):
-                    self._rowcount = self._dml.execute_update(parsed_exp)
-                # DELETE
-                elif isinstance(parsed_exp, exp.Delete):
-                    self._rowcount = self._dml.execute_delete(parsed_exp)
-                # TRUNCATE TABLE
-                elif isinstance(parsed_exp, exp.TruncateTable):
-                    self._txn.stage(target_table, StagedOperation(action=DMLOperation.TRUNCATE, table=target_table))
-                    self._rowcount = -1
-                # MERGE INTO
-                elif isinstance(parsed_exp, exp.Merge):
-                    self._rowcount = self._dml.execute_merge(parsed_exp, df=df)
+                    if len(truncate_targets) > 1 and parsed_exp.args.get("partition") is not None:
+                        raise ValueError("TRUNCATE TABLE ... PARTITION (...) only supports a single target table.")
+                    for t_node, raw_target_table in truncate_targets:
+                        iceberg_tbl = self._query.load_table(raw_target_table)
+                        target_table = self._query.canonical_table_id(iceberg_tbl)
+                        if not self._txn.has_table(target_table):
+                            newly_registered_dml_tables.append(target_table)
+                        self._txn.ensure_table(target_table, iceberg_tbl)
+                        self._rowcount = self._dml.execute_truncate(
+                            parsed_exp, target_table, iceberg_tbl, target_node=t_node
+                        )
                 else:
-                    raise ValueError(f"Unsupported SQL statement of type: '{type(parsed_exp).__name__.upper()}'")
+                    raw_target_table = IcebergSQLParser.extract_table_name(
+                        parsed_exp, self.dialect, lowercase=self._lowercase_identifiers
+                    )
+                    iceberg_tbl = self._query.load_table(raw_target_table)
+                    target_table = self._query.canonical_table_id(iceberg_tbl)
+                    if not self._txn.has_table(target_table):
+                        newly_registered_dml_tables.append(target_table)
+                    # Setup Transaction State Tracking for this table
+                    self._txn.ensure_table(target_table, iceberg_tbl)
+                    if is_ctas and create_result.created_new_table is not None:
+                        ctas_txn_table = target_table
+                    if isinstance(parsed_exp, (exp.Insert, exp.Create)):
+                        self._rowcount = self._dml.execute_insert(
+                            parsed_exp,
+                            target_table,
+                            iceberg_tbl,
+                            is_ctas=is_ctas,
+                            reader=create_result.reader,
+                            df=df,
+                            pa_table=create_result.pa_table,
+                            is_auto_commit=is_auto_commit,
+                            props_to_set=create_result.props_to_set if create_result.props_sync_table is not None else None,
+                            props_to_remove=(
+                                create_result.props_to_remove if create_result.props_sync_table is not None else None
+                            ),
+                        )
+                    # UPDATE
+                    elif isinstance(parsed_exp, exp.Update):
+                        self._rowcount = self._dml.execute_update(parsed_exp)
+                    # DELETE
+                    elif isinstance(parsed_exp, exp.Delete):
+                        self._rowcount = self._dml.execute_delete(parsed_exp)
+                    # MERGE INTO
+                    elif isinstance(parsed_exp, exp.Merge):
+                        self._rowcount = self._dml.execute_merge(parsed_exp, df=df)
+                    else:
+                        raise ValueError(f"Unsupported SQL statement of type: '{type(parsed_exp).__name__.upper()}'")
             # DQL operation
             elif isinstance(parsed_exp, exp.Query):
                 self._last_df = self._query.execute_select(parsed_exp)
@@ -298,17 +314,18 @@ class IcebergCursor:
                     self._txn.drop_table_state(ctas_txn_table)
             if is_auto_commit:
                 self.rollback()
-            elif dml_target_table is not None and not had_dml_table_state:
-                st = self._txn.get_state(dml_target_table)
-                if (
-                    st is not None
-                    and not st.ops_queue
-                    and not st.wap_branch_created
-                    and not st.flushed_to_main
-                    and not st.pending_props_to_set
-                    and not st.pending_props_to_remove
-                ):
-                    self._txn.drop_table_state(dml_target_table)
+            else:
+                for dml_tbl in newly_registered_dml_tables:
+                    st = self._txn.get_state(dml_tbl)
+                    if (
+                        st is not None
+                        and not st.ops_queue
+                        and not st.wap_branch_created
+                        and not st.flushed_to_main
+                        and not st.pending_props_to_set
+                        and not st.pending_props_to_remove
+                    ):
+                        self._txn.drop_table_state(dml_tbl)
             raise
 
     def fetchone(self) -> t.Optional[t.Tuple]:
@@ -478,7 +495,11 @@ class IcebergConnection:
         partition_overwrite_mode: t.Optional[t.Literal["static", "dynamic"]] = None,
         duckdb_threads: t.Optional[int] = None,
     ) -> IcebergCursor:
-        threshold = self.DEFAULT_FLUSH_THRESHOLD_BYTES if flush_threshold_bytes is None else flush_threshold_bytes
+        threshold = (
+            self.DEFAULT_FLUSH_THRESHOLD_BYTES
+            if flush_threshold_bytes is None
+            else validate_flush_threshold_bytes(flush_threshold_bytes)
+        )
         mode = (
             self.partition_overwrite_mode
             if partition_overwrite_mode is None

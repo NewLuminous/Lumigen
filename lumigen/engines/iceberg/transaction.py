@@ -91,6 +91,12 @@ class TableTxnState:
         return self._queued_bytes
 
 
+def validate_flush_threshold_bytes(flush_threshold_bytes: int) -> int:
+    if isinstance(flush_threshold_bytes, bool) or not isinstance(flush_threshold_bytes, int) or flush_threshold_bytes < 0:
+        raise ValueError("flush_threshold_bytes must be a non-negative integer.")
+    return flush_threshold_bytes
+
+
 class WAPTransactionManager:
     """Manages Write-Audit-Publish (WAP) staging, coalescing, 2-phase commits, and rollbacks."""
 
@@ -101,7 +107,7 @@ class WAPTransactionManager:
         on_cleanup: t.Optional[t.Callable[[], None]] = None,
     ):
         self._load_table = load_table
-        self.flush_threshold_bytes = flush_threshold_bytes
+        self.flush_threshold_bytes = validate_flush_threshold_bytes(flush_threshold_bytes)
         self._on_cleanup = on_cleanup
 
         self._is_active: bool = False
@@ -377,9 +383,6 @@ class WAPTransactionManager:
                         matched_all = False
                         break
                 else:
-                    if lo is None and hi is None:
-                        matched_all = False
-                        break
                     if (lo is not None and val < lo) or (hi is not None and val > hi):
                         matched_all = False
                         break

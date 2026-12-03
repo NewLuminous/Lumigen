@@ -360,6 +360,8 @@ def _resolve_pushdown_column(
             if col_lower in tz_cols or col_lower in struct_cols:
                 return None
             field = schema_by_lower.get(col_lower)
+            if field is not None and not allow_nested_struct and "." in field.name:
+                return None
             return (field.name, field) if field is not None else None
         # Nested struct paths (`alias.s.a` / `s.a`) are allowed only on SELECT scans; native
         # DML disables them so NULL parent structs keep exact SQL 3VL in DuckDB.

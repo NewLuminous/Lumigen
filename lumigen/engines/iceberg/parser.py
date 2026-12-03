@@ -217,6 +217,26 @@ class IcebergSQLParser:
         return unquoted_name.lower() if lowercase else unquoted_name
 
     @staticmethod
+    def extract_truncate_targets(
+        parsed_exp: exp.TruncateTable,
+        dialect: DialectType,
+        lowercase: bool = True,
+    ) -> t.List[t.Tuple[exp.Table, str]]:
+        """Extracts all `(table_ast, formatted_name)` targets from a TRUNCATE TABLE statement."""
+        nodes = (
+            list(parsed_exp.expressions)
+            if parsed_exp.expressions
+            else ([parsed_exp.this] if parsed_exp.this is not None else [])
+        )
+        return [
+            (
+                t_node,
+                IcebergSQLParser.extract_table_name(t_node, dialect=dialect, lowercase=lowercase),
+            )
+            for t_node in nodes
+        ]
+
+    @staticmethod
     def unwrap_parens(node: exp.Expression) -> exp.Expression:
         while isinstance(node, exp.Paren):
             node = node.this

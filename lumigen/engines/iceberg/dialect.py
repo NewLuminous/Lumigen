@@ -35,6 +35,7 @@ class Iceberg(Databricks):
         exp.DataType.Type.BOOLEAN: "boolean",
         exp.DataType.Type.DATE: "date",
         exp.DataType.Type.TIME: "time",
+        # Keeps programmatic / non-Databricks AST TIMESTAMP nodes mapped; Databricks parses TIMESTAMP as TIMESTAMPTZ.
         exp.DataType.Type.TIMESTAMP: "timestamp",
         exp.DataType.Type.TIMESTAMPNTZ: "timestamp",
         exp.DataType.Type.DATETIME: "timestamp",

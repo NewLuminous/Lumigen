@@ -74,6 +74,52 @@ def _storage_type_for_extension(dtype: pa.DataType) -> pa.DataType:
     return dtype
 
 
+def _empty_arrow_array(dtype: pa.DataType) -> pa.Array:
+    """Builds an empty Arrow array without triggering PyArrow from_pylist extension errors."""
+    if isinstance(dtype, pa.BaseExtensionType):
+        return pa.ExtensionArray.from_storage(dtype, _empty_arrow_array(dtype.storage_type))
+    if pa.types.is_struct(dtype):
+        return pa.StructArray.from_arrays([_empty_arrow_array(f.type) for f in dtype], fields=list(dtype))
+    if pa.types.is_list(dtype):
+        return pa.ListArray.from_arrays(
+            pa.array([0], type=pa.int32()),
+            _empty_arrow_array(dtype.value_type),
+            type=dtype,
+        )
+    if pa.types.is_large_list(dtype):
+        return pa.LargeListArray.from_arrays(
+            pa.array([0], type=pa.int64()),
+            _empty_arrow_array(dtype.value_type),
+            type=dtype,
+        )
+    if pa.types.is_fixed_size_list(dtype):
+        return pa.FixedSizeListArray.from_arrays(_empty_arrow_array(dtype.value_type), type=dtype)
+    if pa.types.is_map(dtype):
+        entries = pa.StructArray.from_arrays(
+            [_strip_validity_bitmap(_empty_arrow_array(dtype.key_type)), _empty_arrow_array(dtype.item_type)],
+            fields=[dtype.key_field, dtype.item_field],
+        )
+        return pa.Array.from_buffers(
+            dtype,
+            0,
+            [None, pa.array([0], type=pa.int32()).buffers()[1]],
+            null_count=0,
+            children=[entries],
+        )
+    if pa.types.is_dictionary(dtype):
+        return pa.DictionaryArray.from_arrays(
+            _empty_arrow_array(dtype.index_type),
+            _empty_arrow_array(dtype.value_type),
+            ordered=dtype.ordered,
+        )
+    return pa.array([], type=dtype)
+
+
+def empty_arrow_table(schema: pa.Schema) -> pa.Table:
+    """Builds an empty Arrow table safely for arbitrary nested and extension schemas."""
+    return pa.Table.from_arrays([_empty_arrow_array(f.type) for f in schema], schema=schema)
+
+
 def _rebase_list_offsets(
     arr: pa.Array,
     *children: pa.Array,
@@ -92,6 +138,44 @@ def _rebase_list_offsets(
             offsets = pc.subtract(offsets, base)
         return offsets.cast(offset_type), sliced
     return pa.array([0], type=offset_type), [ch.slice(0, 0) for ch in children]
+
+
+def _compact_masked_list_children(
+    arr: pa.Array,
+    offsets: pa.Array,
+    *children: pa.Array,
+) -> t.Tuple[pa.Array, t.List[pa.Array]]:
+    """Strips underlying child entries for NULL list/map rows so casting ignores masked garbage."""
+    if arr.null_count == 0 or len(arr) == 0:
+        return offsets, list(children)
+    null_mask = arr.is_null()
+    starts = offsets[:-1]
+    ends = offsets[1:]
+    lengths = pc.subtract(ends, starts)
+    if not bool(pc.any(pc.and_(null_mask, pc.greater(lengths, 0))).as_py()):
+        return offsets, list(children)
+
+    new_lengths = pc.if_else(null_mask, pa.scalar(0, type=offsets.type), lengths)
+    new_offsets = pa.concat_arrays([pa.array([0], type=offsets.type), pc.cumulative_sum(new_lengths)])
+    valid_runs: t.List[t.Tuple[int, int]] = []
+    for is_null, s, e in zip(null_mask.to_pylist(), starts.to_pylist(), ends.to_pylist()):
+        if is_null or s == e:
+            continue
+        if valid_runs and valid_runs[-1][1] == s:
+            valid_runs[-1] = (valid_runs[-1][0], e)
+        else:
+            valid_runs.append((s, e))
+
+    compacted: t.List[pa.Array] = []
+    for ch in children:
+        if not valid_runs:
+            compacted.append(_empty_arrow_array(ch.type))
+        elif len(valid_runs) == 1:
+            s, e = valid_runs[0]
+            compacted.append(ch.slice(s, e - s))
+        else:
+            compacted.append(pa.concat_arrays([ch.slice(s, e - s) for s, e in valid_runs]))
+    return new_offsets, compacted
 
 
 def _unwrap_extension_storage(arr: pa.Array) -> pa.Array:
@@ -560,8 +644,20 @@ def cast_array_to_type(
         if arr.type.list_size == target_type.list_size:
             list_size = arr.type.list_size
             values = arr.values.slice(arr.offset * list_size, len(arr) * list_size)
-            cast_values = cast_array_to_type(values, target_type.value_type)
             mask = arr.is_null() if arr.null_count > 0 else None
+            child_mask: t.Optional[pa.Array] = None
+            if mask is not None and list_size > 0 and len(arr) > 0:
+                idx = pc.divide(pa.array(range(len(arr) * list_size), type=pa.int64()), list_size)
+                child_mask = pc.take(mask, idx)
+                if not pa.types.is_null(values.type):
+                    values = _apply_null_mask(values, child_mask)
+            cast_values = cast_array_to_type(values, target_type.value_type)
+            if not target_type.value_field.nullable and child_mask is not None and cast_values.null_count > 0:
+                unmasked_null = bool(pc.any(pc.and_(pc.invert(child_mask), cast_values.is_null())).as_py())
+                if not unmasked_null:
+                    placeholder = _placeholder_array(target_type.value_type, len(cast_values))
+                    cast_values = _if_else_extension_safe(child_mask, placeholder, cast_values)
+                    cast_values = _strip_validity_bitmap(cast_values)
             return pa.FixedSizeListArray.from_arrays(cast_values, type=target_type, mask=mask)
     if pa.types.is_fixed_size_list(arr.type) and (
         pa.types.is_list(target_type) or pa.types.is_large_list(target_type)
@@ -575,6 +671,7 @@ def cast_array_to_type(
         offsets, (values,) = _rebase_list_offsets(
             arr, arr.values, offset_type=pa.int64() if is_large else pa.int32()
         )
+        offsets, (values,) = _compact_masked_list_children(arr, offsets, values)
         cast_values = cast_array_to_type(values, target_type.value_type)
         mask = arr.is_null() if arr.null_count > 0 else None
         if is_large:
@@ -582,6 +679,7 @@ def cast_array_to_type(
         return pa.ListArray.from_arrays(offsets, cast_values, type=target_type, mask=mask)
     if pa.types.is_map(arr.type) and pa.types.is_map(target_type):
         offsets, (keys, items) = _rebase_list_offsets(arr, arr.keys, arr.items, offset_type=pa.int32())
+        offsets, (keys, items) = _compact_masked_list_children(arr, offsets, keys, items)
         cast_keys = cast_array_to_type(keys, target_type.key_type)
         if cast_keys.null_count > 0:
             raise pa.ArrowInvalid("Map array keys array cannot contain nulls.")

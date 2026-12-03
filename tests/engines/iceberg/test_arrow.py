@@ -1448,6 +1448,41 @@ class TestIcebergArrow(unittest.TestCase):
         casted = cast_array_to_type(arr, pa.list_(pa.uuid(), 2))
         self.assertEqual(casted.to_pylist(), [[u1, u2], None])
 
+    def test_cast_list_and_map_arrays_ignore_masked_null_child_entries(self):
+        with self.subTest("list_null_row_with_unparseable_underlying_value"):
+            offsets = pa.array([0, 1, 2], type=pa.int32())
+            vals = pa.array(["123", "not_an_int"], type=pa.string())
+            mask = pa.array([False, True], type=pa.bool_())
+            list_arr = pa.ListArray.from_arrays(offsets, vals, mask=mask)
+            out = cast_array_to_type(list_arr, pa.list_(pa.int32()))
+            self.assertEqual(out.to_pylist(), [[123], None])
+
+        with self.subTest("map_null_row_with_unparseable_underlying_value"):
+            offsets = pa.array([0, 1, 2], type=pa.int32())
+            entries = pa.StructArray.from_arrays(
+                [pa.array(["k1", "k2"], type=pa.string()), pa.array(["10", "not_int"], type=pa.string())],
+                fields=[pa.field("key", pa.string(), nullable=False), pa.field("value", pa.string())],
+            )
+            tmp_list = pa.ListArray.from_arrays(offsets, entries, mask=pa.array([False, True], type=pa.bool_()))
+            map_arr = pa.Array.from_buffers(
+                pa.map_(pa.string(), pa.string()),
+                2,
+                tmp_list.buffers()[:2],
+                null_count=1,
+                children=[entries],
+            )
+            out = cast_array_to_type(map_arr, pa.map_(pa.string(), pa.int32()))
+            self.assertEqual(out.to_pylist(), [[("k1", 10)], None])
+
+        with self.subTest("fixed_size_list_null_row_with_unparseable_child"):
+            vals = pa.array(["1", "2", "bad_1", "bad_2"], type=pa.string())
+            mask = pa.array([False, True], type=pa.bool_())
+            fsl_arr = pa.FixedSizeListArray.from_arrays(vals, list_size=2, mask=mask)
+            out = cast_array_to_type(fsl_arr, pa.list_(pa.int32(), 2))
+            self.assertEqual(out.to_pylist(), [[1, 2], None])
+            out_nn = cast_array_to_type(fsl_arr, pa.list_(pa.field("item", pa.int32(), nullable=False), 2))
+            self.assertEqual(out_nn.to_pylist(), [[1, 2], None])
+
 
 if __name__ == "__main__":
     unittest.main()
