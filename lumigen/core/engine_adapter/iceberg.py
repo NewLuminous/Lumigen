@@ -28,6 +28,7 @@ if t.TYPE_CHECKING:
     from engines.iceberg.client import IcebergConnection
 
 from core.engine_adapter.mixins import EngineAdapterMixin, FetchBatchMixin
+from engines.iceberg.dialect import Iceberg  # noqa: F401
 from utils.dataset import columns_to_types_from_df
 
 

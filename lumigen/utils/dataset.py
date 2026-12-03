@@ -517,23 +517,65 @@ def needs_conversion(old_dtype: exp.DATA_TYPE, new_dtype: exp.DATA_TYPE):
     return not old_dtype.is_type(new_dtype)
 
 def cast_pandas(df: pd.DataFrame, column_name: str, dtype: str) -> pd.Series:
+    base_dtype = extract_name_wo_params(dtype).strip().lower()
     mapping = {
+        "tinyint": "int8",
+        "smallint": "int16",
+        "int": "int",
         "integer": "int",
+        "bigint": "int64",
+        "long": "int64",
+        "float": "float",
+        "double": "double",
         "decimal": "double",
+        "numeric": "double",
+        "bool": "bool",
+        "boolean": "bool",
+        "string": "string",
+        "varchar": "string",
+        "char": "string",
+        "text": "string",
+        "nvarchar": "string",
+        "nchar": "string",
         "binary": "bytes",
+        "varbinary": "bytes",
         "date": "datetime64[D]",
         "timestamp": "datetime64[ns]",
         "timestamp_ntz": "datetime64[ns]",
+        "timestamp without time zone": "datetime64[ns]",
+        "timestamptz": "datetime64[ns, UTC]",
+        "timestamp_ltz": "datetime64[ns, UTC]",
+        "timestamp with time zone": "datetime64[ns, UTC]",
+        "datetime": "datetime64[ns]",
         "interval": "timedelta64[ns]",
     }
-    dtype = mapping.get(dtype, dtype)
-    if dtype == "datetime64[D]":
-        return df[column_name].values.astype(dtype)
-    elif dtype == "array":
-        return df[column_name].map(list, na_action="ignore")
-    elif dtype == "map":
-        return df[column_name].map(dict, na_action="ignore")
-    return df[column_name].astype(dtype)
+    series = df[column_name]
+    if base_dtype == "array":
+        return series.map(list, na_action="ignore")
+    if base_dtype in ("map", "struct"):
+        return series.map(dict, na_action="ignore")
+
+    mapped_dtype = mapping.get(base_dtype, dtype)
+    if mapped_dtype == "datetime64[D]":
+        return series.values.astype(mapped_dtype)
+    if mapped_dtype == "datetime64[ns, UTC]":
+        return pd.to_datetime(series, utc=True)
+    if mapped_dtype == "bytes":
+        return series.map(
+            lambda x: x if isinstance(x, bytes) else (bytes(x) if isinstance(x, (bytearray, memoryview)) else str(x).encode()),
+            na_action="ignore",
+        )
+    if series.isna().any():
+        nullable_mapping = {
+            "int8": "Int8",
+            "int16": "Int16",
+            "int32": "Int32",
+            "int": "Int64",
+            "int64": "Int64",
+            "bool": "boolean",
+        }
+        mapped_dtype = nullable_mapping.get(mapped_dtype, mapped_dtype)
+    return series.astype(mapped_dtype)
 
 def get_spark_data_type(data_type: str, data_type_params: t.Optional[t.List[t.Any]] = None):
     from pyspark.sql.types import _parse_datatype_string
@@ -543,7 +585,8 @@ def get_spark_data_type(data_type: str, data_type_params: t.Optional[t.List[t.An
 
     ddl = data_type
     if data_type_params:
-        if data_type.startswith("array") or data_type.startswith("map"):
+        data_type_lower = data_type.lower()
+        if data_type_lower.startswith("array") or data_type_lower.startswith("map") or data_type_lower.startswith("struct"):
             ddl = ddl + f"""<{','.join(str(p) for p in data_type_params)}>"""
         else:
             ddl = ddl + f"""({','.join(str(p) for p in data_type_params)})"""
