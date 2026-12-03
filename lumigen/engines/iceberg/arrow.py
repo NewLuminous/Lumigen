@@ -729,6 +729,33 @@ def repeat_arrow_scalar(val: t.Any, num_rows: int, target_type: pa.DataType) -> 
             pa.array([raw_bytes], type=pa.binary(16)),
         )[0]
         return pa.repeat(typed_scalar, num_rows)
+    if pa.types.is_map(target_type):
+        items = list(val.items()) if isinstance(val, dict) else list(val)
+        try:
+            typed_scalar = pa.array([items], type=target_type)[0]
+        except (pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowNotImplementedError, ValueError):
+            if items:
+                keys_arr = _strip_validity_bitmap(cast_array_to_type(pa.array([k for k, _ in items]), target_type.key_type))
+                if keys_arr.null_count > 0:
+                    raise pa.ArrowInvalid("Map scalar keys cannot contain nulls.")
+                vals_arr = cast_array_to_type(pa.array([v for _, v in items]), target_type.item_type)
+            else:
+                keys_arr = _strip_validity_bitmap(_empty_arrow_array(target_type.key_type))
+                vals_arr = _empty_arrow_array(target_type.item_type)
+            entries = pa.StructArray.from_arrays(
+                [keys_arr, vals_arr],
+                fields=[target_type.key_field, target_type.item_field],
+            )
+            tmp_list = pa.ListArray.from_arrays(pa.array([0, len(items)], type=pa.int32()), entries)
+            typed_scalar = pa.Array.from_buffers(
+                target_type,
+                1,
+                tmp_list.buffers()[:2],
+                null_count=0,
+                offset=0,
+                children=[entries],
+            )[0]
+        return pa.repeat(typed_scalar, num_rows)
     if isinstance(val, UUID):
         val = val.bytes if (pa.types.is_fixed_size_binary(target_type) or pa.types.is_binary(target_type)) else str(val)
     elif isinstance(val, str) and pa.types.is_time(target_type):

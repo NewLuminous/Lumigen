@@ -26,6 +26,19 @@ _ALWAYS_FLOAT_EXPRS = tuple(
     cls
     for cls in (
         exp.Corr,
+        getattr(exp, "CovarPop", None),
+        getattr(exp, "CovarSamp", None),
+        getattr(exp, "RegrAvgx", None),
+        getattr(exp, "RegrAvgy", None),
+        getattr(exp, "RegrIntercept", None),
+        getattr(exp, "RegrR2", None),
+        getattr(exp, "RegrSlope", None),
+        getattr(exp, "RegrSxx", None),
+        getattr(exp, "RegrSxy", None),
+        getattr(exp, "RegrSyy", None),
+        getattr(exp, "Degrees", None),
+        getattr(exp, "Radians", None),
+        getattr(exp, "Cot", None),
         getattr(exp, "Pow", None),
         getattr(exp, "Sqrt", None),
         getattr(exp, "Cbrt", None),
@@ -42,6 +55,11 @@ _ALWAYS_FLOAT_EXPRS = tuple(
         getattr(exp, "Sinh", None),
         getattr(exp, "Cosh", None),
         getattr(exp, "Tanh", None),
+        getattr(exp, "Asinh", None),
+        getattr(exp, "Acosh", None),
+        getattr(exp, "Atanh", None),
+        getattr(exp, "Skewness", None),
+        getattr(exp, "Kurtosis", None),
         exp.Avg,
         exp.Stddev,
         exp.StddevPop,
@@ -91,8 +109,10 @@ _LAG_LEAD_EXPRS = tuple(
 )
 
 _ALWAYS_FLOAT_ANON_NAMES = frozenset({
-    "CORR", "POW", "POWER", "SQRT", "CBRT", "EXP", "LN", "LOG", "LOG2", "LOG10",
-    "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN", "ATAN2", "SINH", "COSH", "TANH",
+    "CORR", "POW", "POWER", "SQRT", "CBRT", "EXP", "EXP2", "LN", "LOG", "LOG2", "LOG10",
+    "SIN", "COS", "TAN", "COT", "ASIN", "ACOS", "ATAN", "ATAN2",
+    "SINH", "COSH", "TANH", "ASINH", "ACOSH", "ATANH",
+    "DEGREES", "RADIANS", "SKEWNESS", "KURTOSIS", "ENTROPY",
     "FMOD", "AVG",
 })
 
@@ -270,40 +290,6 @@ def has_unsafe_negated_float_pred(where_cond: exp.Expression, float_cols: t.Set[
     return False
 
 
-def guard_duckdb_float_nan(
-    where_cond: exp.Expression,
-    float_cols: t.Set[str],
-) -> t.Optional[exp.Expression]:
-    """Aligns DuckDB's UPDATE SELECT with PyIceberg's IEEE 754 NaN filter to prevent duplicate rows.
-    Returns None if NOT wraps a float column (caller falls back to PK/CoW).
-    """
-    if not float_cols:
-        return where_cond.copy()
-
-    if not any(c.name.lower() in float_cols for c in where_cond.find_all(exp.Column)):
-        return where_cond.copy()
-
-    if has_unsafe_negated_float_pred(where_cond, float_cols):
-        return None
-
-    guarded = where_cond.copy()
-    for cmp_node in list(guarded.find_all(exp.GT, exp.GTE, exp.LT, exp.LTE)):
-        float_ref = None
-        for side in (cmp_node.left, cmp_node.right):
-            unwrapped = IcebergSQLParser.unwrap_parens(side)
-            if isinstance(unwrapped, exp.Column) and unwrapped.name.lower() in float_cols:
-                float_ref = unwrapped
-                break
-        if float_ref is not None:
-            not_nan = exp.not_(exp.Is(this=exp.Anonymous(this="isnan", expressions=[float_ref.copy()]), expression=exp.true()))
-            replacement = exp.Paren(this=exp.and_(cmp_node.copy(), not_nan))
-            if cmp_node is guarded:
-                guarded = replacement
-            else:
-                cmp_node.replace(replacement)
-    return guarded
-
-
 def _merge_kinds(k1: str, k2: str) -> str:
     if k1 == "other" or k2 == "other":
         return "other"
@@ -319,6 +305,22 @@ def _is_non_null_literal(node: exp.Expression) -> bool:
     if isinstance(unwrapped, exp.Neg):
         unwrapped = IcebergSQLParser.unwrap_parens(unwrapped.this)
     return isinstance(unwrapped, exp.Literal)
+
+
+def _is_trivial_nan_operand(node: exp.Expression) -> bool:
+    unwrapped = IcebergSQLParser.unwrap_parens(node)
+    if _is_non_null_literal(unwrapped) or isinstance(unwrapped, exp.Null):
+        return True
+    if isinstance(unwrapped, exp.Column) and not isinstance(unwrapped.this, exp.Star):
+        return True
+    if isinstance(unwrapped, exp.Dot):
+        curr: t.Optional[exp.Expression] = unwrapped
+        while isinstance(curr, exp.Dot):
+            if not isinstance(curr.expression, (exp.Identifier, exp.Var, exp.Literal)):
+                return False
+            curr = IcebergSQLParser.unwrap_parens(curr.this) if curr.this is not None else None
+        return isinstance(curr, (exp.Column, exp.Identifier))
+    return False
 
 
 def _is_scientific_float_literal(node: exp.Expression) -> bool:
@@ -600,6 +602,8 @@ class _FloatNaNRewriter:
         self.resolved_nodes: t.Set[int] = set()
         self._expr_kind_cache: t.Dict[t.Tuple[int, t.Optional[int]], str] = {}
         self._resolving_unnests: t.Set[int] = set()
+        self._resolving_laterals: t.Set[int] = set()
+        self._bind_counter = 0
 
     def rewrite(self) -> None:
         if not has_ordering_comparisons(self.parsed_ast):
@@ -707,14 +711,17 @@ class _FloatNaNRewriter:
                     matched.append((None, src_alias_l, u_f, u_nn, u_all, u_pos))
                 finally:
                     self._resolving_unnests.discard(id(unnest_node))
-            elif isinstance(src, exp.Subquery):
+            elif isinstance(src, exp.Subquery) or (isinstance(src, exp.Lateral) and isinstance(src.this, exp.Subquery)):
+                subq_node = src if isinstance(src, exp.Subquery) else src.this
+                if id(subq_node) in self._resolving_laterals:
+                    continue
                 matched.append((
                     None,
                     src_alias_l,
-                    self.subquery_float_cols.get(id(src), set()),
-                    self.subquery_non_num_cols.get(id(src), set()),
-                    self.subquery_all_cols.get(id(src), set()),
-                    self.subquery_pos_cols.get(id(src)),
+                    self.subquery_float_cols.get(id(subq_node), set()),
+                    self.subquery_non_num_cols.get(id(subq_node), set()),
+                    self.subquery_all_cols.get(id(subq_node), set()),
+                    self.subquery_pos_cols.get(id(subq_node)),
                 ))
             elif isinstance(src, exp.Values):
                 matched.append((
@@ -1216,7 +1223,11 @@ class _FloatNaNRewriter:
                 return "float"
             return "other"
         if isinstance(unwrapped, (exp.Add, exp.Sub, exp.Mul, exp.Mod)):
-            if self._is_float_expr(unwrapped.left, start_scope) or self._is_float_expr(unwrapped.right, start_scope):
+            lk = self._expr_type_kind(unwrapped.left, start_scope)
+            rk = self._expr_type_kind(unwrapped.right, start_scope)
+            if lk == "other" or rk == "other":
+                return "other"
+            if lk == "float" or rk == "float":
                 return "float"
             return "numeric"
         return "other"
@@ -1253,9 +1264,11 @@ class _FloatNaNRewriter:
         self.query_non_num_cols[id(node)] = out_nn
         self.query_all_cols[id(node)] = out_a
 
-    def _resolve_cte(self, node: exp.CTE) -> None:
-        self._resolve_query_node(node.this)
-        inner_id = id(node.this)
+    def _store_cte_meta(
+        self,
+        node: exp.CTE,
+        inner_id: int,
+    ) -> t.Tuple[t.Set[str], t.Set[str], t.Set[str], t.Optional[t.List[OrderedColInfo]]]:
         out_set = set(self.query_float_cols.get(inner_id, ()))
         out_nn = set(self.query_non_num_cols.get(inner_id, ()))
         out_all = set(self.query_all_cols.get(inner_id, ()))
@@ -1275,16 +1288,50 @@ class _FloatNaNRewriter:
         self.cte_non_num_cols[id(node)] = out_nn
         self.cte_all_cols[id(node)] = out_all
         self.cte_pos_cols[id(node)] = out_pos
+        return out_set, out_nn, out_all, out_pos
+
+    def _resolve_cte(self, node: exp.CTE) -> None:
+        is_recursive = (
+            isinstance(node.parent, exp.With)
+            and bool(node.parent.args.get("recursive"))
+            and isinstance(node.this, exp.SetOperation)
+        )
+        if not is_recursive:
+            self._resolve_query_node(node.this)
+            self._store_cte_meta(node, id(node.this))
+            return
+
+        # Seed CTE metadata from the non-recursive anchor branch before resolving the recursive branch
+        anchor = node.this.left
+        self._resolve_query_node(anchor)
+        prev_sets = self._store_cte_meta(node, id(anchor))[:3]
+        self._expr_kind_cache.clear()
+        self._resolve_query_node(node.this)
+        cur_sets = self._store_cte_meta(node, id(node.this))[:3]
+        if cur_sets != prev_sets:
+            # Re-resolve recursive branch once if UNION widened any column type
+            self._expr_kind_cache.clear()
+            self.resolved_nodes.discard(id(node.this))
+            self.resolved_nodes.discard(id(node.this.right))
+            self._resolve_query_node(node.this)
+            self._store_cte_meta(node, id(node.this))
 
     def _resolve_subquery(self, node: exp.Subquery) -> None:
-        self._resolve_query_node(node.this)
+        is_lateral = isinstance(node.parent, exp.Lateral)
+        if is_lateral:
+            self._resolving_laterals.add(id(node))
+        try:
+            self._resolve_query_node(node.this)
+        finally:
+            if is_lateral:
+                self._resolving_laterals.discard(id(node))
         inner_id = id(node.this)
         out_set = set(self.query_float_cols.get(inner_id, ()))
         out_nn = set(self.query_non_num_cols.get(inner_id, ()))
         out_all = set(self.query_all_cols.get(inner_id, ()))
         inner_pos = self.query_pos_cols.get(inner_id)
         out_pos = list(inner_pos) if inner_pos is not None else None
-        alias_node = node.args.get("alias")
+        alias_node = node.args.get("alias") or (node.parent.args.get("alias") if is_lateral else None)
         if isinstance(alias_node, exp.TableAlias) and alias_node.columns:
             if inner_pos is not None and len(alias_node.columns) == len(inner_pos):
                 out_pos = [
@@ -1298,13 +1345,15 @@ class _FloatNaNRewriter:
         self.subquery_non_num_cols[id(node)] = out_nn
         self.subquery_all_cols[id(node)] = out_all
         self.subquery_pos_cols[id(node)] = out_pos
-        in_anti_semi = isinstance(node.parent, exp.Join) and (node.parent.kind or "").upper() in ("ANTI", "SEMI")
-        if node.alias and not in_anti_semi:
+        parent_rel = node.parent if is_lateral else node
+        in_anti_semi = isinstance(parent_rel.parent, exp.Join) and (parent_rel.parent.kind or "").upper() in ("ANTI", "SEMI")
+        eff_alias = alias_node.name if isinstance(alias_node, exp.TableAlias) and alias_node.name else node.alias
+        if eff_alias and not in_anti_semi:
             sc = node.find_ancestor(*_SCOPE_TYPES)
             sc_id = id(sc) if sc else "root"
-            self.subq_by_scope.setdefault(sc_id, {})[node.alias.lower()] = out_set
-            self.subq_nn_by_scope.setdefault(sc_id, {})[node.alias.lower()] = out_nn
-            self.subq_all_by_scope.setdefault(sc_id, {})[node.alias.lower()] = out_all
+            self.subq_by_scope.setdefault(sc_id, {})[eff_alias.lower()] = out_set
+            self.subq_nn_by_scope.setdefault(sc_id, {})[eff_alias.lower()] = out_nn
+            self.subq_all_by_scope.setdefault(sc_id, {})[eff_alias.lower()] = out_all
 
     def _resolve_set_operation(self, node: exp.SetOperation, with_exp: t.Any) -> None:
         for child_q in node.find_all(exp.Subquery, exp.Select, exp.SetOperation, exp.Values):
@@ -1387,6 +1436,9 @@ class _FloatNaNRewriter:
         alias_set: t.Set[str] = set()
         alias_nn_set: t.Set[str] = set()
         alias_all_set: t.Set[str] = set()
+        self.select_alias_floats[id(node)] = alias_set
+        self.select_alias_non_num[id(node)] = alias_nn_set
+        self.select_alias_all[id(node)] = alias_all_set
         for proj in node.expressions:
             if isinstance(proj, exp.Star) or (isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star)):
                 rel_l = proj.table.lower() if isinstance(proj, exp.Column) and proj.table else None
@@ -1560,6 +1612,88 @@ class _FloatNaNRewriter:
             for child_q in node.find_all(exp.Select, exp.SetOperation, exp.Subquery, exp.CTE, exp.Values):
                 self._resolve_query_node(child_q)
 
+    def _build_guarded_binary_cmp(
+        self,
+        cmp_cls: t.Type[exp.Expression],
+        l_ref: exp.Expression,
+        r_ref: exp.Expression,
+        *,
+        l_is_float: bool,
+        r_is_float: bool,
+        l_is_lit: bool,
+        r_is_lit: bool,
+    ) -> exp.Expression:
+        null_checks: t.List[exp.Expression] = []
+        # Skip IS NULL when either operand is a non-null literal: ISNAN(NULL) yields NULL -> ELSE falls through to NULL.
+        if not l_is_lit and not r_is_lit:
+            null_checks.append(exp.Is(this=exp.Paren(this=l_ref.copy()), expression=exp.Null()))
+            null_checks.append(exp.Is(this=exp.Paren(this=r_ref.copy()), expression=exp.Null()))
+
+        nan_checks: t.List[exp.Expression] = []
+        if l_is_float and not l_is_lit:
+            nan_checks.append(exp.Anonymous(this="isnan", expressions=[exp.Paren(this=l_ref.copy())]))
+        if r_is_float and not r_is_lit:
+            nan_checks.append(exp.Anonymous(this="isnan", expressions=[exp.Paren(this=r_ref.copy())]))
+
+        if not nan_checks:
+            return cmp_cls(this=l_ref.copy(), expression=r_ref.copy())
+        nan_cond = exp.or_(*nan_checks) if len(nan_checks) > 1 else nan_checks[0]
+        case_node = exp.Case()
+        if null_checks:
+            null_cond = exp.or_(*null_checks) if len(null_checks) > 1 else null_checks[0]
+            case_node = case_node.when(null_cond, exp.Null())
+        case_node = case_node.when(nan_cond, exp.false()).else_(cmp_cls(this=l_ref.copy(), expression=r_ref.copy()))
+        return case_node
+
+    def _wrap_single_eval_operands(
+        self,
+        operands: t.Sequence[t.Tuple[str, exp.Expression]],
+        body_builder: t.Callable[[t.Dict[str, exp.Expression]], exp.Expression],
+    ) -> exp.Expression:
+        """Evaluates non-trivial expressions once per row via LIST_TRANSFORM([expr], __nan_v -> ...)[1]."""
+        non_trivial = [(name, expr) for name, expr in operands if not _is_trivial_nan_operand(expr)]
+        if not non_trivial:
+            refs = {name: expr for name, expr in operands}
+            return exp.Paren(this=body_builder(refs))
+
+        self._bind_counter += 1
+        if len(non_trivial) == 1:
+            bind_key, bind_expr = non_trivial[0]
+            param_name = f"__nan_v{self._bind_counter}"
+            param_id = exp.to_identifier(param_name)
+            refs = {
+                name: (param_id.copy() if name == bind_key else expr)
+                for name, expr in operands
+            }
+            array_arg: exp.Expression = bind_expr.copy()
+        else:
+            param_name = f"__nan_p{self._bind_counter}"
+            param_id = exp.to_identifier(param_name)
+            pack_kwargs = [
+                exp.Kwarg(this=exp.to_identifier(name), expression=expr.copy())
+                for name, expr in non_trivial
+            ]
+            refs = {
+                name: (
+                    exp.Dot(this=param_id.copy(), expression=exp.to_identifier(name))
+                    if any(nk == name for nk, _ in non_trivial)
+                    else expr
+                )
+                for name, expr in operands
+            }
+            array_arg = exp.Anonymous(this="struct_pack", expressions=pack_kwargs)
+
+        body = body_builder(refs)
+        transform = exp.Transform(
+            this=exp.Array(expressions=[array_arg]),
+            expression=exp.Lambda(this=body, expressions=[param_id]),
+        )
+        return exp.Bracket(
+            this=exp.Paren(this=transform),
+            expressions=[exp.Literal.number(1)],
+            offset=1,
+        )
+
     def _rewrite_between_nodes(self) -> None:
         for bet_node in sorted(
             self.parsed_ast.find_all(exp.Between),
@@ -1569,24 +1703,34 @@ class _FloatNaNRewriter:
             if _contains_quantified_expr(bet_node):
                 continue
             bet_scope = bet_node.find_ancestor(*_SCOPE_TYPES)
+            val_expr = bet_node.this
+            low_expr = bet_node.args["low"]
+            high_expr = bet_node.args["high"]
+            val_f = self._is_float_expr(val_expr, bet_scope)
+            low_f = self._is_float_expr(low_expr, bet_scope)
+            high_f = self._is_float_expr(high_expr, bet_scope)
+            if not (val_f or low_f or high_f):
+                continue
+
+            is_sym = bool(bet_node.args.get("symmetric"))
             if (
-                self._is_float_expr(bet_node.this, bet_scope)
-                or self._is_float_expr(bet_node.args["low"], bet_scope)
-                or self._is_float_expr(bet_node.args["high"], bet_scope)
+                _is_trivial_nan_operand(val_expr)
+                and _is_trivial_nan_operand(low_expr)
+                and _is_trivial_nan_operand(high_expr)
             ):
-                if bet_node.args.get("symmetric"):
+                if is_sym:
                     replacement = exp.Paren(
                         this=exp.or_(
                             exp.Paren(
                                 this=exp.and_(
-                                    exp.GTE(this=bet_node.this.copy(), expression=bet_node.args["low"].copy()),
-                                    exp.LTE(this=bet_node.this.copy(), expression=bet_node.args["high"].copy()),
+                                    exp.GTE(this=val_expr.copy(), expression=low_expr.copy()),
+                                    exp.LTE(this=val_expr.copy(), expression=high_expr.copy()),
                                 )
                             ),
                             exp.Paren(
                                 this=exp.and_(
-                                    exp.GTE(this=bet_node.this.copy(), expression=bet_node.args["high"].copy()),
-                                    exp.LTE(this=bet_node.this.copy(), expression=bet_node.args["low"].copy()),
+                                    exp.GTE(this=val_expr.copy(), expression=high_expr.copy()),
+                                    exp.LTE(this=val_expr.copy(), expression=low_expr.copy()),
                                 )
                             ),
                         )
@@ -1594,11 +1738,40 @@ class _FloatNaNRewriter:
                 else:
                     replacement = exp.Paren(
                         this=exp.and_(
-                            exp.GTE(this=bet_node.this.copy(), expression=bet_node.args["low"].copy()),
-                            exp.LTE(this=bet_node.this.copy(), expression=bet_node.args["high"].copy()),
+                            exp.GTE(this=val_expr.copy(), expression=low_expr.copy()),
+                            exp.LTE(this=val_expr.copy(), expression=high_expr.copy()),
                         )
                     )
                 bet_node.replace(replacement)
+                continue
+
+            val_lit = _is_non_null_literal(val_expr)
+            low_lit = _is_non_null_literal(low_expr)
+            high_lit = _is_non_null_literal(high_expr)
+
+            def _bet_body(refs: t.Dict[str, exp.Expression]) -> exp.Expression:
+                x_ref, lo_ref, hi_ref = refs["x"], refs["lo"], refs["hi"]
+                g_lo = self._build_guarded_binary_cmp(
+                    exp.GTE, x_ref, lo_ref, l_is_float=val_f, r_is_float=low_f, l_is_lit=val_lit, r_is_lit=low_lit
+                )
+                l_hi = self._build_guarded_binary_cmp(
+                    exp.LTE, x_ref, hi_ref, l_is_float=val_f, r_is_float=high_f, l_is_lit=val_lit, r_is_lit=high_lit
+                )
+                fwd = exp.and_(exp.Paren(this=g_lo), exp.Paren(this=l_hi))
+                if not is_sym:
+                    return fwd
+                g_hi = self._build_guarded_binary_cmp(
+                    exp.GTE, x_ref, hi_ref, l_is_float=val_f, r_is_float=high_f, l_is_lit=val_lit, r_is_lit=high_lit
+                )
+                l_lo = self._build_guarded_binary_cmp(
+                    exp.LTE, x_ref, lo_ref, l_is_float=val_f, r_is_float=low_f, l_is_lit=val_lit, r_is_lit=low_lit
+                )
+                rev = exp.and_(exp.Paren(this=g_hi), exp.Paren(this=l_lo))
+                return exp.or_(exp.Paren(this=fwd), exp.Paren(this=rev))
+
+            bet_node.replace(
+                self._wrap_single_eval_operands([("x", val_expr), ("lo", low_expr), ("hi", high_expr)], _bet_body)
+            )
 
     def _rewrite_quantified_comparison(
         self,
@@ -1691,27 +1864,31 @@ class _FloatNaNRewriter:
 
             if _contains_quantified_expr(cmp_node):
                 continue
-            if not (self._is_float_expr(cmp_node.this, cmp_scope) or self._is_float_expr(cmp_node.expression, cmp_scope)):
+            lhs_is_float = self._is_float_expr(cmp_node.this, cmp_scope)
+            rhs_is_float = self._is_float_expr(cmp_node.expression, cmp_scope)
+            if not (lhs_is_float or rhs_is_float):
                 continue
 
-            null_checks: t.List[exp.Expression] = []
-            nan_checks: t.List[exp.Expression] = []
-            for side in (cmp_node.this, cmp_node.expression):
-                if not _is_non_null_literal(side):
-                    null_checks.append(exp.Is(this=exp.Paren(this=side.copy()), expression=exp.Null()))
-                    if self._is_float_expr(side, cmp_scope):
-                        nan_checks.append(exp.Anonymous(this="isnan", expressions=[exp.Paren(this=side.copy())]))
-
-            if not nan_checks:
+            lhs_lit = _is_non_null_literal(cmp_node.this)
+            rhs_lit = _is_non_null_literal(cmp_node.expression)
+            if (not lhs_is_float or lhs_lit) and (not rhs_is_float or rhs_lit):
                 continue
-            nan_cond = exp.or_(*nan_checks) if len(nan_checks) > 1 else nan_checks[0]
 
-            case_node = exp.Case()
-            if null_checks:
-                null_cond = exp.or_(*null_checks) if len(null_checks) > 1 else null_checks[0]
-                case_node = case_node.when(null_cond, exp.Null())
-            case_node = case_node.when(nan_cond, exp.false()).else_(cmp_node.copy())
-            cmp_node.replace(exp.Paren(this=case_node))
+            cmp_cls = type(cmp_node)
+            cmp_node.replace(
+                self._wrap_single_eval_operands(
+                    [("l", cmp_node.this), ("r", cmp_node.expression)],
+                    lambda refs: self._build_guarded_binary_cmp(
+                        cmp_cls,
+                        refs["l"],
+                        refs["r"],
+                        l_is_float=lhs_is_float,
+                        r_is_float=rhs_is_float,
+                        l_is_lit=lhs_lit,
+                        r_is_lit=rhs_lit,
+                    ),
+                )
+            )
 
 
 def rewrite_float_nan_comparisons(

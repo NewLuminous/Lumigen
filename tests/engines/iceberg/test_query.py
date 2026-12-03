@@ -15,7 +15,7 @@ from pyiceberg.table import DataScan
 from pyiceberg.types import DoubleType, IntegerType, ListType, NestedField, StringType
 from pyiceberg.view.metadata import SQLViewRepresentation, ViewRepresentation, ViewVersion
 
-from engines.iceberg.dialect import Iceberg
+from engines.iceberg.dialect import Iceberg, IcebergDuckDB
 from engines.iceberg.query import DuckDBQueryEngine
 from tests.engines.iceberg.helpers import IcebergTestCase
 
@@ -1331,6 +1331,124 @@ class TestDuckDBQueryEngine(IcebergTestCase):
             self.assertEqual(unregistered_scratch, registered_scratch)
         finally:
             engine.close()
+
+    def test_select_two_part_column_ref_from_catalog_qualified_view(self):
+        self.cursor.execute("CREATE TABLE db.vbase (id INT)")
+        self.cursor.execute("INSERT INTO db.vbase VALUES (1), (2)")
+        self.cursor.execute("CREATE VIEW db.v AS SELECT id FROM db.vbase")
+
+        self.cursor.execute("SELECT db.v.id FROM default.db.v ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+
+    def test_interval_arithmetic_comparison_does_not_emit_isnan_on_interval(self):
+        self.cursor.execute("CREATE TABLE db.ts_t (ts1 TIMESTAMP_NTZ, ts2 TIMESTAMP_NTZ, f DOUBLE)")
+        self.cursor.execute(
+            "INSERT INTO db.ts_t VALUES (TIMESTAMP_NTZ '2024-01-02 00:00:00', TIMESTAMP_NTZ '2024-01-01 00:00:00', 2.0)"
+        )
+
+        queries = [
+            "SELECT (ts1 - ts2) / 2 > INTERVAL '1' HOUR FROM db.ts_t",
+            "SELECT AVG(ts1 - ts2) > INTERVAL '1' HOUR FROM db.ts_t",
+            "SELECT ((ts1 - ts2) * 2e0) > INTERVAL '1' HOUR FROM db.ts_t",
+            "SELECT ((ts1 - ts2) * f) > INTERVAL '1' HOUR FROM db.ts_t",
+        ]
+        for q in queries:
+            with self.subTest(query=q):
+                self.cursor.execute(q)
+                self.assertEqual(self.cursor.fetchall(), [(True,)])
+
+    def test_recursive_cte_float_nan_comparison_follows_ieee754(self):
+        self.cursor.execute(
+            """
+            WITH RECURSIVE r(x) AS (
+                SELECT CAST('NaN' AS DOUBLE)
+                UNION ALL
+                SELECT x FROM r WHERE x < 5.0
+            )
+            SELECT x > 5.0 FROM r
+            """
+        )
+        self.assertEqual(self.cursor.fetchall(), [(False,)])
+
+    def test_lateral_subquery_float_nan_comparison_follows_ieee754(self):
+        self.cursor.execute("CREATE TABLE db.lat_f (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.lat_f VALUES (1, 2.0), (2, CAST('NaN' AS DOUBLE))")
+
+        queries = [
+            "SELECT t.id FROM db.lat_f t, LATERAL (SELECT t.f AS x) sub WHERE sub.x > 1.0 ORDER BY t.id",
+            "SELECT t.id FROM db.lat_f t CROSS JOIN LATERAL (SELECT t.f AS x) sub WHERE sub.x > 1.0 ORDER BY t.id",
+        ]
+        for q in queries:
+            with self.subTest(query=q):
+                self.cursor.execute(q)
+                self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+    def test_chained_lateral_select_and_having_aliases_preserve_float_nan_semantics(self):
+        self.cursor.execute("CREATE TABLE db.chain_f (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.chain_f VALUES (1, CAST('NaN' AS DOUBLE)), (2, 5.0)")
+
+        with self.subTest("select_chained_alias"):
+            self.cursor.execute(
+                "SELECT id, f AS a, a + 1 AS b, b > 1.0 AS cmp FROM db.chain_f ORDER BY id"
+            )
+            rows = self.cursor.fetchall()
+            self.assertEqual([(r[0], r[3]) for r in rows], [(1, False), (2, True)])
+
+        with self.subTest("having_chained_alias"):
+            self.cursor.execute(
+                "SELECT id, MAX(f) AS m, m + 1 AS m2 FROM db.chain_f GROUP BY id HAVING m2 > 1.0 ORDER BY id"
+            )
+            rows = self.cursor.fetchall()
+            self.assertEqual([r[0] for r in rows], [2])
+
+    def test_first_class_float_sql_functions_preserve_nan_semantics(self):
+        self.cursor.execute("CREATE TABLE db.fn_nan (x DOUBLE, y DOUBLE)")
+        self.cursor.execute("INSERT INTO db.fn_nan VALUES (CAST('NaN' AS DOUBLE), 1.0), (2.0, 3.0)")
+
+        queries = [
+            "SELECT COVAR_POP(x, y) > 0 FROM db.fn_nan",
+            "SELECT COVAR_SAMP(x, y) > 0 FROM db.fn_nan",
+            "SELECT REGR_AVGX(y, x) > 0 FROM db.fn_nan",
+            "SELECT DEGREES(x) > 0 FROM db.fn_nan WHERE isnan(x)",
+            "SELECT RADIANS(x) > 0 FROM db.fn_nan WHERE isnan(x)",
+            "SELECT ASINH(x) > 0 FROM db.fn_nan WHERE isnan(x)",
+        ]
+        for q in queries:
+            with self.subTest(query=q):
+                self.cursor.execute(q)
+                self.assertEqual(self.cursor.fetchall(), [(False,)])
+
+    def test_nan_rewrite_evaluates_non_trivial_comparison_operands_once_and_keeps_simple_column_compact(self):
+        from engines.iceberg.nan_rewrite import rewrite_float_nan_comparisons
+
+        self.cursor.execute("CREATE TABLE db.nan_once (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.nan_once VALUES (1, 1.0), (2, CAST('NaN' AS DOUBLE))")
+
+        # Non-trivial operand with a subquery must be bound once via LIST_TRANSFORM, not duplicated 3x
+        with patch.object(
+            self.cursor._query,
+            "register_single_table",
+            wraps=self.cursor._query.register_single_table,
+        ) as spy_reg:
+            self.cursor.execute(
+                "SELECT (SELECT MAX(f) FROM db.nan_once) > 0.5 FROM db.nan_once LIMIT 1"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(False,)])
+            self.assertEqual(spy_reg.call_count, 2)  # once for outer table, once (not 3x!) for subquery
+
+        # Verify LIST_TRANSFORM + single-eval AST structure and compact column fast path directly
+        ast_nontriv = parse_one("SELECT f + 1.0 > 1.5 FROM db.t", read=Iceberg)
+        rewrite_float_nan_comparisons(ast_nontriv, float_cols_by_alias={"t": {"f"}}, all_cols_by_alias={"t": {"f"}})
+        sql_nontriv = ast_nontriv.sql(IcebergDuckDB)
+        self.assertIn("LIST_TRANSFORM", sql_nontriv)
+        self.assertEqual(sql_nontriv.count("f + 1.0"), 1)
+
+        ast_triv = parse_one("SELECT f > 1.5 FROM db.t", read=Iceberg)
+        rewrite_float_nan_comparisons(ast_triv, float_cols_by_alias={"t": {"f"}}, all_cols_by_alias={"t": {"f"}})
+        sql_triv = ast_triv.sql(IcebergDuckDB)
+        self.assertNotIn("LIST_TRANSFORM", sql_triv)
+        self.assertNotIn("IS NULL", sql_triv)
+        self.assertIn("ISNAN", sql_triv)
 
 
 if __name__ == "__main__":

@@ -18,6 +18,15 @@ if t.TYPE_CHECKING:
     from pyiceberg.table import Table as PyIcebergTable
 
 logger = logging.getLogger(__name__)
+_NAN_PARTITION_SENTINEL = object()
+
+
+def _partition_record_key(record: t.Any, num_fields: int) -> t.Tuple[t.Any, ...]:
+    """Converts an Iceberg partition Record to a hashable tuple normalizing float NaN."""
+    return tuple(
+        _NAN_PARTITION_SENTINEL if isinstance(v, float) and math.isnan(v) else v
+        for v in (record[i] for i in range(num_fields))
+    )
 
 
 class DMLOperation(Enum):
@@ -422,10 +431,16 @@ class WAPTransactionManager:
                 io=iceberg_tbl.io,
             )
         )
-        touched_partitions = {df_file.partition for df_file in new_files}
-        latest_spec_id = tx.table_metadata.default_spec_id
         part_type = spec.partition_type(tx.table_metadata.schema())
-        touched_tuples = [tuple(p[i] for i in range(len(part_type.fields))) for p in touched_partitions]
+        num_part_fields = len(part_type.fields)
+        touched_partition_keys: t.Set[t.Tuple[t.Any, ...]] = set()
+        touched_tuples: t.List[t.Tuple[t.Any, ...]] = []
+        for df_file in new_files:
+            pkey = _partition_record_key(df_file.partition, num_part_fields)
+            if pkey not in touched_partition_keys:
+                touched_partition_keys.add(pkey)
+                touched_tuples.append(tuple(df_file.partition[i] for i in range(num_part_fields)))
+        latest_spec_id = tx.table_metadata.default_spec_id
         target_branch = branch or "main"
         snap = tx.table_metadata.snapshot_by_name(target_branch)
 
@@ -442,7 +457,7 @@ class WAPTransactionManager:
                     if (
                         entry.data_file.content == DataFileContent.DATA
                         and entry.data_file.spec_id == latest_spec_id
-                        and entry.data_file.partition in touched_partitions
+                        and _partition_record_key(entry.data_file.partition, num_part_fields) in touched_partition_keys
                     ):
                         existing_to_delete.append(entry.data_file)
 

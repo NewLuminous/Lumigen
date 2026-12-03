@@ -1101,7 +1101,24 @@ class DMLExecutor:
 
         savepoint = self._txn.snapshot_table_state(target_table)
         try:
-            reader = self._query.build_select_relation(full_query).to_arrow_reader(self.batch_size)
+            if isinstance(parsed_exp, exp.Update) and match_col is not None:
+                full_copy = full_query.copy()
+                self._query.register_tables_for_ast(full_copy)
+                probe_from = full_copy.args["from_"].this.copy()
+                probe_alias = probe_from.alias_or_name
+                probe_query = (
+                    exp.select(exp.Literal.number(1))
+                    .from_(probe_from)
+                    .where(_qcol(match_col, table=probe_alias))
+                    .limit(1)
+                )
+                if full_copy.args.get("with_") is not None:
+                    probe_query.set("with_", full_copy.args["with_"].copy())
+                if self._query.conn.execute(probe_query.sql(IcebergDuckDB)).fetchone() is None:
+                    return 0
+                reader = self._query.conn.sql(full_copy.sql(IcebergDuckDB)).to_arrow_reader(self.batch_size)
+            else:
+                reader = self._query.build_select_relation(full_query).to_arrow_reader(self.batch_size)
             first_chunk = True
             has_data = False
             written_rows = 0
@@ -1309,15 +1326,18 @@ class DMLExecutor:
             filter_expr = preds[0]
             for pred in preds[1:]:
                 filter_expr = And(filter_expr, pred)
+            bound_ok = False
             try:
                 bind_iceberg_expr(iceberg_schema, filter_expr, case_sensitive=False)
+                bound_ok = True
+            except (ValueError, TypeError, AttributeError):
+                bound_ok = False
+            if bound_ok:
                 self._txn.stage(
                     target_table,
-                    StagedOperation(action=DMLOperation.DELETE, table=target_table, filter_expr=filter_expr),
+                    StagedOperation(action=DMLOperation.TRUNCATE, table=target_table, overwrite_filter=filter_expr),
                 )
                 return -1
-            except Exception:
-                pass
 
         combined_sql_pred = (
             exp.and_(*static_sql_preds) if len(static_sql_preds) > 1 else static_sql_preds[0]
@@ -1505,14 +1525,16 @@ class DMLExecutor:
         iceberg_schema: t.Any,
         target_col_set: SQLIdentifierSet,
         source_col_set: SQLIdentifierSet,
-    ) -> t.Tuple[t.List[t.Tuple[str, str]], bool, t.List[str]]:
+    ) -> t.Tuple[t.List[t.Tuple[str, str]], bool, t.List[str], t.Set[str]]:
         ta_lower, sa_lower = target_alias.lower(), source_alias.lower()
         # Only extract cross-table equality keys from top-level AND conjuncts (never from OR / NOT or same-table filters)
         join_pairs: t.List[t.Tuple[str, str]] = []
         seen_target_cols: t.Set[str] = set()
+        null_safe_target_cols: t.Set[str] = set()
         for node in IcebergSQLParser.flatten_and_conjuncts(on_condition):
-            if not isinstance(node, exp.EQ):
+            if not isinstance(node, (exp.EQ, exp.NullSafeEQ)):
                 continue
+            is_null_safe = isinstance(node, exp.NullSafeEQ)
             left_col = IcebergSQLParser.unwrap_parens(node.left)
             right_col = IcebergSQLParser.unwrap_parens(node.right)
             if (
@@ -1544,9 +1566,28 @@ class DMLExecutor:
                 elif not rt and lt == sa_lower:
                     if left_col.name in source_col_set and right_col.name in target_col_set and right_col.name not in source_col_set:
                         pair = (right_col.name, left_col.name)
-                if pair and pair[0].lower() not in seen_target_cols:
-                    seen_target_cols.add(pair[0].lower())
-                    join_pairs.append(pair)
+                elif not lt and not rt:
+                    if (
+                        left_col.name in target_col_set
+                        and left_col.name not in source_col_set
+                        and right_col.name in source_col_set
+                        and right_col.name not in target_col_set
+                    ):
+                        pair = (left_col.name, right_col.name)
+                    elif (
+                        right_col.name in target_col_set
+                        and right_col.name not in source_col_set
+                        and left_col.name in source_col_set
+                        and left_col.name not in target_col_set
+                    ):
+                        pair = (right_col.name, left_col.name)
+                if pair:
+                    t_low = pair[0].lower()
+                    if t_low not in seen_target_cols:
+                        seen_target_cols.add(t_low)
+                        join_pairs.append(pair)
+                    if is_null_safe:
+                        null_safe_target_cols.add(t_low)
 
         has_and_join_keys = bool(join_pairs)
         # Find explicit row-level identifier (like Primary Key)
@@ -1563,7 +1604,7 @@ class DMLExecutor:
                 f"Target table has no Primary Key identifier fields, and no top-level equality join keys (e.g. 't.id = s.id') were found in the ON clause."
             )
 
-        return join_pairs, has_and_join_keys, pk_cols
+        return join_pairs, has_and_join_keys, pk_cols, null_safe_target_cols
 
     def _stage_merge_full_cow(
         self,
@@ -1672,6 +1713,7 @@ class DMLExecutor:
         resolved_source_join_cols: t.List[str],
         has_and_join_keys: bool,
         not_matched_by_source_exists: bool,
+        null_safe_target_cols: t.Optional[t.Set[str]] = None,
     ) -> t.Optional[BooleanExpression]:
         if not_matched_by_source_exists or not has_and_join_keys:
             return None
@@ -1694,18 +1736,17 @@ class DMLExecutor:
         num_cols = len(resolved_target_join_cols)
         cap = self.max_single_key_rows if num_cols == 1 else self.max_composite_rows
         sel_cols = [_qalias(_qcol(sc), tc) for sc, tc in zip(resolved_source_join_cols, resolved_target_join_cols)]
-        # SQL '=' never matches NULLs; drop rows with any NULL join key before pushdown
+        # SQL '=' never matches NULLs; drop rows with any NULL on non-null-safe join keys before pushdown
+        ns_cols = null_safe_target_cols or set()
         non_null_preds = [
             exp.Not(this=exp.Is(this=_qcol(sc), expression=exp.Null()))
-            for sc in resolved_source_join_cols
+            for tc, sc in zip(resolved_target_join_cols, resolved_source_join_cols)
+            if tc.lower() not in ns_cols
         ]
-        sel_keys = (
-            exp.select(*sel_cols)
-            .distinct()
-            .from_(_qtable(source_temp_table))
-            .where(exp.and_(*non_null_preds) if len(non_null_preds) > 1 else non_null_preds[0])
-            .limit(cap + 1)
-        )
+        sel_keys = exp.select(*sel_cols).distinct().from_(_qtable(source_temp_table))
+        if non_null_preds:
+            sel_keys = sel_keys.where(exp.and_(*non_null_preds) if len(non_null_preds) > 1 else non_null_preds[0])
+        sel_keys = sel_keys.limit(cap + 1)
         unique_src_keys = self._query.conn.sql(sel_keys.sql(IcebergDuckDB)).to_arrow_table()
         if len(unique_src_keys) == 0:
             return AlwaysFalse()
@@ -2332,7 +2373,7 @@ class DMLExecutor:
                 merge_exp, source_node, df, source_temp_table
             )
             source_col_set = SQLIdentifierSet(source_schema.names)
-            join_pairs, has_and_join_keys, pk_cols = self._extract_merge_join_keys(
+            join_pairs, has_and_join_keys, pk_cols, null_safe_target_cols = self._extract_merge_join_keys(
                 on_condition,
                 target_alias,
                 source_alias,
@@ -2361,6 +2402,7 @@ class DMLExecutor:
                 resolved_source_join_cols,
                 has_and_join_keys,
                 not_matched_by_source_exists,
+                null_safe_target_cols=null_safe_target_cols,
             )
 
             target_temp_table = f"temp_{uuid.uuid4().hex}"

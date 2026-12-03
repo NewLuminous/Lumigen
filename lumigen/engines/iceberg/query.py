@@ -126,9 +126,9 @@ class DuckDBQueryEngine:
         spill_threshold_bytes: int = DEFAULT_SPILL_THRESHOLD_BYTES,
     ):
         self._catalog = catalog
+        self._lowercase_identifiers = lowercase_identifiers
         self.default_namespace = default_namespace
         self.dialect = dialect
-        self._lowercase_identifiers = lowercase_identifiers
         self.batch_size = batch_size
         self._duckdb_threads = validate_duckdb_threads(duckdb_threads)
         self._spill_threshold_bytes = spill_threshold_bytes
@@ -148,6 +148,18 @@ class DuckDBQueryEngine:
         self._registered_tables: t.Set[str] = set()
         self._temp_tables: t.Set[str] = set()
         self._temp_dir: t.Optional[str] = None
+
+    @property
+    def default_namespace(self) -> t.Optional[str]:
+        return self._default_namespace
+
+    @default_namespace.setter
+    def default_namespace(self, value: t.Optional[str]) -> None:
+        if value is None:
+            self._default_namespace = None
+            return
+        clean = self.strip_catalog_prefix(value, is_namespace=True)
+        self._default_namespace = clean.lower() if self._lowercase_identifiers else clean
 
     @property
     def conn(self) -> DuckDBPyConnection:
@@ -617,11 +629,20 @@ class DuckDBQueryEngine:
                 if enclosing_scope is not None:
                     has_leaf_collision = False
                     has_direct_collision = False
+                    has_db_name_cat_collision = False
                     for rel in enclosing_scope.find_all(exp.Table, exp.Subquery):
                         if rel is not table_exp and rel.alias_or_name.lower() == tbl_name_lower:
                             has_leaf_collision = True
                             if rel.find_ancestor(exp.Select, exp.Update, exp.Delete) is enclosing_scope:
                                 has_direct_collision = True
+                                if (
+                                    tbl_cat_lower
+                                    and isinstance(rel, exp.Table)
+                                    and not rel.alias
+                                    and (rel.db or "").lower() == tbl_db_lower
+                                    and (rel.catalog or "").lower() != tbl_cat_lower
+                                ):
+                                    has_db_name_cat_collision = True
                     if has_leaf_collision:
                         target_alias_name = f"__view_{uuid.uuid4().hex[:12]}"
 
@@ -665,6 +686,12 @@ class DuckDBQueryEngine:
                                     (col.db or "").lower() == tbl_db_lower
                                     and (col.catalog or "").lower() == tbl_cat_lower
                                 )
+                                or (
+                                    tbl_db_lower
+                                    and (col.db or "").lower() == tbl_db_lower
+                                    and not col.catalog
+                                    and not has_db_name_cat_collision
+                                )
                                 or (not col.db and not col.catalog and not has_direct_collision)
                             )
                             and not _is_shadowed_in_inner_scope(col, qual_slot="table")
@@ -675,7 +702,7 @@ class DuckDBQueryEngine:
                             col.set("catalog", None)
                         elif (
                             tbl_db_lower
-                            and not tbl_cat_lower
+                            and (not tbl_cat_lower or not has_db_name_cat_collision)
                             and col.db
                             and col.db.lower() == tbl_name_lower
                             and (col.catalog or "").lower() == tbl_db_lower

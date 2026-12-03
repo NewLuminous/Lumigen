@@ -1,4 +1,5 @@
 import datetime
+import math
 import unittest
 from sqlglot import exp, parse_one
 from pyiceberg.types import (
@@ -618,6 +619,45 @@ class TestIcebergSQLParser(unittest.TestCase):
         meta = IcebergSQLParser.parse_create_table(create_ast, Iceberg)
         pf = meta.partition_spec.fields[0]
         self.assertEqual(meta.schema.find_column_name(pf.source_id), "s.region")
+
+    def test_extract_literal_value_respects_cast_and_negation(self):
+        def extract(sql_expr: str):
+            return IcebergSQLParser.extract_literal_value(parse_one(sql_expr, dialect=Iceberg))
+
+        with self.subTest("cast_int"):
+            val = extract("CAST('123' AS INT)")
+            self.assertEqual(val, 123)
+            self.assertIs(type(val), int)
+
+        with self.subTest("cast_nan_double"):
+            val = extract("CAST('NaN' AS DOUBLE)")
+            self.assertIsInstance(val, float)
+            self.assertTrue(math.isnan(val))
+
+        with self.subTest("cast_boolean"):
+            val = extract("CAST('true' AS BOOLEAN)")
+            self.assertIs(val, True)
+
+        with self.subTest("negated_cast"):
+            val = extract("-(CAST(5 AS INT))")
+            self.assertEqual(val, -5)
+
+        with self.subTest("negated_string_literal"):
+            val = extract("-'1'")
+            self.assertEqual(val, -1)
+
+    def test_parse_alter_table_add_columns_if_not_exists_parenthesized(self):
+        meta = IcebergSQLParser.parse_alter_table(
+            "ALTER TABLE db.alt_add ADD COLUMNS IF NOT EXISTS (a INT, b STRING)",
+            Iceberg,
+        )
+        self.assertEqual(
+            meta.schema_actions,
+            [
+                AddColumnAction(path="a", field_type=IntegerType(), if_not_exists=True),
+                AddColumnAction(path="b", field_type=StringType(), if_not_exists=True),
+            ],
+        )
 
 
 if __name__ == "__main__":

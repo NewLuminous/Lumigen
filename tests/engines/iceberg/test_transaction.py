@@ -5,11 +5,15 @@ from unittest.mock import patch
 
 import pandas as pd
 import pyarrow as pa
+from pyiceberg.exceptions import NoSuchTableError
 from pyiceberg.expressions import AlwaysFalse, EqualTo
-from pyiceberg.manifest import ManifestFile
+from pyiceberg.manifest import DataFileContent, ManifestContent, ManifestFile
+from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import ALWAYS_TRUE
-from pyiceberg.types import IntegerType, NestedField, StringType, StructType
+from pyiceberg.transforms import IdentityTransform, TruncateTransform
+from pyiceberg.typedef import Record
+from pyiceberg.types import DoubleType, IntegerType, NestedField, StringType, StructType
 
 from engines.iceberg.arrow import align_arrow_table_to_schema
 from engines.iceberg.transaction import (
@@ -632,6 +636,83 @@ class TestWAPTransactionManager(IcebergTestCase):
         self.assertTrue(
             WAPTransactionManager._manifest_may_match_partitions(manifest, part_type, [(2,)], 0)
         )
+
+    def test_failed_multi_table_truncate_in_transaction_is_atomic(self):
+        self.cursor.execute("CREATE TABLE db.t1 (id INT)")
+        self.cursor.execute("INSERT INTO db.t1 VALUES (1), (2)")
+
+        self.cursor.begin()
+        with self.assertRaises(NoSuchTableError):
+            self.cursor.execute("TRUNCATE TABLE db.t1, db.does_not_exist")
+        self.cursor.commit()
+
+        self.cursor.execute("SELECT id FROM db.t1 ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+
+    def test_dynamic_partition_overwrite_deletes_existing_nan_partition_files(self):
+        schema = Schema(
+            NestedField(1, "s", StringType(), required=False),
+            NestedField(2, "f", DoubleType(), required=False),
+        )
+        spec = PartitionSpec(
+            PartitionField(source_id=1, field_id=1000, transform=TruncateTransform(2), name="s_trunc"),
+            PartitionField(source_id=2, field_id=1001, transform=IdentityTransform(), name="f"),
+        )
+        old_file = SimpleNamespace(
+            content=DataFileContent.DATA,
+            spec_id=0,
+            partition=Record("aa", float("nan")),
+        )
+        new_file = SimpleNamespace(
+            content=DataFileContent.DATA,
+            spec_id=0,
+            partition=Record("aa", float("nan")),
+        )
+        manifest = SimpleNamespace(
+            content=ManifestContent.DATA,
+            partition_spec_id=0,
+            partitions=[
+                SimpleNamespace(contains_null=False, contains_nan=False, lower_bound=b"aa", upper_bound=b"aa"),
+                SimpleNamespace(contains_null=False, contains_nan=True, lower_bound=None, upper_bound=None),
+            ],
+            fetch_manifest_entry=lambda io, discard_deleted=True: [SimpleNamespace(data_file=old_file)],
+        )
+        snap = SimpleNamespace(manifests=lambda io: [manifest])
+
+        deleted_files = []
+        appended_files = []
+
+        class _OverwriteCtx:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                return False
+
+            def delete_data_file(self, f):
+                deleted_files.append(f)
+
+            def append_data_file(self, f):
+                appended_files.append(f)
+
+        tx = SimpleNamespace(
+            table_metadata=SimpleNamespace(
+                schema=lambda: schema,
+                spec=lambda: spec,
+                default_spec_id=0,
+                format_version=2,
+                snapshot_by_name=lambda branch: snap,
+            ),
+            update_snapshot=lambda **kwargs: SimpleNamespace(overwrite=lambda **ow_kwargs: _OverwriteCtx()),
+        )
+        iceberg_tbl = SimpleNamespace(io=None)
+        df = pa.table({"s": pa.array(["aaa"], type=pa.string()), "f": pa.array([float("nan")], type=pa.float64())})
+
+        with patch("engines.iceberg.transaction._dataframe_to_data_files", return_value=[new_file]):
+            WAPTransactionManager._apply_dynamic_partition_overwrite(tx, iceberg_tbl, df, branch=None)
+
+        self.assertEqual(deleted_files, [old_file])
+        self.assertEqual(appended_files, [new_file])
 
 
 if __name__ == "__main__":

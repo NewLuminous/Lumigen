@@ -1240,6 +1240,122 @@ class TestIcebergClientAndConnection(IcebergTestCase):
         finally:
             cur.close()
 
+    def test_connect_with_type_in_catalog_properties_does_not_raise_typeerror(self):
+        conn = connect(
+            catalog_type="sql",
+            uri=f"sqlite:///{self.tmpdir}/cat_props.db",
+            warehouse=f"file://{self.tmpdir}/wh_props",
+            catalog_properties={"type": "sql"},
+        )
+        try:
+            cat = conn.catalog
+            self.assertIsNotNone(cat)
+        finally:
+            conn.close()
+
+    def test_default_namespace_normalized_when_lowercase_identifiers_enabled(self):
+        self.catalog.create_namespace("mydb")
+        self.cursor.execute("CREATE TABLE mydb.existing_t (id INT)")
+
+        with self.subTest("cursor_ddl_dml"):
+            cur = self.make_cursor(lowercase_identifiers=True, default_namespace="MyDB")
+            try:
+                cur.execute("CREATE TABLE t1 (id INT)")
+                cur.execute("INSERT INTO t1 VALUES (1)")
+                cur.execute("SELECT id FROM t1")
+                self.assertEqual(cur.fetchall(), [(1,)])
+            finally:
+                cur.close()
+
+        with self.subTest("connection_table_exists"):
+            conn = connect(
+                catalog_type="sql",
+                uri=f"sqlite:///{self.tmpdir}/catalog.db",
+                warehouse=f"file://{self.tmpdir}/warehouse",
+                lowercase_identifiers=True,
+                default_namespace="MyDB",
+            )
+            try:
+                self.assertTrue(conn.table_exists("existing_t"))
+            finally:
+                conn.close()
+
+    def test_default_namespace_strips_catalog_prefix(self):
+        cur = self.make_cursor(default_namespace="default.db")
+        try:
+            cur.execute("CREATE TABLE pref_t (id INT)")
+            cur.execute("INSERT INTO pref_t VALUES (7)")
+            cur.execute("SELECT id FROM pref_t")
+            self.assertEqual(cur.fetchall(), [(7,)])
+        finally:
+            cur.close()
+
+    def test_alter_table_multiple_nullability_updates_same_column(self):
+        with self.subTest("set_then_drop_not_null"):
+            self.cursor.execute("CREATE TABLE db.alt_null1 (id INT, c INT)")
+            self.cursor.execute(
+                "ALTER TABLE db.alt_null1 ALTER COLUMN c SET NOT NULL, ALTER COLUMN c DROP NOT NULL"
+            )
+            self.assertFalse(self.catalog.load_table("db.alt_null1").schema().find_field("c").required)
+
+        with self.subTest("drop_then_set_not_null"):
+            self.cursor.execute("CREATE TABLE db.alt_null2 (id INT, c INT NOT NULL)")
+            self.cursor.execute(
+                "ALTER TABLE db.alt_null2 ALTER COLUMN c DROP NOT NULL, ALTER COLUMN c SET NOT NULL"
+            )
+            self.assertTrue(self.catalog.load_table("db.alt_null2").schema().find_field("c").required)
+
+    def test_create_or_replace_table_schema_change_with_case_fallback_name(self):
+        self.cursor.execute("CREATE TABLE db.case_tbl (id INT)")
+        self.cursor.execute("INSERT INTO db.case_tbl VALUES (1)")
+
+        self.cursor.execute("CREATE OR REPLACE TABLE db.CASE_TBL (id BIGINT)")
+        self.cursor.execute("SELECT * FROM db.CASE_TBL")
+        self.assertEqual(self.cursor.fetchall(), [])
+
+    def test_create_and_drop_database_strip_catalog_prefix(self):
+        with self.subTest("create_database"):
+            self.cursor.execute("CREATE DATABASE default.db2")
+            self.assertTrue(self.catalog.namespace_exists(("db2",)))
+            self.assertFalse(self.catalog.namespace_exists(("default", "db2")))
+
+        with self.subTest("drop_database"):
+            self.catalog.create_namespace("db3")
+            self.cursor.execute("DROP DATABASE default.db3")
+            self.assertFalse(self.catalog.namespace_exists(("db3",)))
+
+    def test_create_or_replace_table_explicit_location_rename_not_implemented_purges_staging_first(self):
+        self.cursor.execute("CREATE TABLE db.rep_loc (id INT)")
+        self.cursor.execute("INSERT INTO db.rep_loc VALUES (1)")
+        new_loc = f"file://{self.tmpdir}/warehouse/db/rep_loc_explicit"
+
+        events = []
+        orig_create = self.catalog.create_table
+        orig_purge = self.catalog.purge_table
+
+        def track_create(ident, *args, **kwargs):
+            events.append(("create", str(ident), kwargs.get("location")))
+            return orig_create(ident, *args, **kwargs)
+
+        def track_purge(ident, *args, **kwargs):
+            events.append(("purge", str(ident)))
+            return orig_purge(ident, *args, **kwargs)
+
+        with (
+            patch.object(self.catalog, "rename_table", side_effect=NotImplementedError("no rename")),
+            patch.object(self.catalog, "create_table", side_effect=track_create),
+            patch.object(self.catalog, "purge_table", side_effect=track_purge),
+        ):
+            self.cursor.execute(
+                f"CREATE OR REPLACE TABLE db.rep_loc (id BIGINT) LOCATION '{new_loc}' AS SELECT 42 AS id UNION ALL SELECT 43 AS id"
+            )
+
+        purge_stage_idx = next(i for i, e in enumerate(events) if e[0] == "purge" and "__iceberg_stage_" in e[1])
+        create_new_idx = next(i for i, e in enumerate(events) if e[0] == "create" and e[1] == "db.rep_loc")
+        self.assertLess(purge_stage_idx, create_new_idx)
+        self.cursor.execute("SELECT id FROM db.rep_loc ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(42,), (43,)])
+
 
 if __name__ == "__main__":
     unittest.main()

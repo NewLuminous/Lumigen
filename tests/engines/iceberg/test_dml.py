@@ -1,4 +1,5 @@
 import datetime
+from decimal import Decimal
 import math
 import unittest
 from unittest.mock import patch
@@ -17,7 +18,7 @@ from pyiceberg.types import DoubleType, IntegerType, LongType, NestedField, Stri
 from engines.iceberg.arrow import align_arrow_table_to_schema
 from engines.iceberg.dialect import Iceberg, IcebergDuckDB
 from engines.iceberg.dml import _default_expr_for_col
-from engines.iceberg.nan_rewrite import guard_duckdb_float_nan as _guard_duckdb_float_nan
+import engines.iceberg.nan_rewrite as _nan_rewrite_mod
 from tests.engines.iceberg.helpers import IcebergTestCase
 
 
@@ -582,8 +583,8 @@ class TestIcebergDML(IcebergTestCase):
         self.cursor.execute("UPDATE db.nan_upd SET id = id + 100 WHERE f != 1.0")
         self.cursor.execute("SELECT COUNT(*) FROM db.nan_upd")
         self.assertEqual(self.cursor.fetchone()[0], 3)
-        guarded = _guard_duckdb_float_nan(parse_one("f > 5.0", dialect=Iceberg), {"f"})
-        self.assertIn("ISNAN", guarded.sql(Dialects.DUCKDB))
+        self.assertFalse(hasattr(_nan_rewrite_mod, "guard_duckdb_float_nan"))
+        self.assertTrue(_nan_rewrite_mod.has_unsafe_negated_float_pred(parse_one("NOT (f > 5.0)", dialect=Iceberg), {"f"}))
 
     def test_delete_float_neq_native_vs_fallback_consistency(self):
         self.cursor.execute("CREATE TABLE db.nan_del_a (id INT, f DOUBLE)")
@@ -1567,6 +1568,136 @@ class TestIcebergDML(IcebergTestCase):
         self.cursor.execute("TRUNCATE TABLE db.tr_dot PARTITION (`p.k` = 1)")
         self.cursor.execute("SELECT id, `p.k` FROM db.tr_dot ORDER BY id")
         self.assertEqual(self.cursor.fetchall(), [(2, 2)])
+
+    def test_truncate_partition_uses_native_path_without_execute_delete_fallback(self):
+        self.cursor.execute("CREATE TABLE db.part_t (id INT, p INT) PARTITIONED BY (p)")
+        self.cursor.execute("INSERT INTO db.part_t VALUES (1, 10), (2, 20)")
+
+        with patch.object(
+            self.cursor._dml,
+            "execute_delete",
+            side_effect=AssertionError("TRUNCATE PARTITION fell back to execute_delete"),
+        ):
+            self.cursor.execute("TRUNCATE TABLE db.part_t PARTITION (p = 10)")
+
+        self.cursor.execute("SELECT id, p FROM db.part_t ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(2, 20)])
+
+    def test_merge_unqualified_unambiguous_join_keys_on_keyless_table(self):
+        self.cursor.execute("CREATE TABLE db.mt (id INT, val STRING)")
+        self.cursor.execute("CREATE TABLE db.ms (src_id INT, src_val STRING)")
+        self.cursor.execute("INSERT INTO db.mt VALUES (1, 'old')")
+        self.cursor.execute("INSERT INTO db.ms VALUES (1, 'new'), (2, 'ins')")
+
+        self.cursor.execute(
+            """
+            MERGE INTO db.mt t
+            USING db.ms s
+            ON id = src_id
+            WHEN MATCHED THEN UPDATE SET val = src_val
+            WHEN NOT MATCHED THEN INSERT (id, val) VALUES (src_id, src_val)
+            """
+        )
+
+        self.cursor.execute("SELECT id, val FROM db.mt ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, "new"), (2, "ins")])
+
+    def test_merge_null_safe_equality_join_key_on_keyless_table(self):
+        self.cursor.execute("CREATE TABLE db.mt_ns (id INT, val STRING)")
+        self.cursor.execute("CREATE TABLE db.ms_ns (id INT, val STRING)")
+        self.cursor.execute("INSERT INTO db.mt_ns VALUES (1, 'old'), (NULL, 'null_old')")
+        self.cursor.execute("INSERT INTO db.ms_ns VALUES (1, 'new'), (NULL, 'null_new')")
+
+        self.cursor.execute(
+            """
+            MERGE INTO db.mt_ns t
+            USING db.ms_ns s
+            ON t.id <=> s.id
+            WHEN MATCHED THEN UPDATE SET val = s.val
+            """
+        )
+
+        self.cursor.execute("SELECT id, val FROM db.mt_ns ORDER BY id NULLS LAST")
+        self.assertEqual(self.cursor.fetchall(), [(1, "new"), (None, "null_new")])
+
+    def test_delete_and_update_try_cast_unicode_digits_do_not_corrupt_rows(self):
+        with self.subTest("delete_try_cast_unicode_int"):
+            self.cursor.execute("CREATE TABLE db.uni_int (id INT)")
+            self.cursor.execute("INSERT INTO db.uni_int VALUES (123)")
+            self.cursor.execute("DELETE FROM db.uni_int WHERE id = TRY_CAST('١٢٣' AS INT)")
+            self.cursor.execute("SELECT id FROM db.uni_int")
+            self.assertEqual(self.cursor.fetchall(), [(123,)])
+
+        with self.subTest("delete_try_cast_unicode_double"):
+            self.cursor.execute("CREATE TABLE db.uni_dbl (f DOUBLE)")
+            self.cursor.execute("INSERT INTO db.uni_dbl VALUES (123.5)")
+            self.cursor.execute("DELETE FROM db.uni_dbl WHERE f = TRY_CAST('١٢٣.5' AS DOUBLE)")
+            self.cursor.execute("SELECT f FROM db.uni_dbl")
+            self.assertEqual(self.cursor.fetchall(), [(123.5,)])
+
+        with self.subTest("delete_try_cast_unicode_decimal"):
+            self.cursor.execute("CREATE TABLE db.uni_dec (d DECIMAL(10, 2))")
+            self.cursor.execute("INSERT INTO db.uni_dec VALUES (123.50)")
+            self.cursor.execute("DELETE FROM db.uni_dec WHERE d = TRY_CAST('١٢٣.50' AS DECIMAL(10, 2))")
+            self.cursor.execute("SELECT d FROM db.uni_dec")
+            self.assertEqual(self.cursor.fetchall(), [(Decimal("123.50"),)])
+
+        with self.subTest("update_try_cast_unicode_digits_silent_data_loss"):
+            self.cursor.execute("CREATE TABLE db.upd_uni (id INT, v INT)")
+            self.cursor.execute("INSERT INTO db.upd_uni VALUES (1, 10), (123, 20)")
+            self.cursor.execute("UPDATE db.upd_uni SET v = 99 WHERE id = TRY_CAST('١٢٣' AS INT) OR id = 1")
+            self.cursor.execute("SELECT id, v FROM db.upd_uni ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, 99), (123, 20)])
+
+    def test_pushdown_rejects_decimal_cast_precision_above_38(self):
+        self.cursor.execute("CREATE TABLE db.dec_t (d DECIMAL(10, 2))")
+        self.cursor.execute("INSERT INTO db.dec_t VALUES (1.23)")
+
+        with self.assertRaises(Exception):
+            self.cursor.execute("DELETE FROM db.dec_t WHERE d = CAST(1.23 AS DECIMAL(39, 2))")
+
+        self.cursor.execute("SELECT d FROM db.dec_t")
+        self.assertEqual(self.cursor.fetchall(), [(Decimal("1.23"),)])
+
+    def test_truncate_partition_propagates_stage_errors_instead_of_falling_back(self):
+        self.cursor.execute("CREATE TABLE db.tr_err_p (id INT, p INT) PARTITIONED BY (p)")
+        self.cursor.execute("INSERT INTO db.tr_err_p VALUES (1, 10), (2, 20)")
+
+        with (
+            patch.object(self.cursor._txn, "stage", side_effect=RuntimeError("boom")),
+            patch.object(
+                self.cursor._dml,
+                "execute_delete",
+                side_effect=AssertionError("Must not fall back to execute_delete on stage error"),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                self.cursor.execute("TRUNCATE TABLE db.tr_err_p PARTITION (p = 10)")
+
+    def test_full_cow_conditional_update_zero_matches_skips_staging_and_wap_spill(self):
+        self.cursor.execute("CREATE TABLE db.cow_z (id INT, meta STRUCT<k: STRING>, v INT)")
+        self.cursor.execute("INSERT INTO db.cow_z VALUES (1, NAMED_STRUCT('k', 'a'), 10)")
+
+        low_cur = self.make_cursor(flush_threshold_bytes=1)
+        try:
+            low_cur.begin()
+            txn_id = low_cur.txn_id
+            with (
+                patch.object(low_cur._txn, "stage", wraps=low_cur._txn.stage) as spy_stage,
+                patch.object(
+                    low_cur._query,
+                    "register_single_table",
+                    wraps=low_cur._query.register_single_table,
+                ) as spy_reg,
+            ):
+                low_cur.execute("UPDATE db.cow_z SET v = 99 WHERE id = 999")
+                self.assertEqual(low_cur.rowcount, 0)
+                self.assertEqual(spy_stage.call_count, 0)
+                self.assertEqual(spy_reg.call_count, 1)
+            self.assertIsNone(self.catalog.load_table("db.cow_z").metadata.snapshot_by_name(txn_id))
+            low_cur.rollback()
+        finally:
+            low_cur.close()
 
 
 if __name__ == "__main__":

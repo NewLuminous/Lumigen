@@ -553,7 +553,10 @@ def extract_pushdown_literal(node: exp.Expression, col_type: IcebergType) -> t.T
 
             if cast_target in ("DECIMAL", "NUMERIC") and isinstance(col_type, DecimalType):
                 if raw_s is not None:
-                    raw_d = Decimal(raw_s.strip())
+                    stripped_s = raw_s.strip()
+                    if not stripped_s.isascii():
+                        return False, None
+                    raw_d = Decimal(stripped_s)
                 else:
                     neg_lit, lit = _unwrap_literal_with_sign(inner)
                     if lit is None or lit.is_string or not (lit.is_int or lit.is_number):
@@ -567,7 +570,7 @@ def extract_pushdown_literal(node: exp.Expression, col_type: IcebergType) -> t.T
                     if cast_params:
                         p = _extract_int_param(cast_params[0])
                         s = _extract_int_param(cast_params[1]) if len(cast_params) >= 2 else 0
-                        if p is None or s is None or p <= 0 or s < 0 or s > p:
+                        if p is None or s is None or p <= 0 or p > 38 or s < 0 or s > p:
                             return False, None
                         cast_d = raw_d.quantize(Decimal(1).scaleb(-s), rounding=ROUND_HALF_UP)
                         if abs(cast_d) >= Decimal(10) ** (p - s):
@@ -584,7 +587,10 @@ def extract_pushdown_literal(node: exp.Expression, col_type: IcebergType) -> t.T
             if cast_target in _INT_CAST_BOUNDS:
                 if isinstance(col_type, (IntegerType, LongType, DecimalType, FloatType, DoubleType)):
                     if raw_s is not None:
-                        v = int(raw_s.strip())
+                        stripped_s = raw_s.strip()
+                        if not stripped_s.isascii():
+                            return False, None
+                        v = int(stripped_s)
                     else:
                         neg_lit, lit = _unwrap_literal_with_sign(inner)
                         if lit is None or not lit.is_int:
@@ -599,7 +605,10 @@ def extract_pushdown_literal(node: exp.Expression, col_type: IcebergType) -> t.T
 
             if cast_target in ("FLOAT", "DOUBLE", "REAL") and isinstance(col_type, (FloatType, DoubleType)):
                 if raw_s is not None:
-                    fval = float(raw_s.strip())
+                    stripped_s = raw_s.strip()
+                    if not stripped_s.isascii():
+                        return False, None
+                    fval = float(stripped_s)
                 else:
                     neg_lit, lit = _unwrap_literal_with_sign(inner)
                     if lit is None or lit.is_string or not (lit.is_int or lit.is_number):

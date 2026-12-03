@@ -1483,6 +1483,24 @@ class TestIcebergArrow(unittest.TestCase):
             out_nn = cast_array_to_type(fsl_arr, pa.list_(pa.field("item", pa.int32(), nullable=False), 2))
             self.assertEqual(out_nn.to_pylist(), [[1, 2], None])
 
+    def test_repeat_arrow_scalar_supports_map_target_type(self):
+        map_type = pa.map_(pa.string(), pa.int64())
+
+        with self.subTest("list_of_kv_tuples"):
+            arr = repeat_arrow_scalar([("k", 1)], 2, map_type)
+            self.assertEqual(arr.type, map_type)
+            self.assertEqual(arr.to_pylist(), [[("k", 1)], [("k", 1)]])
+
+        with self.subTest("dict"):
+            arr = repeat_arrow_scalar({"k": 1}, 2, map_type)
+            self.assertEqual(arr.type, map_type)
+            self.assertEqual(arr.to_pylist(), [[("k", 1)], [("k", 1)]])
+
+        with self.subTest("empty_map"):
+            arr = repeat_arrow_scalar([], 2, map_type)
+            self.assertEqual(arr.type, map_type)
+            self.assertEqual(arr.to_pylist(), [[], []])
+
 
 if __name__ == "__main__":
     unittest.main()

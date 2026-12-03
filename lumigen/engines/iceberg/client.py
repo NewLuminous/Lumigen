@@ -226,6 +226,7 @@ class IcebergCursor:
         create_result = CreateTableResult()
         ctas_txn_table: t.Optional[str] = None
         newly_registered_dml_tables: t.List[str] = []
+        truncate_savepoints: t.List[t.Tuple[str, t.Any]] = []
         try:
             # DDL operations
             is_ddl = True
@@ -244,12 +245,18 @@ class IcebergCursor:
                     )
                     if len(truncate_targets) > 1 and parsed_exp.args.get("partition") is not None:
                         raise ValueError("TRUNCATE TABLE ... PARTITION (...) only supports a single target table.")
+                    resolved_truncate_targets = []
                     for t_node, raw_target_table in truncate_targets:
                         iceberg_tbl = self._query.load_table(raw_target_table)
                         target_table = self._query.canonical_table_id(iceberg_tbl)
+                        resolved_truncate_targets.append((t_node, target_table, iceberg_tbl))
+                    for _, target_table, iceberg_tbl in resolved_truncate_targets:
                         if not self._txn.has_table(target_table):
                             newly_registered_dml_tables.append(target_table)
                         self._txn.ensure_table(target_table, iceberg_tbl)
+                        if not is_auto_commit:
+                            truncate_savepoints.append((target_table, self._txn.snapshot_table_state(target_table)))
+                    for t_node, target_table, iceberg_tbl in resolved_truncate_targets:
                         self._rowcount = self._dml.execute_truncate(
                             parsed_exp, target_table, iceberg_tbl, target_node=t_node
                         )
@@ -315,6 +322,8 @@ class IcebergCursor:
             if is_auto_commit:
                 self.rollback()
             else:
+                for tbl_name, savepoint in reversed(truncate_savepoints):
+                    self._txn.restore_table_state(tbl_name, savepoint)
                 for dml_tbl in newly_registered_dml_tables:
                     st = self._txn.get_state(dml_tbl)
                     if (
@@ -378,12 +387,18 @@ class IcebergConnection:
     ):
         self.catalog_type = catalog_type
         self.catalog_props = dict(catalog_properties) if catalog_properties is not None else {}
+        self.catalog_props.pop("type", None)
+        self.catalog_props.pop("name", None)
         self.connect_timeout = self.DEFAULT_TIMEOUT_SECONDS if connect_timeout is None else connect_timeout
-        self.default_namespace = default_namespace
         self.lowercase_identifiers = (
             catalog_type.lower() in self.LOWERCASE_CATALOG_TYPES
             if lowercase_identifiers is None
             else lowercase_identifiers
+        )
+        self.default_namespace = (
+            default_namespace.lower()
+            if (default_namespace is not None and self.lowercase_identifiers)
+            else default_namespace
         )
         self.partition_overwrite_mode: str = normalize_partition_overwrite_mode(partition_overwrite_mode)
         self.duckdb_threads: t.Optional[int] = validate_duckdb_threads(duckdb_threads)
@@ -463,7 +478,11 @@ class IcebergConnection:
             if not namespace and "." in name:
                 clean_name = strip_catalog_prefix(self.catalog, name, lowercase=self.lowercase_identifiers)
                 return _try_exists(clean_name)
-            ns_target = namespace or self.default_namespace
+            ns_target = namespace or (
+                self.default_namespace.lower()
+                if (self.default_namespace and self.lowercase_identifiers)
+                else self.default_namespace
+            )
             if ns_target:
                 ns_target = strip_catalog_prefix(
                     self.catalog, ns_target, lowercase=self.lowercase_identifiers, is_namespace=True

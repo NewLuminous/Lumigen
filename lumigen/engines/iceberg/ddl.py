@@ -313,7 +313,7 @@ def _split_alter_action_batches(actions: t.List[t.Any]) -> t.List[t.List[t.Any]]
             return True
         if (
             updated_paths
-            and isinstance(action, DeleteColumnAction)
+            and isinstance(action, (DeleteColumnAction, UpdateColumnAction))
             and any(_paths_overlap(np, up) for np in refs for up in updated_paths)
         ):
             return True
@@ -402,13 +402,14 @@ class DDLExecutor:
         create_meta = IcebergSQLParser.parse_create_database(
             query, self.dialect, lowercase=self._lowercase_identifiers
         )
+        namespace = self._query.strip_catalog_prefix(create_meta.namespace, is_namespace=True)
         if create_meta.if_not_exists:
             self._catalog.create_namespace_if_not_exists(
-                create_meta.namespace, properties=create_meta.properties
+                namespace, properties=create_meta.properties
             )
         else:
             self._catalog.create_namespace(
-                create_meta.namespace, properties=create_meta.properties
+                namespace, properties=create_meta.properties
             )
 
     def _append_reader_chunked(
@@ -516,9 +517,58 @@ class DDLExecutor:
             rows_written = aligned.num_rows
         return rows_written
 
+    def _write_buffered_or_ipc_chunks(
+        self,
+        new_tbl: PyIcebergTable,
+        create_meta: CreateTableMetadata,
+        threshold: int,
+        ipc_path: t.Optional[str],
+        ipc_schema: t.Optional[pa.Schema],
+        aligned_chunks: t.List[pa.Table],
+    ) -> None:
+        if ipc_path is not None:
+            assert ipc_schema is not None
+            with pa.ipc.open_file(ipc_path) as ipc_reader:
+                out_reader = pa.RecordBatchReader.from_batches(
+                    ipc_schema,
+                    (ipc_reader.get_batch(i) for i in range(ipc_reader.num_record_batches)),
+                )
+                if create_meta.partition_spec.is_unpartitioned():
+                    new_tbl.append(out_reader)
+                else:
+                    self._append_reader_chunked(
+                        new_tbl,
+                        out_reader,
+                        lambda b: pa.Table.from_batches([b]),
+                    )
+            return
+        if aligned_chunks:
+            if create_meta.partition_spec.is_unpartitioned():
+                out_reader = pa.RecordBatchReader.from_batches(
+                    aligned_chunks[0].schema,
+                    (b for c in aligned_chunks for b in c.to_batches()),
+                )
+                new_tbl.append(out_reader)
+            elif len(aligned_chunks) == 1:
+                new_tbl.append(aligned_chunks[0])
+            else:
+                pending: t.List[pa.Table] = []
+                pending_bytes = 0
+                with new_tbl.transaction() as tx:
+                    for chunk in aligned_chunks:
+                        pending.append(chunk)
+                        pending_bytes += chunk.nbytes
+                        if pending_bytes >= threshold:
+                            tx.append(pending[0] if len(pending) == 1 else pa.concat_tables(pending))
+                            pending.clear()
+                            pending_bytes = 0
+                    if pending:
+                        tx.append(pending[0] if len(pending) == 1 else pa.concat_tables(pending))
+
     def _replace_table_via_staging(
         self,
         create_meta: CreateTableMetadata,
+        old_table_name: str,
         namespace_tuple: t.Any,
         *,
         is_ctas: bool,
@@ -551,29 +601,88 @@ class DDLExecutor:
 
         backup_name = f"{ns_prefix}__iceberg_backup_{uuid.uuid4().hex}"
         try:
-            self._catalog.rename_table(create_meta.table_name, backup_name)
+            self._catalog.rename_table(old_table_name, backup_name)
         except NotImplementedError:
+            staging_dropped = False
+            ipc_tmp_dir: t.Optional[tempfile.TemporaryDirectory] = None
+            ipc_path: t.Optional[str] = None
+            ipc_schema: t.Optional[pa.Schema] = None
+            ipc_writer: t.Any = None
             try:
-                self._catalog.drop_table(create_meta.table_name)
-                new_tbl = self._catalog.create_table(
-                    create_meta.table_name,
-                    create_meta.schema,
-                    location=create_meta.location,
-                    partition_spec=create_meta.partition_spec,
-                    properties=create_meta.properties,
-                )
-                if is_ctas and staging_tbl.current_snapshot() is not None:
-                    scan = staging_tbl.scan()
-                    if create_meta.partition_spec.is_unpartitioned():
-                        new_tbl.append(scan.to_arrow_batch_reader())
-                    else:
-                        self._append_reader_chunked(
-                            new_tbl,
-                            scan.to_arrow_batch_reader(),
-                            lambda b: pa.Table.from_batches([b]),
-                        )
+                if create_meta.location is not None:
+                    # Explicit location cannot be shared between staging_tbl and new_tbl; buffer/spill then drop staging first
+                    threshold = (
+                        self._txn.flush_threshold_bytes
+                        if self._txn.flush_threshold_bytes > 0
+                        else DEFAULT_SPILL_THRESHOLD_BYTES
+                    )
+                    buffered_chunks: t.List[pa.Table] = []
+                    buffered_bytes = 0
+                    if is_ctas and staging_tbl.current_snapshot() is not None:
+                        for batch in staging_tbl.scan().to_arrow_batch_reader():
+                            if batch.num_rows == 0:
+                                continue
+                            chunk_tbl = pa.Table.from_batches([batch])
+                            if ipc_writer is not None:
+                                for ab in chunk_tbl.to_batches():
+                                    ipc_writer.write_batch(ab)
+                            else:
+                                buffered_chunks.append(chunk_tbl)
+                                buffered_bytes += chunk_tbl.nbytes
+                                if buffered_bytes > threshold:
+                                    ipc_tmp_dir = tempfile.TemporaryDirectory(prefix="lumigen_stage_spill_")
+                                    ipc_path = os.path.join(ipc_tmp_dir.name, "staged.arrow")
+                                    ipc_schema = buffered_chunks[0].schema
+                                    ipc_writer = pa.ipc.new_file(ipc_path, ipc_schema)
+                                    for c in buffered_chunks:
+                                        for ab in c.to_batches():
+                                            ipc_writer.write_batch(ab)
+                                    buffered_chunks.clear()
+                    if ipc_writer is not None:
+                        ipc_writer.close()
+                        ipc_writer = None
+                    self.drop_temp_table(staging_name, "temporary staging table")
+                    staging_dropped = True
+                    self._catalog.drop_table(old_table_name)
+                    new_tbl = self._catalog.create_table(
+                        create_meta.table_name,
+                        create_meta.schema,
+                        location=create_meta.location,
+                        partition_spec=create_meta.partition_spec,
+                        properties=create_meta.properties,
+                    )
+                    self._write_buffered_or_ipc_chunks(
+                        new_tbl, create_meta, threshold, ipc_path, ipc_schema, buffered_chunks
+                    )
+                else:
+                    self._catalog.drop_table(old_table_name)
+                    new_tbl = self._catalog.create_table(
+                        create_meta.table_name,
+                        create_meta.schema,
+                        location=create_meta.location,
+                        partition_spec=create_meta.partition_spec,
+                        properties=create_meta.properties,
+                    )
+                    if is_ctas and staging_tbl.current_snapshot() is not None:
+                        scan = staging_tbl.scan()
+                        if create_meta.partition_spec.is_unpartitioned():
+                            new_tbl.append(scan.to_arrow_batch_reader())
+                        else:
+                            self._append_reader_chunked(
+                                new_tbl,
+                                scan.to_arrow_batch_reader(),
+                                lambda b: pa.Table.from_batches([b]),
+                            )
             finally:
-                self.drop_temp_table(staging_name, "temporary staging table")
+                if ipc_writer is not None:
+                    try:
+                        ipc_writer.close()
+                    except Exception:
+                        pass
+                if ipc_tmp_dir is not None:
+                    ipc_tmp_dir.cleanup()
+                if not staging_dropped:
+                    self.drop_temp_table(staging_name, "temporary staging table")
         except Exception:
             self.drop_temp_table(staging_name, "staging table")
             raise
@@ -582,10 +691,10 @@ class DDLExecutor:
                 self._catalog.rename_table(staging_name, create_meta.table_name)
             except Exception:
                 try:
-                    self._catalog.rename_table(backup_name, create_meta.table_name)
+                    self._catalog.rename_table(backup_name, old_table_name)
                 except Exception as restore_err:
                     logger.error(
-                        f"CRITICAL: Failed to restore backup '{backup_name}' to '{create_meta.table_name}': {restore_err}"
+                        f"CRITICAL: Failed to restore backup '{backup_name}' to '{old_table_name}': {restore_err}"
                     )
                 self.drop_temp_table(staging_name, "staging table")
                 raise
@@ -595,6 +704,7 @@ class DDLExecutor:
     def _replace_table_same_location(
         self,
         create_meta: CreateTableMetadata,
+        old_table_name: str,
         *,
         is_ctas: bool,
         is_positional: bool,
@@ -678,7 +788,7 @@ class DDLExecutor:
                 ipc_writer.close()
                 ipc_writer = None
 
-            self._catalog.drop_table(create_meta.table_name)
+            self._catalog.drop_table(old_table_name)
             new_tbl = self._catalog.create_table(
                 create_meta.table_name,
                 create_meta.schema,
@@ -686,44 +796,10 @@ class DDLExecutor:
                 partition_spec=create_meta.partition_spec,
                 properties=create_meta.properties,
             )
-            if ipc_path is not None:
-                assert ipc_schema is not None
-                with pa.ipc.open_file(ipc_path) as ipc_reader:
-                    out_reader = pa.RecordBatchReader.from_batches(
-                        ipc_schema,
-                        (ipc_reader.get_batch(i) for i in range(ipc_reader.num_record_batches)),
-                    )
-                    if create_meta.partition_spec.is_unpartitioned():
-                        new_tbl.append(out_reader)
-                    else:
-                        self._append_reader_chunked(
-                            new_tbl,
-                            out_reader,
-                            lambda b: pa.Table.from_batches([b]),
-                        )
-                return total_rows
-            if aligned_chunks:
-                if create_meta.partition_spec.is_unpartitioned():
-                    out_reader = pa.RecordBatchReader.from_batches(
-                        aligned_chunks[0].schema,
-                        (b for c in aligned_chunks for b in c.to_batches()),
-                    )
-                    new_tbl.append(out_reader)
-                elif len(aligned_chunks) == 1:
-                    new_tbl.append(aligned_chunks[0])
-                else:
-                    pending: t.List[pa.Table] = []
-                    pending_bytes = 0
-                    with new_tbl.transaction() as tx:
-                        for chunk in aligned_chunks:
-                            pending.append(chunk)
-                            pending_bytes += chunk.nbytes
-                            if pending_bytes >= threshold:
-                                tx.append(pending[0] if len(pending) == 1 else pa.concat_tables(pending))
-                                pending.clear()
-                                pending_bytes = 0
-                        if pending:
-                            tx.append(pending[0] if len(pending) == 1 else pa.concat_tables(pending))
+            if ipc_path is not None or aligned_chunks:
+                self._write_buffered_or_ipc_chunks(
+                    new_tbl, create_meta, threshold, ipc_path, ipc_schema, aligned_chunks
+                )
                 return total_rows
             return 0 if is_ctas else -1
         finally:
@@ -845,6 +921,7 @@ class DDLExecutor:
                 if not same_explicit_location:
                     replaced_rows = self._replace_table_via_staging(
                         create_meta,
+                        canonical_old_id,
                         namespace_tuple,
                         is_ctas=is_ctas,
                         is_positional=is_positional,
@@ -854,6 +931,7 @@ class DDLExecutor:
                 else:
                     replaced_rows = self._replace_table_same_location(
                         create_meta,
+                        canonical_old_id,
                         is_ctas=is_ctas,
                         is_positional=is_positional,
                         reader=reader,
@@ -861,7 +939,9 @@ class DDLExecutor:
                     )
 
                 self._txn.drop_table_state(canonical_old_id)
-                self._query.evict_table_cache(create_meta.table_name)
+                self._query.evict_table_cache(canonical_old_id)
+                if create_meta.table_name != canonical_old_id:
+                    self._query.evict_table_cache(create_meta.table_name)
                 return CreateTableResult(already_populated=True, rowcount=replaced_rows)
 
         if is_ctas:
@@ -1070,6 +1150,7 @@ class DDLExecutor:
         elif kind == "VIEW":
             drop_func = self._catalog.drop_view
         elif kind in ("DATABASE", "SCHEMA"):
+            target_table = self._query.strip_catalog_prefix(target_table, is_namespace=True)
             drop_func = self._catalog.drop_namespace
         else:
             raise NotImplementedError(f"DROP {kind} unsupported.")
