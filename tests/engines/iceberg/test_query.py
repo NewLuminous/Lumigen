@@ -2208,6 +2208,144 @@ class TestDuckDBQueryEngine(IcebergTestCase):
             self.cursor.rollback()
             raise
 
+    def test_nan_rewrite_guards_cast_to_complex_float_types(self):
+        with self.subTest("cast_array_double_no_float_col"):
+            self.cursor.execute("CREATE TABLE db.nan_cast_arr (id INT, arr ARRAY<STRING>)")
+            self.cursor.execute(
+                "INSERT INTO db.nan_cast_arr VALUES "
+                "(1, ARRAY('NaN', '1.0')), (2, ARRAY('10.0', '20.0'))"
+            )
+            self.cursor.execute(
+                "SELECT id FROM db.nan_cast_arr WHERE CAST(arr AS ARRAY<DOUBLE>)[0] > 5.0 ORDER BY id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+        with self.subTest("cast_struct_double_no_float_col"):
+            self.cursor.execute("CREATE TABLE db.nan_cast_st (id INT, st STRUCT<x: STRING>, s STRING)")
+            self.cursor.execute(
+                "INSERT INTO db.nan_cast_st VALUES "
+                "(1, named_struct('x', 'NaN'), 'NaN'), (2, named_struct('x', '10.0'), '10.0')"
+            )
+            self.cursor.execute(
+                "SELECT id FROM db.nan_cast_st WHERE CAST(st AS STRUCT<x: DOUBLE>).x > 5.0 ORDER BY id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+        with self.subTest("cast_map_double_no_float_col"):
+            self.cursor.execute(
+                "SELECT id FROM db.nan_cast_st WHERE CAST(map('k', s) AS MAP<STRING, DOUBLE>)['k'] > 5.0 ORDER BY id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+        with self.subTest("cast_struct_double_on_table_with_float_col"):
+            self.cursor.execute("CREATE TABLE db.nan_cast_flt (id INT, f DOUBLE)")
+            self.cursor.execute("INSERT INTO db.nan_cast_flt VALUES (1, 1.0), (2, 2.0)")
+            self.cursor.execute(
+                "SELECT id FROM db.nan_cast_flt "
+                "WHERE CAST(named_struct('x', 'NaN') AS STRUCT<x: DOUBLE>).x > 5.0 ORDER BY id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [])
+
+    def test_nan_rewrite_guards_lateral_view_generators(self):
+        self.cursor.execute("CREATE TABLE db.nan_lat (id INT, arr ARRAY<DOUBLE>, st_arr ARRAY<STRUCT<x: DOUBLE>>)")
+        self.cursor.execute(
+            "INSERT INTO db.nan_lat VALUES "
+            "(1, ARRAY(CAST('NaN' AS DOUBLE), 1.0), ARRAY(named_struct('x', CAST('NaN' AS DOUBLE)))), "
+            "(2, ARRAY(10.0, 20.0), ARRAY(named_struct('x', 10.0)))"
+        )
+        cases = (
+            (
+                "explode",
+                "SELECT id, x FROM db.nan_lat LATERAL VIEW EXPLODE(arr) e AS x WHERE x > 5.0 ORDER BY id, x",
+                [(2, 10.0), (2, 20.0)],
+            ),
+            (
+                "outer_explode",
+                "SELECT id, x FROM db.nan_lat LATERAL VIEW OUTER EXPLODE(arr) e AS x WHERE x > 5.0 ORDER BY id, x",
+                [(2, 10.0), (2, 20.0)],
+            ),
+            (
+                "posexplode",
+                "SELECT id, pos, x FROM db.nan_lat LATERAL VIEW POSEXPLODE(arr) e AS pos, x WHERE x > 5.0 ORDER BY id, pos",
+                [(2, 0, 10.0), (2, 1, 20.0)],
+            ),
+            (
+                "inline",
+                "SELECT id, x FROM db.nan_lat LATERAL VIEW INLINE(st_arr) e AS x WHERE x > 5.0 ORDER BY id",
+                [(2, 10.0)],
+            ),
+        )
+        for name, sql, expected in cases:
+            with self.subTest(name):
+                self.cursor.execute(sql)
+                self.assertEqual(self.cursor.fetchall(), expected)
+
+    def test_nan_rewrite_guards_pivot_float_aggregations(self):
+        self.cursor.execute("CREATE TABLE db.nan_piv (id INT, kind STRING, f DOUBLE)")
+        self.cursor.execute(
+            "INSERT INTO db.nan_piv VALUES "
+            "(1, 'a', CAST('NaN' AS DOUBLE)), (1, 'b', 1.0), "
+            "(2, 'a', 10.0), (2, 'b', 2.0)"
+        )
+        self.cursor.execute(
+            "SELECT id, a FROM db.nan_piv PIVOT (MAX(f) FOR kind IN ('a', 'b')) WHERE a > 5.0 ORDER BY id"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(2, 10.0)])
+
+    def test_nan_rewrite_guards_nvl2_and_additional_float_functions(self):
+        self.cursor.execute(
+            "CREATE TABLE db.nan_fns (id INT, grp INT, f DOUBLE, arr ARRAY<DOUBLE>, arr2 ARRAY<DOUBLE>)"
+        )
+        self.cursor.execute(
+            "INSERT INTO db.nan_fns VALUES "
+            "(1, 1, CAST('NaN' AS DOUBLE), ARRAY(CAST('NaN' AS DOUBLE), 1.0), ARRAY(1.0, 2.0)), "
+            "(2, 2, 10.0, ARRAY(10.0, 20.0), ARRAY(1.0, 2.0))"
+        )
+        cases = (
+            ("nvl2", "SELECT id FROM db.nan_fns WHERE NVL2(id > 0, f, 0.0) > 5.0 ORDER BY id", [(2,)]),
+            ("product", "SELECT grp FROM db.nan_fns GROUP BY grp HAVING PRODUCT(f) > 5.0 ORDER BY grp", [(2,)]),
+            ("fsum", "SELECT grp FROM db.nan_fns GROUP BY grp HAVING FSUM(f) > 5.0 ORDER BY grp", [(2,)]),
+            ("kahan_sum", "SELECT grp FROM db.nan_fns GROUP BY grp HAVING KAHAN_SUM(f) > 5.0 ORDER BY grp", [(2,)]),
+            ("favg", "SELECT grp FROM db.nan_fns GROUP BY grp HAVING FAVG(f) > 5.0 ORDER BY grp", [(2,)]),
+            ("geometric_mean", "SELECT grp FROM db.nan_fns GROUP BY grp HAVING GEOMETRIC_MEAN(f) > 5.0 ORDER BY grp", [(2,)]),
+            ("mad", "SELECT grp FROM db.nan_fns GROUP BY grp HAVING MAD(f) > 0.0 ORDER BY grp", []),
+            ("list_product", "SELECT id FROM db.nan_fns WHERE LIST_PRODUCT(arr) > 5.0 ORDER BY id", [(2,)]),
+            ("list_dot_product", "SELECT id FROM db.nan_fns WHERE LIST_DOT_PRODUCT(arr, arr2) > 5.0 ORDER BY id", [(2,)]),
+            ("list_distance", "SELECT id FROM db.nan_fns WHERE LIST_DISTANCE(arr, arr2) > 5.0 ORDER BY id", [(2,)]),
+            ("list_aggr", "SELECT id FROM db.nan_fns WHERE LIST_AGGR(arr, 'max') > 5.0 ORDER BY id", [(2,)]),
+            ("list_aggregate", "SELECT id FROM db.nan_fns WHERE LIST_AGGREGATE(arr, 'sum') > 5.0 ORDER BY id", [(2,)]),
+            ("gamma", "SELECT id FROM db.nan_fns WHERE GAMMA(f) > 5.0 ORDER BY id", [(2,)]),
+            ("lgamma", "SELECT id FROM db.nan_fns WHERE LGAMMA(f) > 5.0 ORDER BY id", [(2,)]),
+            ("nextafter", "SELECT id FROM db.nan_fns WHERE NEXTAFTER(f, 20.0) > 5.0 ORDER BY id", [(2,)]),
+            ("fdiv", "SELECT id FROM db.nan_fns WHERE FDIV(f, 1.0) > 5.0 ORDER BY id", [(2,)]),
+        )
+        for name, sql, expected in cases:
+            with self.subTest(name):
+                self.cursor.execute(sql)
+                self.assertEqual(self.cursor.fetchall(), expected)
+
+    def test_select_pushdown_forwards_multi_part_table_qualifiers(self):
+        from engines.iceberg.pushdown import build_select_pushdown_filter
+
+        self.cursor.execute("CREATE TABLE db.push_qual (id INT, note STRING)")
+        self.cursor.execute("INSERT INTO db.push_qual VALUES (1, 'a'), (2, 'b')")
+
+        captured_results = []
+
+        def _tracking_pushdown(*args, **kwargs):
+            res = build_select_pushdown_filter(*args, **kwargs)
+            captured_results.append((kwargs.get("target_qualifiers"), res))
+            return res
+
+        with patch("engines.iceberg.query.build_select_pushdown_filter", side_effect=_tracking_pushdown):
+            self.cursor.execute("SELECT id FROM db.push_qual WHERE db.push_qual.id = 2")
+            self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+        self.assertEqual(len(captured_results), 1)
+        quals, pred = captured_results[0]
+        self.assertEqual(quals, ("db", "push_qual"))
+        self.assertIsNotNone(pred)
+
 
 if __name__ == "__main__":
     unittest.main()

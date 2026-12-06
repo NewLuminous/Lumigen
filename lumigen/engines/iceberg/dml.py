@@ -98,7 +98,8 @@ class _CompactRidBitset:
             new_size = rid + 1
             needed_bytes = (new_size + 7) // 8
             if needed_bytes > len(self._bits):
-                self._bits.extend(b"\x00" * (needed_bytes - len(self._bits)))
+                target_bytes = max(needed_bytes, len(self._bits) * 2)
+                self._bits.extend(b"\x00" * (target_bytes - len(self._bits)))
             self._size = new_size
 
     def _check_and_mark_arrow_chunk(self, chunk: pa.Array) -> bool:
@@ -999,10 +1000,11 @@ class DMLExecutor:
         if _has_unfilterable_dml_cols(iceberg_schema, join_cols):
             dummy_delete = exp.Delete(this=target_node.copy(), where=where_exp.copy())
             return self._execute_full_cow(dummy_delete, target_table, iceberg_tbl, where_exp, with_exp=with_exp)
+        scan_target = _qualify_dml_target_for_cte(target_node, target_table, with_exp)
         key_cap = self.max_single_key_rows if len(join_cols) == 1 else self.max_composite_rows
         select_exprs = [_qcol(col, table=target_alias) for col in join_cols]
         select_exp = _attach_with(
-            exp.select(*select_exprs).distinct().from_(target_node.copy()).where(where_exp.copy()).limit(key_cap + 1),
+            exp.select(*select_exprs).distinct().from_(scan_target).where(where_exp.copy()).limit(key_cap + 1),
             with_exp,
         )
 
@@ -1053,7 +1055,8 @@ class DMLExecutor:
             else:
                 select_exprs.append(_qcol(col, table=target_alias))
 
-        select_exp = exp.select(*select_exprs).from_(target_node.copy())
+        scan_target = _qualify_dml_target_for_cte(target_node, target_table, with_exp)
+        select_exp = exp.select(*select_exprs).from_(scan_target)
         if where_exp:
             select_exp = select_exp.where(where_exp.copy())
         select_exp = _attach_with(select_exp, with_exp)
@@ -1169,12 +1172,13 @@ class DMLExecutor:
                 with_exp=with_exp,
             )
 
+        scan_target = _qualify_dml_target_for_cte(target_node, target_table, with_exp)
         try:
             key_cap = self.max_single_key_rows if len(target_columns) == 1 else self.max_composite_rows
             select_keys = (
                 exp.select(*[_qcol(c, table=target_alias) for c in target_columns])
                 .distinct()
-                .from_(target_node.copy())
+                .from_(scan_target)
             )
             if where_exp:
                 select_keys = select_keys.where(where_exp.copy())
@@ -1214,6 +1218,7 @@ class DMLExecutor:
         """Full-table CoW fallback for keyless tables with nested types or large blast radii."""
         target_node: exp.Table = parsed_exp.this
         target_alias = target_node.alias_or_name
+        scan_target = _qualify_dml_target_for_cte(target_node, target_table, with_exp)
         iceberg_schema = iceberg_tbl.schema()
         arrow_schema = iceberg_schema.as_arrow()
         target_columns = [field.name for field in iceberg_schema.fields]
@@ -1225,7 +1230,7 @@ class DMLExecutor:
                 inner_select = exp.select(
                     *[_qcol(c, table=target_alias) for c in target_columns],
                     _qalias(_is_true(t.cast("exp.Condition", where_exp.this)), match_col),
-                ).from_(target_node.copy())
+                ).from_(scan_target)
                 inner_subq = exp.Subquery(
                     this=inner_select,
                     alias=exp.TableAlias(this=exp.Identifier(this=target_alias, quoted=True)),
@@ -1235,14 +1240,14 @@ class DMLExecutor:
                     *[_qcol(c, table=target_alias) for c in target_columns],
                 ).from_(inner_subq)
             else:
-                full_query = exp.select(*[_qcol(c, table=target_alias) for c in target_columns]).from_(target_node.copy())
+                full_query = exp.select(*[_qcol(c, table=target_alias) for c in target_columns]).from_(scan_target)
         else:
             if where_exp is not None and update_assignments:
                 match_col = _make_internal_col(target_columns, "__iceberg_upd_match")
                 inner_select = exp.select(
                     *[_qcol(c, table=target_alias) for c in target_columns],
                     _qalias(_is_true(t.cast("exp.Condition", where_exp.this)), match_col),
-                ).from_(target_node.copy())
+                ).from_(scan_target)
                 ta_lower = target_alias.lower()
                 orig_db_lower = (target_node.db or "").lower()
                 orig_cat_lower = (target_node.catalog or "").lower()
@@ -1285,19 +1290,45 @@ class DMLExecutor:
                         select_exprs.append(_qalias(update_assignments[col].copy(), col))
                     else:
                         select_exprs.append(_qcol(col, table=target_alias))
-                full_query = exp.select(*select_exprs).from_(target_node.copy())
+                full_query = exp.select(*select_exprs).from_(scan_target)
 
         full_query = _attach_with(full_query, with_exp)
 
         savepoint = self._txn.snapshot_table_state(target_table)
         defer_buf: t.Optional[SpillableArrowBuffer] = None
         try:
-            if match_col is not None:
-                full_copy = full_query.copy()
-                self._query.register_tables_for_ast(full_copy)
-                reader = self._query.conn.sql(full_copy.sql(IcebergDuckDB)).to_arrow_reader(self.batch_size)
-            else:
-                reader = self._query.build_select_relation(full_query).to_arrow_reader(self.batch_size)
+            exact_assigned_types: t.Dict[str, exp.DataType] = {}
+            if not isinstance(parsed_exp, exp.Delete) and where_exp is not None and update_assignments:
+                for col in update_assignments:
+                    fidx = arrow_schema.get_field_index(col)
+                    if fidx >= 0:
+                        exact_dt = _exact_sql_type_for_arrow(arrow_schema.field(fidx).type)
+                        if exact_dt is not None:
+                            exact_assigned_types[col] = exact_dt
+
+            rel = self._query.build_select_relation(full_query)
+            if exact_assigned_types:
+                probe_schema = rel.limit(0).to_arrow_table().schema
+                widened_cols = _has_lossy_fused_case_widening(
+                    probe_schema, arrow_schema, list(exact_assigned_types.keys())
+                )
+                if widened_cols:
+                    self._query.clear_registered_tables()
+                    widened_set = set(widened_cols)
+                    for proj in full_query.expressions:
+                        if isinstance(proj, exp.Alias) and proj.alias in widened_set:
+                            case_expr = proj.this
+                            if isinstance(case_expr, exp.Case) and case_expr.args.get("ifs"):
+                                when_node = case_expr.args["ifs"][0]
+                                when_node.set(
+                                    "true",
+                                    exp.Cast(
+                                        this=when_node.args["true"].copy(),
+                                        to=exact_assigned_types[proj.alias].copy(),
+                                    ),
+                                )
+                    rel = self._query.build_select_relation(full_query)
+            reader = rel.to_arrow_reader(self.batch_size)
             first_chunk = True
             has_data = False
             written_rows = 0
@@ -1455,8 +1486,9 @@ class DMLExecutor:
                     else _qcol(col, table=target_alias)
                     for col in target_columns
                 ]
+                scan_target = _qualify_dml_target_for_cte(target_node, target_table, with_exp)
                 select_exp = _attach_with(
-                    exp.select(*select_exprs).from_(target_node.copy()).where(where_exp.this.copy()),
+                    exp.select(*select_exprs).from_(scan_target).where(where_exp.this.copy()),
                     with_exp,
                 )
                 savepoint = self._txn.snapshot_table_state(target_table)
@@ -3041,6 +3073,58 @@ def _attach_with(select_exp: exp.Select, with_exp: t.Optional[exp.With]) -> exp.
     if with_exp is not None:
         select_exp.set("with_", with_exp.copy())
     return select_exp
+
+
+def _qualify_dml_target_for_cte(
+    target_node: exp.Table,
+    target_table: str,
+    with_exp: t.Optional[exp.With],
+) -> exp.Table:
+    """Qualifies an unqualified DML target table shadowed by a same-named CTE."""
+    if with_exp is None or target_node.db or target_node.catalog or "." not in target_table:
+        return target_node.copy()
+    cte_names = {cte.alias.lower() for cte in with_exp.expressions if cte.alias}
+    if target_node.name.lower() not in cte_names:
+        return target_node.copy()
+    parsed_tgt = exp.to_table(target_table, dialect=IcebergDuckDB)
+    node = target_node.copy()
+    if parsed_tgt.args.get("db") is not None:
+        node.set("db", parsed_tgt.args["db"].copy())
+    if parsed_tgt.args.get("catalog") is not None:
+        node.set("catalog", parsed_tgt.args["catalog"].copy())
+    if not node.alias:
+        node.set("alias", exp.TableAlias(this=exp.Identifier(this=target_node.name, quoted=True)))
+    return node
+
+
+def _exact_sql_type_for_arrow(arrow_type: pa.DataType) -> t.Optional[exp.DataType]:
+    if pa.types.is_int64(arrow_type):
+        return exp.DataType.build("BIGINT")
+    if pa.types.is_uint64(arrow_type):
+        return exp.DataType.build("UBIGINT")
+    if pa.types.is_decimal(arrow_type):
+        return exp.DataType.build(f"DECIMAL({arrow_type.precision}, {arrow_type.scale})")
+    return None
+
+
+def _has_lossy_fused_case_widening(
+    probe_schema: pa.Schema,
+    target_schema: pa.Schema,
+    assigned_cols: t.Sequence[str],
+) -> t.List[str]:
+    widened: t.List[str] = []
+    for col in assigned_cols:
+        tidx = target_schema.get_field_index(col)
+        pidx = probe_schema.get_field_index(col)
+        if tidx < 0 or pidx < 0:
+            continue
+        t_type = target_schema.field(tidx).type
+        p_type = probe_schema.field(pidx).type
+        if (
+            pa.types.is_int64(t_type) or pa.types.is_uint64(t_type) or pa.types.is_decimal(t_type)
+        ) and pa.types.is_floating(p_type):
+            widened.append(col)
+    return widened
 
 
 def _resolve_assignment_target(

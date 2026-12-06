@@ -409,6 +409,7 @@ class WAPTransactionManager:
         state = self._states[canonical_id]
         prev_queue = list(state.ops_queue)
         prev_bytes = state._queued_bytes
+        prev_deferred_len = len(state.deferred_close_buffers)
         displaced_buffers = state.enqueue(op, defer_close=True)
         if displaced_buffers:
             seen_ids = {id(b) for b in state.deferred_close_buffers}
@@ -423,6 +424,7 @@ class WAPTransactionManager:
             except Exception:
                 state.ops_queue = prev_queue
                 state._queued_bytes = prev_bytes
+                del state.deferred_close_buffers[prev_deferred_len:]
                 raise
 
     @staticmethod

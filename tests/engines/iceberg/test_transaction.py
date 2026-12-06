@@ -1021,6 +1021,42 @@ class TestWAPTransactionManager(IcebergTestCase):
             WAPTransactionManager._manifest_may_match_partitions(ranged_manifest, part_type, [(1,), (15,), (99,)], 0)
         )
 
+    def test_stage_flush_failure_restores_deferred_close_buffers(self):
+        self.cursor.execute("CREATE TABLE db.txn_stage_disp (id INT)")
+        self.cursor.execute("INSERT INTO db.txn_stage_disp VALUES (1)")
+        tbl = self.catalog.load_table("db.txn_stage_disp")
+
+        txn = WAPTransactionManager(
+            load_table=lambda name, refresh=False: self.catalog.load_table(name),
+            flush_threshold_bytes=100,
+        )
+        txn.begin()
+        st = txn.ensure_table("db.txn_stage_disp", tbl)
+        buf1 = SpillableArrowBuffer(1024)
+        try:
+            buf1.append(pa.table({"id": pa.array([10], type=pa.int32())}))
+            txn.stage("db.txn_stage_disp", StagedOperation(action=DMLOperation.APPEND, table="db.txn_stage_disp", data_buffer=buf1))
+
+            # Advance main concurrently so the next auto-flush fails with a conflict error
+            self.cursor.execute("INSERT INTO db.txn_stage_disp VALUES (2)")
+            big_tbl = pa.table({"id": pa.array(list(range(100)), type=pa.int32())})
+            with self.assertRaises(RuntimeError):
+                txn.stage(
+                    "db.txn_stage_disp",
+                    StagedOperation(
+                        action=DMLOperation.OVERWRITE,
+                        table="db.txn_stage_disp",
+                        data=big_tbl,
+                        overwrite_filter=ALWAYS_TRUE,
+                    ),
+                )
+
+            self.assertTrue(any(op.data_buffer is buf1 for op in st.ops_queue))
+            self.assertNotIn(buf1, st.deferred_close_buffers)
+        finally:
+            txn.rollback()
+            buf1.close()
+
 
 if __name__ == "__main__":
     unittest.main()

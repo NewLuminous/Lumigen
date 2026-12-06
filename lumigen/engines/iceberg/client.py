@@ -174,11 +174,11 @@ class IcebergCursor:
             return
         # CREATE DATABASE
         if kw0 == "CREATE" and kw1 in ("DATABASE", "SCHEMA"):
-            self._ddl.execute_create_database(query)
+            self._ddl.execute_create_database(query, tokens=toks)
             return
         if kw0 == "ALTER":
             if kw1 == "TABLE":
-                self._ddl.execute_alter(query)
+                self._ddl.execute_alter(query, tokens=toks)
                 return
             raise ValueError(f"Unsupported SQL statement: {query}")
 

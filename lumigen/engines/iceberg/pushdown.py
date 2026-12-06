@@ -1177,6 +1177,7 @@ def build_select_pushdown_filter(
     target_alias: t.Optional[str],
     iceberg_tbl: PyIcebergTable,
     dialect: t.Optional[DialectType] = None,
+    target_qualifiers: t.Optional[t.Tuple[str, ...]] = None,
 ) -> t.Optional[BooleanExpression]:
     """Per-conjunct pushdown for SELECT (safe predicates push down; DuckDB re-evaluates full WHERE)."""
     if isinstance(condition, exp.Expression):
@@ -1199,6 +1200,7 @@ def build_select_pushdown_filter(
             expr = _ast_to_iceberg_expr(
                 conjunct, schema_by_lower, alias_lower, struct_cols, tz_cols,
                 allow_nested_struct=True,
+                target_qualifiers=target_qualifiers,
             )
             if expr is None:
                 continue

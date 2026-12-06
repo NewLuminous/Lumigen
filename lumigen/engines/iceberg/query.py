@@ -1129,6 +1129,7 @@ class DuckDBQueryEngine:
         schema_only: bool = False,
         scan_limit: t.Optional[int] = None,
         table_alias: t.Optional[str] = None,
+        target_qualifiers: t.Optional[t.Tuple[str, ...]] = None,
     ) -> t.Optional[pa.Table]:
         iceberg_tbl = self.load_table(origin_table)
         canonical_id = self.canonical_table_id(iceberg_tbl)
@@ -1197,7 +1198,13 @@ class DuckDBQueryEngine:
 
             is_ast_or_str = isinstance(condition, (str, exp.Expression))
             resolved_filter = (
-                build_select_pushdown_filter(condition, table_alias, iceberg_tbl, self.dialect)
+                build_select_pushdown_filter(
+                    condition,
+                    table_alias,
+                    iceberg_tbl,
+                    self.dialect,
+                    target_qualifiers=target_qualifiers,
+                )
                 if is_ast_or_str
                 else condition
             )
@@ -1288,6 +1295,7 @@ class DuckDBQueryEngine:
         self._expand_views_in_ast(parsed_ast, exclude_ids)
 
         tbl_dict = {}
+        target_quals_by_tid: t.Dict[int, t.Tuple[str, ...]] = {}
         extractor = TablePushdownExtractor(parsed_ast)
         tbl_pushdowns = extractor.extract()
         for tbl_pushdown in tbl_pushdowns:
@@ -1300,6 +1308,10 @@ class DuckDBQueryEngine:
             )
             temp_table = f"temp_{uuid.uuid4().hex}"
             tbl_dict[id(table_exp)] = (origin_table, temp_table, tbl_pushdown.condition_node, table_exp.alias_or_name)
+            if not table_exp.alias:
+                q_parts = tuple(p.lower() for p in (table_exp.catalog, table_exp.db, table_exp.name) if p)
+                if len(q_parts) >= 2:
+                    target_quals_by_tid[id(table_exp)] = q_parts
 
         selected_fields_map = self._extract_selected_fields(parsed_ast, extractor, tbl_dict, exclude_ids)
         scan_limit = IcebergSQLParser.extract_pushable_limit(parsed_ast, len(tbl_dict)) if not schema_only else None
@@ -1409,6 +1421,7 @@ class DuckDBQueryEngine:
                     schema_only=schema_only,
                     scan_limit=scan_limit,
                     table_alias=table_alias,
+                    target_qualifiers=target_quals_by_tid.get(tid),
                 )
 
     # ── Query Execution ───────────────────────────────────────────────────────

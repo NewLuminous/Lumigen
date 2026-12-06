@@ -160,17 +160,35 @@ def _compute_property_diff(
     return to_set, to_remove
 
 
+def _collect_type_paths(
+    field_type: IcebergType,
+    prefix: t.Tuple[str, ...],
+    out: t.Set[t.Tuple[str, ...]],
+) -> None:
+    if isinstance(field_type, StructType):
+        for sf in field_type.fields:
+            sp = (*prefix, sf.name.lower())
+            out.add(sp)
+            _collect_type_paths(sf.field_type, sp, out)
+    elif isinstance(field_type, ListType):
+        lp = (*prefix, "element")
+        out.add(lp)
+        _collect_type_paths(field_type.element_type, lp, out)
+    elif isinstance(field_type, MapType):
+        kp = (*prefix, "key")
+        out.add(kp)
+        _collect_type_paths(field_type.key_type, kp, out)
+        vp = (*prefix, "value")
+        out.add(vp)
+        _collect_type_paths(field_type.value_type, vp, out)
+
+
 def _collect_schema_paths(schema: Schema) -> t.Set[t.Tuple[str, ...]]:
     paths: t.Set[t.Tuple[str, ...]] = set()
-
-    def _walk(fields: t.Sequence[NestedField], prefix: t.Tuple[str, ...]) -> None:
-        for f in fields:
-            cur = (*prefix, f.name.lower())
-            paths.add(cur)
-            if isinstance(f.field_type, StructType):
-                _walk(f.field_type.fields, cur)
-
-    _walk(schema.fields, ())
+    for f in schema.fields:
+        cur = (f.name.lower(),)
+        paths.add(cur)
+        _collect_type_paths(f.field_type, cur, paths)
     return paths
 
 
@@ -180,17 +198,29 @@ def _norm_col_path(path: t.Union[str, t.Tuple[str, ...]]) -> t.Tuple[str, ...]:
 
 def _find_schema_field_by_path(schema: Schema, path: t.Union[str, t.Tuple[str, ...]]) -> t.Optional[NestedField]:
     parts = (path,) if isinstance(path, str) else tuple(path)
-    fields: t.Sequence[NestedField] = schema.fields
-    matched: t.Optional[NestedField] = None
-    for idx, seg in enumerate(parts):
+    if not parts:
+        return None
+    matched = next((f for f in schema.fields if f.name.lower() == parts[0].lower()), None)
+    if matched is None:
+        return None
+    for seg in parts[1:]:
         seg_l = seg.lower()
-        matched = next((f for f in fields if f.name.lower() == seg_l), None)
+        ft = matched.field_type
+        if isinstance(ft, StructType):
+            matched = next((f for f in ft.fields if f.name.lower() == seg_l), None)
+        elif isinstance(ft, ListType):
+            matched = ft.element_field if seg_l == "element" else None
+        elif isinstance(ft, MapType):
+            if seg_l == "key":
+                matched = ft.key_field
+            elif seg_l == "value":
+                matched = ft.value_field
+            else:
+                return None
+        else:
+            return None
         if matched is None:
             return None
-        if idx < len(parts) - 1:
-            if not isinstance(matched.field_type, StructType):
-                return None
-            fields = matched.field_type.fields
     return matched
 
 
@@ -227,13 +257,6 @@ def _filter_conditional_alter_actions(
     filtered: t.List[t.Any] = []
     skipped_add_path: t.Optional[t.Tuple[str, ...]] = None
 
-    def _add_struct_paths(st: StructType, prefix: t.Tuple[str, ...]) -> None:
-        for sf in st.fields:
-            sp = (*prefix, sf.name.lower())
-            known_paths.add(sp)
-            if isinstance(sf.field_type, StructType):
-                _add_struct_paths(sf.field_type, sp)
-
     for action in actions:
         if isinstance(action, AddColumnAction):
             np = _norm_col_path(action.path)
@@ -242,8 +265,8 @@ def _filter_conditional_alter_actions(
                 continue
             skipped_add_path = None
             known_paths.add(np)
-            if isinstance(action.field_type, StructType):
-                _add_struct_paths(action.field_type, np)
+            if action.field_type is not None:
+                _collect_type_paths(action.field_type, np, known_paths)
             filtered.append(action)
         elif isinstance(action, MoveColumnAction):
             if (
@@ -409,9 +432,11 @@ class DDLExecutor:
         except Exception as drop_err:
             logger.warning(f"Failed to clean up {label} '{table_name}': {drop_err}")
 
-    def execute_create_database(self, query: str) -> None:
+    def execute_create_database(
+        self, query: str, tokens: t.Optional[t.List[t.Any]] = None
+    ) -> None:
         create_meta = IcebergSQLParser.parse_create_database(
-            query, self.dialect, lowercase=self._lowercase_identifiers
+            query, self.dialect, lowercase=self._lowercase_identifiers, tokens=tokens
         )
         namespace = self._query.strip_catalog_prefix(create_meta.namespace, is_namespace=True)
         if create_meta.if_not_exists:
@@ -1244,8 +1269,12 @@ class DDLExecutor:
         elif not cascade:
             self._query.clear_caches()
 
-    def execute_alter(self, query: str) -> None:
-        alter_meta = IcebergSQLParser.parse_alter_table(query, dialect=self.dialect, lowercase=self._lowercase_identifiers)
+    def execute_alter(
+        self, query: str, tokens: t.Optional[t.List[t.Any]] = None
+    ) -> None:
+        alter_meta = IcebergSQLParser.parse_alter_table(
+            query, dialect=self.dialect, lowercase=self._lowercase_identifiers, tokens=tokens
+        )
         alter_meta.target_table = self.qualify_identifier(alter_meta.target_table)
         has_table_updates = bool(
             alter_meta.schema_actions

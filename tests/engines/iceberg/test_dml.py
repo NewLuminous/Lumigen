@@ -2294,6 +2294,104 @@ class TestIcebergDML(IcebergTestCase):
         finally:
             self.cursor._query._duckdb_conn = real_conn
 
+    def test_full_cow_update_preserves_bigint_and_decimal_precision_on_unmatched_rows(self):
+        with self.subTest("bigint_unmatched_row"):
+            self.cursor.execute("CREATE TABLE db.big_cow (id INT, big BIGINT, tags ARRAY<INT>)")
+            self.cursor.execute("INSERT INTO db.big_cow VALUES (1, 9007199254740993, [1]), (2, 10, [2])")
+            self.cursor.execute("UPDATE db.big_cow SET big = CAST(20 AS DOUBLE) WHERE len(tags) = 1 AND id = 2")
+            self.cursor.execute("SELECT id, big FROM db.big_cow ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, 9007199254740993), (2, 20)])
+
+        with self.subTest("decimal38_unmatched_row"):
+            self.cursor.execute("CREATE TABLE db.dec_cow (id INT, d DECIMAL(38, 0), tags ARRAY<INT>)")
+            self.cursor.execute(
+                "INSERT INTO db.dec_cow VALUES (1, 12345678901234567890123456789012345678, [1]), (2, 10, [2])"
+            )
+            self.cursor.execute("UPDATE db.dec_cow SET d = CAST(20 AS DOUBLE) WHERE len(tags) = 1 AND id = 2")
+            self.cursor.execute("SELECT id, d FROM db.dec_cow ORDER BY id")
+            self.assertEqual(
+                self.cursor.fetchall(),
+                [(1, Decimal("12345678901234567890123456789012345678")), (2, Decimal("20"))],
+            )
+
+    def test_dml_with_cte_matching_unqualified_target_table_name(self):
+        self.cursor.execute("USE db")
+
+        with self.subTest("full_cow_update_same_schema_no_data_loss"):
+            self.cursor.execute("CREATE TABLE db.t_cte_cow (id INT, v INT, tags ARRAY<INT>)")
+            self.cursor.execute("INSERT INTO db.t_cte_cow VALUES (1, 10, [1]), (2, 20, [2]), (3, 30, [3])")
+            self.cursor.execute(
+                "WITH t_cte_cow AS (SELECT 2 AS id, 20 AS v, [2] AS tags) "
+                "UPDATE t_cte_cow SET v = 99 WHERE id IN (SELECT id FROM t_cte_cow)"
+            )
+            self.cursor.execute("SELECT id, v FROM db.t_cte_cow ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, 10), (2, 99), (3, 30)])
+
+        with self.subTest("keyed_update_different_cte_schema"):
+            self.cursor.execute("CREATE TABLE db.t_cte_upd (id INT, v INT)")
+            self.cursor.execute("INSERT INTO db.t_cte_upd VALUES (1, 10), (2, 20)")
+            self.cursor.execute(
+                "WITH t_cte_upd AS (SELECT 2 AS id) "
+                "UPDATE t_cte_upd SET v = 99 WHERE id IN (SELECT id FROM t_cte_upd)"
+            )
+            self.cursor.execute("SELECT id, v FROM db.t_cte_upd ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, 10), (2, 99)])
+
+        with self.subTest("aliased_update_different_cte_schema"):
+            self.cursor.execute("CREATE TABLE db.t_cte_alias (id INT, v INT)")
+            self.cursor.execute("INSERT INTO db.t_cte_alias VALUES (1, 10), (2, 20)")
+            self.cursor.execute(
+                "WITH t_cte_alias AS (SELECT 2 AS id) "
+                "UPDATE t_cte_alias AS tgt SET v = 99 WHERE tgt.id IN (SELECT id FROM t_cte_alias)"
+            )
+            self.cursor.execute("SELECT id, v FROM db.t_cte_alias ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, 10), (2, 99)])
+
+        with self.subTest("delete_different_cte_schema"):
+            self.cursor.execute("CREATE TABLE db.t_cte_del (id INT, v INT)")
+            self.cursor.execute("INSERT INTO db.t_cte_del VALUES (1, 10), (2, 20), (3, 30)")
+            self.cursor.execute(
+                "WITH t_cte_del AS (SELECT 2 AS id) "
+                "DELETE FROM t_cte_del WHERE id IN (SELECT id FROM t_cte_del)"
+            )
+            self.cursor.execute("SELECT id, v FROM db.t_cte_del ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, 10), (3, 30)])
+
+        with self.subTest("insert_replace_where_different_cte_schema"):
+            self.cursor.execute("CREATE TABLE db.t_cte_rw (id INT, v INT, tags ARRAY<INT>)")
+            self.cursor.execute("INSERT INTO db.t_cte_rw VALUES (1, 10, [1]), (2, 20, [2])")
+            self.cursor.execute(
+                "WITH t_cte_rw AS (SELECT 2 AS id) "
+                "INSERT INTO t_cte_rw REPLACE WHERE id IN (SELECT id FROM t_cte_rw) VALUES (2, 99, [2])"
+            )
+            self.cursor.execute("SELECT id, v FROM db.t_cte_rw ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, 10), (2, 99)])
+
+    def test_compact_rid_bitset_geometric_growth_and_exact_size(self):
+        from engines.iceberg.dml import _CompactRidBitset
+
+        bs = _CompactRidBitset(0)
+        bs.mark_all([0])
+        self.assertEqual(bs._size, 1)
+        self.assertEqual(len(bs._bits), 1)
+
+        bs.mark_all([15])
+        self.assertEqual(bs._size, 16)
+        self.assertEqual(len(bs._bits), 2)
+
+        # Next needed_bytes=3 grows geometrically to 4 bytes while keeping logical _size exact
+        bs.mark_all([17])
+        self.assertEqual(bs._size, 18)
+        self.assertEqual(len(bs._bits), 4)
+
+        bs.mark_all([100])
+        self.assertEqual(bs._size, 101)
+        self.assertGreaterEqual(len(bs._bits), 13)
+
+        rids = [rid for batch in bs.iter_set_batches(16) for rid in batch.column("rid").to_pylist()]
+        self.assertEqual(rids, [0, 15, 17, 100])
+        self.assertFalse(bs.check_and_mark([17]))
+
 
 if __name__ == "__main__":
     unittest.main()

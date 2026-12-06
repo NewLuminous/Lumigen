@@ -764,11 +764,18 @@ class IcebergSQLParser:
         return tuple(tk.text for tk in ident_tokens)
 
     @staticmethod
-    def parse_create_database(query: str, dialect: DialectType, lowercase: bool = False) -> CreateDatabaseMetadata:
+    def parse_create_database(
+        query: str,
+        dialect: DialectType,
+        lowercase: bool = False,
+        tokens: t.Optional[t.List[t.Any]] = None,
+    ) -> CreateDatabaseMetadata:
         properties: t.Dict[str, str] = {}
 
         # Extract database properties (token-aware so string literals like COMMENT 'see DBPROPERTIES (a=1)' stay untouched)
-        tokens = tokenize(query, dialect=dialect)
+        if tokens is None:
+            tokens = tokenize(query, dialect=dialect)
+        removed_span: t.Optional[t.Tuple[int, int]] = None
         for i, tok in enumerate(tokens):
             if (
                 i > 1
@@ -795,19 +802,25 @@ class IcebergSQLParser:
                                     key = IcebergSQLParser.extract_property_str(prop.this)
                                     value = IcebergSQLParser.extract_property_str(prop.args["value"])
                                     properties[key] = value
-                    span_start = (
-                        tokens[i - 1].start
-                        if i > 0 and tokens[i - 1].token_type != TokenType.STRING and tokens[i - 1].text.upper() == "WITH"
-                        else tok.start
+                    has_with_kw = (
+                        i > 0
+                        and tokens[i - 1].token_type != TokenType.STRING
+                        and tokens[i - 1].text.upper() == "WITH"
                     )
+                    span_tok_idx = i - 1 if has_with_kw else i
+                    span_start = tokens[span_tok_idx].start
+                    removed_span = (span_tok_idx, rparen_idx)
                     query = f"{query[:span_start]} {query[rparen_tok.end + 1:]}"
                     break
 
         create_exp = parse_one(query, dialect=dialect)
 
         if isinstance(create_exp, exp.Command) and str(create_exp.expression).strip().upper().startswith(("DATABASE", "SCHEMA")):
-            expr_str = str(create_exp.expression).strip()
-            tokens = tokenize(expr_str, dialect=dialect)
+            tokens = [
+                tk
+                for k_idx, tk in enumerate(tokens[1:], start=1)
+                if removed_span is None or not (removed_span[0] <= k_idx <= removed_span[1])
+            ]
             idx = 1 if tokens and tokens[0].text.upper() in ("DATABASE", "SCHEMA") else 0
             if_not_exists = False
             if (
@@ -1041,16 +1054,15 @@ class IcebergSQLParser:
         return groups
 
     @staticmethod
-    def _find_top_level_keyword(
+    def _find_trailing_after_keyword(
         tokens: t.Sequence[t.Any],
         start: int,
         end: int,
-        keyword: str,
         *,
         min_match_idx: int = 0,
-    ) -> t.Optional[int]:
-        tp, ta = 0, 0
-        match_idx: t.Optional[int] = None
+    ) -> t.Tuple[t.Optional[int], t.List[t.Any]]:
+        tp, ta, tb = 0, 0, 0
+        candidates: t.List[int] = []
         for k in range(start, end):
             tk = tokens[k]
             if tk.token_type == TokenType.L_PAREN:
@@ -1061,15 +1073,25 @@ class IcebergSQLParser:
                 ta += 1
             elif tk.token_type == TokenType.GT:
                 ta = max(0, ta - 1)
+            elif tk.token_type == TokenType.L_BRACKET:
+                tb += 1
+            elif tk.token_type == TokenType.R_BRACKET:
+                tb = max(0, tb - 1)
             elif (
                 tp == 0
                 and ta == 0
+                and tb == 0
                 and tk.token_type not in (TokenType.STRING, TokenType.IDENTIFIER)
-                and tk.text.upper() == keyword
+                and tk.text.upper() == "AFTER"
                 and k >= min_match_idx
+                and (k == 0 or tokens[k - 1].token_type != TokenType.DOT)
             ):
-                match_idx = k
-        return match_idx
+                candidates.append(k)
+        for cand_idx in reversed(candidates):
+            after_idents, after_end = IcebergSQLParser._read_dotted_col_tokens(tokens, cand_idx + 1)
+            if after_idents and after_end == end:
+                return cand_idx, after_idents
+        return None, []
 
     @staticmethod
     def _apply_text_spans(
@@ -1178,13 +1200,11 @@ class IcebergSQLParser:
             return
         if len(col_idents) > 1:
             spans.append((col_idents[0].start, col_idents[-1].end + 1, register_placeholder(col_idents)))
-        after_idx = IcebergSQLParser._find_top_level_keyword(
-            item_toks, after_col, len(item_toks), "AFTER", min_match_idx=after_col + 1
+        after_idx, after_idents = IcebergSQLParser._find_trailing_after_keyword(
+            item_toks, after_col, len(item_toks), min_match_idx=after_col + 1
         )
-        if after_idx is not None:
-            after_idents, after_end = IcebergSQLParser._read_dotted_col_tokens(item_toks, after_idx + 1)
-            if after_idents and after_end == len(item_toks) and len(after_idents) > 1:
-                spans.append((after_idents[0].start, after_idents[-1].end + 1, register_placeholder(after_idents)))
+        if after_idx is not None and len(after_idents) > 1:
+            spans.append((after_idents[0].start, after_idents[-1].end + 1, register_placeholder(after_idents)))
 
     @staticmethod
     def _rewrite_alter_add_clauses(
@@ -1252,21 +1272,18 @@ class IcebergSQLParser:
         clause_move: t.Optional[MoveColumnAction] = None
         pos_start: t.Optional[int] = None
         if len(c_tokens) > after_col_rel:
-            after_tok_rel = IcebergSQLParser._find_top_level_keyword(
+            after_tok_rel, after_idents = IcebergSQLParser._find_trailing_after_keyword(
                 c_tokens,
                 after_col_rel,
                 len(c_tokens),
-                "AFTER",
                 min_match_idx=(after_col_rel + 1 if op_kw == "CHANGE" else after_col_rel),
             )
             if after_tok_rel is not None:
-                after_idents, after_end = IcebergSQLParser._read_dotted_col_tokens(c_tokens, after_tok_rel + 1)
-                if after_idents and after_end == len(c_tokens):
-                    clause_move = MoveColumnAction(
-                        path=IcebergSQLParser._tokens_to_col_path(col_ident_tokens),
-                        after_path=IcebergSQLParser._tokens_to_col_path(after_idents),
-                    )
-                    pos_start = c_tokens[after_tok_rel].start
+                clause_move = MoveColumnAction(
+                    path=IcebergSQLParser._tokens_to_col_path(col_ident_tokens),
+                    after_path=IcebergSQLParser._tokens_to_col_path(after_idents),
+                )
+                pos_start = c_tokens[after_tok_rel].start
             else:
                 last_tok = c_tokens[-1]
                 prev_tok = c_tokens[-2] if len(c_tokens) - 2 >= after_col_rel else None
@@ -1423,9 +1440,15 @@ class IcebergSQLParser:
                 raise ValueError(f"Unsupported column position: {pos_kind}")
 
     @staticmethod
-    def parse_alter_table(query: str, dialect: DialectType, lowercase: bool = False) -> AlterTableMetadata:
+    def parse_alter_table(
+        query: str,
+        dialect: DialectType,
+        lowercase: bool = False,
+        tokens: t.Optional[t.List[t.Any]] = None,
+    ) -> AlterTableMetadata:
         orig_query = query
-        tokens = tokenize(query, dialect=dialect)
+        if tokens is None:
+            tokens = tokenize(query, dialect=dialect)
 
         if not (
             len(tokens) >= 3

@@ -742,6 +742,56 @@ class TestIcebergSQLParser(unittest.TestCase):
                 db_arg.set("quoted", False)
                 self.assertEqual(db_arg.name or db_arg.sql(), expected_ns)
 
+    def test_parse_alter_table_after_column_named_after(self):
+        with self.subTest("standalone_move"):
+            meta = IcebergSQLParser.parse_alter_table(
+                "ALTER TABLE db.t ALTER COLUMN x AFTER after",
+                dialect=Iceberg,
+            )
+            self.assertEqual(
+                meta.schema_actions,
+                [MoveColumnAction(path="x", after_path="after")],
+            )
+
+        with self.subTest("comment_with_after"):
+            meta = IcebergSQLParser.parse_alter_table(
+                "ALTER TABLE db.t ALTER COLUMN x COMMENT 'moved' AFTER after",
+                dialect=Iceberg,
+            )
+            self.assertEqual(
+                meta.schema_actions,
+                [
+                    UpdateColumnAction(path="x", doc="moved"),
+                    MoveColumnAction(path="x", after_path="after"),
+                ],
+            )
+
+        with self.subTest("type_with_after"):
+            meta = IcebergSQLParser.parse_alter_table(
+                "ALTER TABLE db.t ALTER COLUMN x TYPE BIGINT AFTER after",
+                dialect=Iceberg,
+            )
+            self.assertEqual(
+                meta.schema_actions,
+                [
+                    UpdateColumnAction(path="x", field_type=LongType()),
+                    MoveColumnAction(path="x", after_path="after"),
+                ],
+            )
+
+        with self.subTest("nested_struct_field_named_after"):
+            meta = IcebergSQLParser.parse_alter_table(
+                "ALTER TABLE db.t ALTER COLUMN s.sub.b COMMENT 'doc' AFTER s.sub.after",
+                dialect=Iceberg,
+            )
+            self.assertEqual(
+                meta.schema_actions,
+                [
+                    UpdateColumnAction(path=("s", "sub", "b"), doc="doc"),
+                    MoveColumnAction(path=("s", "sub", "b"), after_path=("s", "sub", "after")),
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

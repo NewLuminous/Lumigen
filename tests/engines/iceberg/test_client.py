@@ -1713,6 +1713,67 @@ class TestIcebergClientAndConnection(IcebergTestCase):
         self.cursor.execute("SELECT id FROM db.fast_ine")
         self.assertEqual(self.cursor.fetchall(), [(42,)])
 
+    def test_alter_table_conditional_and_change_column_inside_list_and_map_structs(self):
+        with self.subTest("drop_if_exists_inside_list_and_map"):
+            self.cursor.execute(
+                "CREATE TABLE db.alter_nested_cond ("
+                "id INT, arr ARRAY<STRUCT<a: INT, b: STRING>>, m MAP<STRING, STRUCT<a: INT, b: STRING>>)"
+            )
+            self.cursor.execute("ALTER TABLE db.alter_nested_cond DROP COLUMN IF EXISTS arr.element.b")
+            self.cursor.execute("ALTER TABLE db.alter_nested_cond DROP COLUMN IF EXISTS m.value.b")
+            schema = self.catalog.load_table("db.alter_nested_cond").schema()
+            arr_fields = [f.name for f in schema.find_field("arr").field_type.element_type.fields]
+            map_val_fields = [f.name for f in schema.find_field("m").field_type.value_type.fields]
+            self.assertEqual(arr_fields, ["a"])
+            self.assertEqual(map_val_fields, ["a"])
+
+        with self.subTest("add_if_not_exists_existing_inside_list_and_map"):
+            self.cursor.execute(
+                "CREATE TABLE db.alter_nested_ine ("
+                "id INT, arr ARRAY<STRUCT<a: INT, b: STRING>>, m MAP<STRING, STRUCT<a: INT, b: STRING>>)"
+            )
+            self.cursor.execute("ALTER TABLE db.alter_nested_ine ADD COLUMN IF NOT EXISTS arr.element.b STRING")
+            self.cursor.execute("ALTER TABLE db.alter_nested_ine ADD COLUMN IF NOT EXISTS m.value.b STRING")
+            schema = self.catalog.load_table("db.alter_nested_ine").schema()
+            arr_fields = [f.name for f in schema.find_field("arr").field_type.element_type.fields]
+            map_val_fields = [f.name for f in schema.find_field("m").field_type.value_type.fields]
+            self.assertEqual(arr_fields, ["a", "b"])
+            self.assertEqual(map_val_fields, ["a", "b"])
+
+        with self.subTest("add_list_then_drop_if_exists_element_in_same_statement"):
+            self.cursor.execute("CREATE TABLE db.alter_nested_same (id INT)")
+            self.cursor.execute(
+                "ALTER TABLE db.alter_nested_same "
+                "ADD COLUMN IF NOT EXISTS arr ARRAY<STRUCT<x: INT, y: STRING>>, "
+                "DROP COLUMN IF EXISTS arr.element.y"
+            )
+            schema = self.catalog.load_table("db.alter_nested_same").schema()
+            arr_fields = [f.name for f in schema.find_field("arr").field_type.element_type.fields]
+            self.assertEqual(arr_fields, ["x"])
+
+        with self.subTest("change_column_doc_on_struct_inside_list"):
+            self.cursor.execute(
+                "CREATE TABLE db.alter_nested_doc (id INT, arr ARRAY<STRUCT<sub: STRUCT<x: INT>>>)"
+            )
+            self.cursor.execute(
+                "ALTER TABLE db.alter_nested_doc CHANGE COLUMN arr.element.sub sub STRUCT<x: INT> COMMENT 'updated doc'"
+            )
+            schema = self.catalog.load_table("db.alter_nested_doc").schema()
+            sub_field = next(
+                f for f in schema.find_field("arr").field_type.element_type.fields if f.name == "sub"
+            )
+            self.assertEqual(sub_field.doc, "updated doc")
+
+    def test_cursor_ddl_reuses_pretokenized_tokens_without_parser_retokenize(self):
+        self.cursor.execute("CREATE TABLE db.tok_tbl (id INT)")
+        with patch("engines.iceberg.parser.tokenize", side_effect=AssertionError("unexpected retokenize")):
+            self.cursor._execute_single("CREATE DATABASE db_tok_reuse WITH PROPERTIES ('owner' = 'qa')")
+            self.cursor._execute_single("ALTER TABLE db.tok_tbl ADD COLUMN v INT")
+
+        self.assertEqual(self.catalog.load_namespace_properties("db_tok_reuse")["owner"], "qa")
+        col_names = [f.name for f in self.catalog.load_table("db.tok_tbl").schema().fields]
+        self.assertEqual(col_names, ["id", "v"])
+
 
 if __name__ == "__main__":
     unittest.main()
