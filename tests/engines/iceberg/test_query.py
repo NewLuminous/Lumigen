@@ -2082,6 +2082,132 @@ class TestDuckDBQueryEngine(IcebergTestCase):
         )
         self.assertEqual(self.cursor.fetchall(), [(3,)])
 
+    def test_nan_rewrite_guards_list_reduce_accumulator_and_return_value(self):
+        self.cursor.execute("CREATE TABLE db.nan_red (id INT, arr ARRAY<DOUBLE>)")
+        self.cursor.execute(
+            "INSERT INTO db.nan_red VALUES "
+            "(1, ARRAY(1.0, 2.0)), "
+            "(2, ARRAY(CAST('NaN' AS DOUBLE), 0.5)), "
+            "(3, ARRAY(5.0))"
+        )
+
+        with self.subTest("two_arg_accumulator_cmp"):
+            self.cursor.execute(
+                "SELECT id, LIST_REDUCE(arr, (acc, x) -> CASE WHEN acc > 1.5 THEN acc ELSE x END) "
+                "FROM db.nan_red ORDER BY id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1, 2.0), (2, 0.5), (3, 5.0)])
+
+        with self.subTest("three_arg_float_init_accumulator_cmp"):
+            self.cursor.execute(
+                "SELECT id, LIST_REDUCE(arr, (acc, x) -> CASE WHEN acc > 1.5 THEN acc ELSE x END, 0.0) "
+                "FROM db.nan_red ORDER BY id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1, 2.0), (2, 0.5), (3, 5.0)])
+
+        with self.subTest("list_reduce_return_value_cmp"):
+            self.cursor.execute(
+                "SELECT id FROM db.nan_red WHERE LIST_REDUCE(arr, (acc, x) -> acc + x) > 3.5 ORDER BY id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(3,)])
+
+        with self.subTest("spark_reduce_return_value_cmp"):
+            self.cursor.execute(
+                "SELECT id FROM db.nan_red WHERE REDUCE(arr, 0.0, (acc, x) -> acc + x) > 3.5 ORDER BY id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(3,)])
+
+    def test_nan_rewrite_guards_transformed_array_elements(self):
+        self.cursor.execute("CREATE TABLE db.nan_xform (id INT, arr ARRAY<DOUBLE>)")
+        self.cursor.execute(
+            "INSERT INTO db.nan_xform VALUES "
+            "(1, ARRAY(1.0)), "
+            "(2, ARRAY(CAST('NaN' AS DOUBLE), 0.5)), "
+            "(3, ARRAY(5.0))"
+        )
+
+        with self.subTest("unnest_list_transform"):
+            self.cursor.execute(
+                "SELECT id FROM db.nan_xform, UNNEST(LIST_TRANSFORM(arr, x -> x + 1.0)) AS u(v) "
+                "WHERE v > 2.5 ORDER BY id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(3,)])
+
+        with self.subTest("array_max_list_transform"):
+            self.cursor.execute(
+                "SELECT id FROM db.nan_xform WHERE ARRAY_MAX(LIST_TRANSFORM(arr, x -> x + 0.0)) > 1.5 ORDER BY id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(3,)])
+
+        with self.subTest("array_max_transform"):
+            self.cursor.execute(
+                "SELECT id FROM db.nan_xform WHERE ARRAY_MAX(TRANSFORM(arr, x -> x + 0.0)) > 1.5 ORDER BY id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(3,)])
+
+    def test_nan_rewrite_guards_list_append_prepend_and_flatten(self):
+        self.cursor.execute("CREATE TABLE db.nan_lops (id INT, arr ARRAY<DOUBLE>)")
+        self.cursor.execute(
+            "INSERT INTO db.nan_lops VALUES "
+            "(1, ARRAY(1.0, 2.0)), "
+            "(2, ARRAY(CAST('NaN' AS DOUBLE), 0.5)), "
+            "(3, ARRAY(5.0))"
+        )
+        cases = (
+            ("list_append", "SELECT id FROM db.nan_lops WHERE ARRAY_MAX(LIST_APPEND(arr, 0.5)) > 3.0 ORDER BY id"),
+            ("array_append", "SELECT id FROM db.nan_lops WHERE ARRAY_MAX(ARRAY_APPEND(arr, 0.5)) > 3.0 ORDER BY id"),
+            ("list_prepend", "SELECT id FROM db.nan_lops WHERE ARRAY_MAX(LIST_PREPEND(0.5, arr)) > 3.0 ORDER BY id"),
+            ("flatten", "SELECT id FROM db.nan_lops WHERE ARRAY_MAX(FLATTEN(ARRAY(arr))) > 3.0 ORDER BY id"),
+        )
+        for name, sql in cases:
+            with self.subTest(name):
+                self.cursor.execute(sql)
+                self.assertEqual(self.cursor.fetchall(), [(3,)])
+
+    def test_nan_rewrite_preserves_subpaths_for_unaliased_complex_cte_columns(self):
+        self.cursor.execute("CREATE TABLE db.nan_cte_sub (id INT, f DOUBLE)")
+        self.cursor.execute(
+            "INSERT INTO db.nan_cte_sub VALUES (1, 1.0), (2, CAST('NaN' AS DOUBLE)), (3, 5.0)"
+        )
+
+        with self.subTest("cte_col_list_struct"):
+            self.cursor.execute(
+                "WITH c(x) AS (SELECT struct_pack(a := f) FROM db.nan_cte_sub) "
+                "SELECT x.a FROM c WHERE x.a > 2.0"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(5.0,)])
+
+        with self.subTest("cte_col_list_array"):
+            self.cursor.execute(
+                "WITH c(a) AS (SELECT ARRAY(f, 0.5) FROM db.nan_cte_sub) "
+                "SELECT a[0] FROM c WHERE a[0] > 2.0"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(5.0,)])
+
+    def test_nan_rewrite_unpivot_for_column_reusing_float_name(self):
+        self.cursor.execute("CREATE TABLE db.nan_unpiv_reuse (id INT, f DOUBLE)")
+        self.cursor.execute(
+            "INSERT INTO db.nan_unpiv_reuse VALUES (1, 1.0), (2, CAST('NaN' AS DOUBLE)), (3, 5.0)"
+        )
+        self.cursor.execute(
+            "SELECT id, f FROM db.nan_unpiv_reuse UNPIVOT (val FOR f IN (f)) WHERE f > 'a' ORDER BY id"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(1, "f"), (2, "f"), (3, "f")])
+
+    def test_ryow_single_uncommitted_source_skips_concat_and_noop_cast(self):
+        self.cursor.execute("CREATE TABLE db.ryow_s22 (id INT, note STRING)")
+        self.cursor.begin()
+        try:
+            self.cursor.execute("INSERT INTO db.ryow_s22 VALUES (1, 'a'), (2, 'b')")
+            with patch("engines.iceberg.query.pa.concat_tables", wraps=pa.concat_tables) as spy_concat:
+                self.cursor.execute("SELECT id, note FROM db.ryow_s22 ORDER BY id")
+                self.assertEqual(self.cursor.fetchall(), [(1, "a"), (2, "b")])
+                self.assertEqual(spy_concat.call_count, 0)
+            self.cursor.commit()
+        except Exception:
+            self.cursor.rollback()
+            raise
+
 
 if __name__ == "__main__":
     unittest.main()

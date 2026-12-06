@@ -1665,6 +1665,54 @@ class TestIcebergClientAndConnection(IcebergTestCase):
         finally:
             cur.close()
 
+    def test_show_tables_double_quoted_namespace(self):
+        self.cursor.execute("CREATE TABLE db.t_db (id INT)")
+        self.catalog.create_namespace("db2")
+        self.cursor.execute("CREATE TABLE db2.t_db2 (id INT)")
+        self.catalog.create_namespace(("ns1", "ns2"))
+        self.cursor.execute("CREATE TABLE ns1.ns2.t_nested (id INT)")
+
+        with self.subTest("single_level"):
+            self.cursor.execute('SHOW TABLES IN "db2"')
+            self.assertEqual(self.cursor.fetchall(), [("t_db2", "db2", "TABLE")])
+
+        with self.subTest("nested_multi_level"):
+            self.cursor.execute('SHOW TABLES FROM "ns1"."ns2"')
+            self.assertEqual(self.cursor.fetchall(), [("t_nested", "ns1.ns2", "TABLE")])
+
+    def test_drop_database_cascade_clears_caches_once_without_per_table_evictions(self):
+        self.cursor.execute("CREATE DATABASE db_s20")
+        self.cursor.execute("CREATE TABLE db_s20.t1 (id INT)")
+        self.cursor.execute("CREATE TABLE db_s20.t2 (id INT)")
+        self.cursor.execute("CREATE TABLE db_s20.t3 (id INT)")
+
+        with (
+            patch.object(self.cursor._query, "evict_table_cache", wraps=self.cursor._query.evict_table_cache) as spy_evict_tbl,
+            patch.object(self.cursor._query, "evict_view_cache", wraps=self.cursor._query.evict_view_cache) as spy_evict_view,
+            patch.object(self.cursor._query, "clear_caches", wraps=self.cursor._query.clear_caches) as spy_clear,
+        ):
+            self.cursor.execute("DROP DATABASE db_s20 CASCADE")
+
+        self.assertEqual(spy_evict_tbl.call_count, 0)
+        self.assertEqual(spy_evict_view.call_count, 0)
+        # Expect 1 clear at start of _execute_single + 1 single clear in _drop_namespace_cascade
+        self.assertEqual(spy_clear.call_count, 2)
+        self.assertFalse(self.catalog.namespace_exists("db_s20"))
+
+    def test_create_table_if_not_exists_non_ctas_lowercase_skips_upfront_table_exists(self):
+        with patch.object(self.catalog, "table_exists", wraps=self.catalog.table_exists) as spy_exists:
+            self.cursor.execute("CREATE TABLE IF NOT EXISTS db.fast_ine (id INT)")
+            self.cursor.execute("CREATE TABLE IF NOT EXISTS db.fast_ine (id INT)")
+            self.assertEqual(spy_exists.call_count, 0)
+
+            self.cursor.execute("INSERT INTO db.fast_ine VALUES (42)")
+            # CTAS IF NOT EXISTS still checks table_exists upfront to avoid executing SELECT
+            self.cursor.execute("CREATE TABLE IF NOT EXISTS db.fast_ine AS SELECT 999 AS id")
+            self.assertEqual(spy_exists.call_count, 1)
+
+        self.cursor.execute("SELECT id FROM db.fast_ine")
+        self.assertEqual(self.cursor.fetchall(), [(42,)])
+
 
 if __name__ == "__main__":
     unittest.main()

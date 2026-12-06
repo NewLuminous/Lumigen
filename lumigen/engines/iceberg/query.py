@@ -1227,9 +1227,12 @@ class DuckDBQueryEngine:
         # Always read Iceberg batches on the caller thread so DuckDB never drives PyIceberg's
         # RecordBatchReader on PyArrow's global IO thread pool (which deadlocks under concurrency).
         if not materialize and base_reader is None and not has_spilled_buf:
-            pa_sources = [t.cast(pa.Table, src) for src in uncommitted_sources]
+            pa_sources = [
+                tbl if tbl.schema == arrow_schema else tbl.cast(arrow_schema)
+                for tbl in (t.cast(pa.Table, src) for src in uncommitted_sources)
+            ]
             combined_tbl = (
-                pa.concat_tables([tbl.cast(arrow_schema) for tbl in pa_sources])
+                (pa_sources[0] if len(pa_sources) == 1 else pa.concat_tables(pa_sources))
                 if pa_sources
                 else empty_arrow_table(arrow_schema)
             )
@@ -1241,9 +1244,11 @@ class DuckDBQueryEngine:
             tables_to_concat = []
             if base_reader is not None:
                 tables_to_concat.append(base_reader)
-            tables_to_concat.extend(t.cast(pa.Table, src).cast(target_schema) for src in uncommitted_sources)
+            for src in uncommitted_sources:
+                pa_src = t.cast(pa.Table, src)
+                tables_to_concat.append(pa_src if pa_src.schema == target_schema else pa_src.cast(target_schema))
             combined = (
-                pa.concat_tables(tables_to_concat)
+                (tables_to_concat[0] if len(tables_to_concat) == 1 else pa.concat_tables(tables_to_concat))
                 if tables_to_concat
                 else empty_arrow_table(target_schema)
             )

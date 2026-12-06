@@ -396,13 +396,13 @@ def _placeholder_array(dtype: pa.DataType, length: int) -> pa.Array:
         return pa.repeat(scalar_val, length)
     if pa.types.is_list(dtype):
         return pa.ListArray.from_arrays(
-            pa.array([0] * (length + 1), type=pa.int32()),
+            pa.repeat(pa.scalar(0, type=pa.int32()), length + 1),
             _placeholder_array(dtype.value_type, 0),
             type=dtype,
         )
     if pa.types.is_large_list(dtype):
         return pa.LargeListArray.from_arrays(
-            pa.array([0] * (length + 1), type=pa.int64()),
+            pa.repeat(pa.scalar(0, type=pa.int64()), length + 1),
             _placeholder_array(dtype.value_type, 0),
             type=dtype,
         )
@@ -415,7 +415,7 @@ def _placeholder_array(dtype: pa.DataType, length: int) -> pa.Array:
         empty_keys = _strip_validity_bitmap(_placeholder_array(dtype.key_type, 0))
         empty_items = _placeholder_array(dtype.item_type, 0)
         entries = pa.StructArray.from_arrays([empty_keys, empty_items], fields=[dtype.key_field, dtype.item_field])
-        tmp_list = pa.ListArray.from_arrays(pa.array([0] * (length + 1), type=pa.int32()), entries)
+        tmp_list = pa.ListArray.from_arrays(pa.repeat(pa.scalar(0, type=pa.int32()), length + 1), entries)
         return pa.Array.from_buffers(
             dtype,
             length,
@@ -860,8 +860,10 @@ class SpillableArrowBuffer:
             return None
         if not self.spilled:
             return self._chunks[0] if len(self._chunks) == 1 else pa.concat_tables(self._chunks)
-        tables = list(self.iter_tables())
-        return tables[0] if len(tables) == 1 else pa.concat_tables(tables)
+        assert self._ipc_path is not None
+        with pa.ipc.open_file(self._ipc_path) as ipc_reader:
+            tbl = ipc_reader.read_all()
+        return tbl if tbl.num_rows > 0 else None
 
     def _iter_raw_batches(self) -> t.Iterator[pa.RecordBatch]:
         if self._closed:

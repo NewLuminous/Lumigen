@@ -2,6 +2,7 @@ import datetime
 import math
 import unittest
 from sqlglot import exp, parse_one
+from sqlglot.dialects.dialect import Dialects
 from pyiceberg.types import (
     BinaryType,
     DateType,
@@ -708,6 +709,38 @@ class TestIcebergSQLParser(unittest.TestCase):
             )
             self.assertIsNone(fields[0].initial_default)
             self.assertIsNone(fields[0].write_default)
+
+    def test_parse_create_database_with_properties(self):
+        with self.subTest("with_properties_only"):
+            meta = IcebergSQLParser.parse_create_database(
+                "CREATE DATABASE db_props WITH PROPERTIES ('owner' = 'alice', 'env' = 'prod')",
+                Iceberg,
+            )
+            self.assertEqual(meta.namespace, "db_props")
+            self.assertEqual(meta.properties, {"owner": "alice", "env": "prod"})
+
+        with self.subTest("comment_and_with_properties"):
+            meta = IcebergSQLParser.parse_create_database(
+                "CREATE SCHEMA IF NOT EXISTS db_props COMMENT 'desc' WITH PROPERTIES ('owner' = 'alice')",
+                Iceberg,
+            )
+            self.assertTrue(meta.if_not_exists)
+            self.assertEqual(meta.namespace, "db_props")
+            self.assertEqual(meta.properties, {"comment": "desc", "owner": "alice"})
+
+    def test_normalize_show_query_double_quoted_namespace(self):
+        cases = (
+            ('SHOW TABLES IN "ns1"."ns2"', "ns1.ns2"),
+            ('SHOW TABLES FROM "db2"', "db2"),
+        )
+        for sql, expected_ns in cases:
+            with self.subTest(sql=sql):
+                normalized = IcebergSQLParser.normalize_show_query(sql)
+                parsed = parse_one(normalized, dialect=Dialects.MYSQL)
+                db_arg = parsed.args.get("db")
+                self.assertIsNotNone(db_arg)
+                db_arg.set("quoted", False)
+                self.assertEqual(db_arg.name or db_arg.sql(), expected_ns)
 
 
 if __name__ == "__main__":

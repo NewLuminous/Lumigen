@@ -2188,6 +2188,112 @@ class TestIcebergDML(IcebergTestCase):
         finally:
             self.cursor._query._duckdb_conn = real_conn
 
+    def test_merge_fused_group_preserves_decimal_precision_without_case_widening(self):
+        with self.subTest("matched_update_untouched_else_column"):
+            self.cursor.execute("CREATE TABLE db.mf_dec_upd (id INT, x INT, d DECIMAL(38, 0))")
+            self.cursor.execute(
+                "INSERT INTO db.mf_dec_upd VALUES (1, 10, 10000000000000000001), (2, 20, 20000000000000000001)"
+            )
+            self.cursor.execute(
+                "MERGE INTO db.mf_dec_upd t "
+                "USING (VALUES (1, 1), (2, 2)) AS s(id, kind) ON t.id = s.id "
+                "WHEN MATCHED AND s.kind = 1 THEN UPDATE SET x = 99 "
+                "WHEN MATCHED AND s.kind = 2 THEN UPDATE SET d = 5e0"
+            )
+            self.cursor.execute("SELECT id, x, d FROM db.mf_dec_upd ORDER BY id")
+            self.assertEqual(
+                self.cursor.fetchall(),
+                [(1, 99, Decimal("10000000000000000001")), (2, 20, Decimal("5"))],
+            )
+
+        with self.subTest("not_matched_insert_branches"):
+            self.cursor.execute("CREATE TABLE db.mf_dec_ins (id INT, d DECIMAL(38, 0))")
+            self.cursor.execute(
+                "MERGE INTO db.mf_dec_ins t "
+                "USING (VALUES (1, 1), (2, 2)) AS s(id, kind) ON t.id = s.id "
+                "WHEN NOT MATCHED AND s.kind = 1 THEN INSERT (id, d) VALUES (s.id, CAST(10000000000000000001 AS DECIMAL(38, 0))) "
+                "WHEN NOT MATCHED AND s.kind = 2 THEN INSERT (id, d) VALUES (s.id, 5e0)"
+            )
+            self.cursor.execute("SELECT id, d FROM db.mf_dec_ins ORDER BY id")
+            self.assertEqual(
+                self.cursor.fetchall(),
+                [(1, Decimal("10000000000000000001")), (2, Decimal("5"))],
+            )
+
+    def test_merge_fused_group_with_cte_in_when_condition(self):
+        with self.subTest("matched_with_cte"):
+            self.cursor.execute("CREATE TABLE db.mf_cte_m (id INT PRIMARY KEY, v INT)")
+            self.cursor.execute("INSERT INTO db.mf_cte_m VALUES (1, 10), (2, 20), (3, 30)")
+            self.cursor.execute(
+                "WITH c AS (SELECT 2 AS id) "
+                "MERGE INTO db.mf_cte_m t "
+                "USING (VALUES (2, 222), (3, 333)) AS s(id, v) ON t.id = s.id "
+                "WHEN MATCHED AND t.id IN (SELECT id FROM c) THEN DELETE "
+                "WHEN MATCHED THEN UPDATE SET v = s.v"
+            )
+            self.cursor.execute("SELECT id, v FROM db.mf_cte_m ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, 10), (3, 333)])
+
+        with self.subTest("not_matched_by_source_with_cte"):
+            self.cursor.execute("CREATE TABLE db.mf_cte_nmbs (id INT PRIMARY KEY, v INT)")
+            self.cursor.execute("INSERT INTO db.mf_cte_nmbs VALUES (1, 10), (2, 20), (3, 30)")
+            self.cursor.execute(
+                "WITH c AS (SELECT 1 AS id) "
+                "MERGE INTO db.mf_cte_nmbs t "
+                "USING (VALUES (3, 333)) AS s(id, v) ON t.id = s.id "
+                "WHEN NOT MATCHED BY SOURCE AND t.id IN (SELECT id FROM c) THEN DELETE "
+                "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v = t.v + 1"
+            )
+            self.cursor.execute("SELECT id, v FROM db.mf_cte_nmbs ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(2, 21), (3, 30)])
+
+        with self.subTest("not_matched_insert_with_cte"):
+            self.cursor.execute("CREATE TABLE db.mf_cte_nm (id INT PRIMARY KEY, v INT)")
+            self.cursor.execute("INSERT INTO db.mf_cte_nm VALUES (3, 30)")
+            self.cursor.execute(
+                "WITH c AS (SELECT 4 AS id) "
+                "MERGE INTO db.mf_cte_nm t "
+                "USING (VALUES (4, 400), (5, 500)) AS s(id, v) ON t.id = s.id "
+                "WHEN NOT MATCHED AND s.id IN (SELECT id FROM c) THEN INSERT (id, v) VALUES (s.id, s.v + 1) "
+                "WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)"
+            )
+            self.cursor.execute("SELECT id, v FROM db.mf_cte_nm ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(3, 30), (4, 401), (5, 500)])
+
+    def test_merge_fused_delete_only_group_skips_limit_zero_probe(self):
+        self.cursor.execute("CREATE TABLE db.mf_del_only (id INT PRIMARY KEY, v INT)")
+        self.cursor.execute("INSERT INTO db.mf_del_only VALUES (1, 10), (2, 20), (3, 30)")
+        self.cursor.execute("CREATE TABLE db.mf_del_src (id INT, flag INT)")
+        self.cursor.execute("INSERT INTO db.mf_del_src VALUES (1, 1), (2, 2)")
+
+        real_conn = self.cursor._query._duckdb_conn
+        limit_zero_checks = []
+
+        class _ConnSpy:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, q, *args, **kwargs):
+                if "LIMIT 0" in q and "__merge_branch" in q:
+                    limit_zero_checks.append(q)
+                return self._inner.execute(q, *args, **kwargs)
+
+            def __getattr__(self, item):
+                return getattr(self._inner, item)
+
+        self.cursor._query._duckdb_conn = _ConnSpy(real_conn)
+        try:
+            self.cursor.execute(
+                "MERGE INTO db.mf_del_only t USING db.mf_del_src s ON t.id = s.id "
+                "WHEN MATCHED AND s.flag = 1 THEN DELETE "
+                "WHEN MATCHED AND s.flag = 2 THEN DELETE"
+            )
+            self.cursor.execute("SELECT id, v FROM db.mf_del_only ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(3, 30)])
+            self.assertEqual(limit_zero_checks, [])
+        finally:
+            self.cursor._query._duckdb_conn = real_conn
+
 
 if __name__ == "__main__":
     unittest.main()

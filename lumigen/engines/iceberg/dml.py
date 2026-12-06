@@ -229,6 +229,24 @@ class _ParsedMergeBranch:
     insert_exprs: t.Optional[t.Dict[str, exp.Expression]] = None
 
 
+def _has_lossy_fused_case_widening(
+    probed_schema: pa.Schema,
+    target_arrow_schema: pa.Schema,
+    target_columns: t.Sequence[str],
+) -> bool:
+    """Returns True when DuckDB widens an exact Decimal/64-bit integer CASE output to floating point."""
+    for col in target_columns:
+        if col not in probed_schema.names:
+            continue
+        target_t = target_arrow_schema.field(col).type
+        probed_t = probed_schema.field(col).type
+        if (
+            pa.types.is_decimal(target_t) or pa.types.is_int64(target_t) or pa.types.is_uint64(target_t)
+        ) and pa.types.is_floating(probed_t):
+            return True
+    return False
+
+
 class DMLExecutor:
     """Executes INSERT, CTAS, UPDATE, DELETE, and MERGE against PyIceberg + DuckDB."""
 
@@ -2382,6 +2400,14 @@ class DMLExecutor:
                     parsed_insert_exprs=branch.insert_exprs,
                 )
 
+    def _probe_fused_merge_compatible(self, ctx: _MergeContext, fused_sel: exp.Select) -> bool:
+        try:
+            probe_cur = self._query.conn.execute(fused_sel.copy().limit(0).sql(IcebergDuckDB))
+            probe_schema = probe_cur.to_arrow_table().schema
+        except (duckdb.BinderException, duckdb.InternalException):
+            return False
+        return not _has_lossy_fused_case_widening(probe_schema, ctx.arrow_schema, ctx.target_columns)
+
     def _execute_merge_fused_group(
         self,
         ctx: _MergeContext,
@@ -2392,7 +2418,11 @@ class DMLExecutor:
         check_matched_cardinality: bool,
     ) -> None:
         active = [b for b in reachable if b.action_kind != "DO_NOTHING"]
-        if len(active) <= 1 or (
+        has_cte_when_subquery = ctx.merge_with is not None and any(
+            b.condition is not None and b.condition.find(exp.Subquery, exp.Select) is not None
+            for b in reachable
+        )
+        if len(active) <= 1 or has_cte_when_subquery or (
             not is_matched and not by_source and any(b.action_kind != "INSERT" for b in active)
         ) or (
             (is_matched or by_source) and any(b.action_kind not in ("DELETE", "UPDATE") for b in active)
@@ -2455,9 +2485,7 @@ class DMLExecutor:
                 .where(branch_filter)
             )
             self._register_merge_branch_tables(ctx, fused_sel)
-            try:
-                self._query.conn.execute(fused_sel.copy().limit(0).sql(IcebergDuckDB))
-            except duckdb.BinderException:
+            if not self._probe_fused_merge_compatible(ctx, fused_sel):
                 self._execute_merge_group_per_branch(ctx, reachable, include_rid, check_matched_cardinality)
                 return
 
@@ -2479,7 +2507,7 @@ class DMLExecutor:
                     if aligned_ins.num_rows > 0:
                         group_buf.append(aligned_ins)
                         group_rows += aligned_ins.num_rows
-            except (duckdb.ConversionException, duckdb.BinderException):
+            except (duckdb.ConversionException, duckdb.BinderException, duckdb.InternalException):
                 group_buf.close()
                 self._execute_merge_group_per_branch(ctx, reachable, include_rid, check_matched_cardinality)
                 return
@@ -2534,9 +2562,7 @@ class DMLExecutor:
             .where(branch_filter)
         )
         self._register_merge_branch_tables(ctx, fused_sel)
-        try:
-            self._query.conn.execute(fused_sel.copy().limit(0).sql(IcebergDuckDB))
-        except duckdb.BinderException:
+        if has_updates and not self._probe_fused_merge_compatible(ctx, fused_sel):
             self._execute_merge_group_per_branch(ctx, reachable, include_rid, check_matched_cardinality)
             return
 
@@ -2575,7 +2601,7 @@ class DMLExecutor:
                         if aligned_upd.num_rows > 0:
                             group_buf.append(aligned_upd)
                             group_mutated += aligned_upd.num_rows
-        except (duckdb.ConversionException, duckdb.BinderException):
+        except (duckdb.ConversionException, duckdb.BinderException, duckdb.InternalException):
             group_buf.close()
             if group_rids_buf is not None:
                 group_rids_buf.close()

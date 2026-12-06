@@ -291,9 +291,14 @@ class IcebergSQLParser:
             and tokens[2].token_type != TokenType.STRING
             and tokens[2].text.upper() in ("IN", "FROM")
         ):
-            ident_tokens, _ = IcebergSQLParser._read_dotted_col_tokens(tokens, 3)
-            if len(ident_tokens) > 1:
-                dotted = ".".join(tk.text for tk in ident_tokens)
+            ident_tokens, _ = IcebergSQLParser._read_dotted_col_tokens(
+                tokens, 3, allow_double_quoted_sql=query
+            )
+            if len(ident_tokens) > 1 or (
+                len(ident_tokens) == 1
+                and query[ident_tokens[0].start : ident_tokens[0].start + 1] == '"'
+            ):
+                dotted = ".".join(tk.text for tk in ident_tokens).replace("`", "``")
                 return f"{query[:ident_tokens[0].start]}`{dotted}`{query[ident_tokens[-1].end + 1:]}"
         return query
 
@@ -707,7 +712,13 @@ class IcebergSQLParser:
         return None
 
     @staticmethod
-    def _is_ident_token(tok: t.Any) -> bool:
+    def _is_ident_token(tok: t.Any, allow_double_quoted_sql: t.Optional[str] = None) -> bool:
+        if (
+            allow_double_quoted_sql is not None
+            and tok.token_type == TokenType.STRING
+            and allow_double_quoted_sql[tok.start : tok.start + 1] == '"'
+        ):
+            return True
         return tok.token_type not in (
             TokenType.DOT,
             TokenType.COMMA,
@@ -725,15 +736,19 @@ class IcebergSQLParser:
         )
 
     @staticmethod
-    def _read_dotted_col_tokens(tokens: t.Sequence[t.Any], start_idx: int) -> t.Tuple[t.List[t.Any], int]:
-        if start_idx >= len(tokens) or not IcebergSQLParser._is_ident_token(tokens[start_idx]):
+    def _read_dotted_col_tokens(
+        tokens: t.Sequence[t.Any],
+        start_idx: int,
+        allow_double_quoted_sql: t.Optional[str] = None,
+    ) -> t.Tuple[t.List[t.Any], int]:
+        if start_idx >= len(tokens) or not IcebergSQLParser._is_ident_token(tokens[start_idx], allow_double_quoted_sql):
             return [], start_idx
         ident_tokens = [tokens[start_idx]]
         idx = start_idx + 1
         while (
             idx + 1 < len(tokens)
             and tokens[idx].token_type == TokenType.DOT
-            and IcebergSQLParser._is_ident_token(tokens[idx + 1])
+            and IcebergSQLParser._is_ident_token(tokens[idx + 1], allow_double_quoted_sql)
         ):
             ident_tokens.append(tokens[idx + 1])
             idx += 2
@@ -756,8 +771,9 @@ class IcebergSQLParser:
         tokens = tokenize(query, dialect=dialect)
         for i, tok in enumerate(tokens):
             if (
-                tok.token_type != TokenType.STRING
-                and tok.text.upper() == "DBPROPERTIES"
+                i > 1
+                and tok.token_type != TokenType.STRING
+                and tok.text.upper() in ("DBPROPERTIES", "PROPERTIES")
                 and i + 1 < len(tokens)
                 and tokens[i + 1].token_type == TokenType.L_PAREN
             ):

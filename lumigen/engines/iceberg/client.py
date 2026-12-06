@@ -202,18 +202,6 @@ class IcebergCursor:
             self._ddl.execute_create_view(parsed_exp)
             return
 
-        # CREATE TABLE IF NOT EXISTS fast-exit (prevents CTAS from running SELECT & overwriting existing data)
-        if isinstance(parsed_exp, exp.Create) and parsed_exp.args.get("exists") and not parsed_exp.args.get("replace"):
-            existing_target = self._ddl.qualify_identifier(
-                IcebergSQLParser.extract_table_name(parsed_exp, self.dialect, lowercase=self._lowercase_identifiers)
-            )
-            for cand in iter_case_fallback_ids(existing_target, self._lowercase_identifiers):
-                try:
-                    if self._catalog.table_exists(cand):
-                        return
-                except (NoSuchNamespaceError, ValueError):
-                    continue
-
         # CREATE TABLE ... AS SELECT / VALUES
         if isinstance(parsed_exp, exp.Create) and isinstance(parsed_exp.expression, (exp.Query, exp.Values)):
             is_ctas = True
@@ -221,6 +209,21 @@ class IcebergCursor:
             is_ctas = True
         else:
             is_ctas = False
+
+        # CREATE TABLE IF NOT EXISTS fast-exit (prevents CTAS from running SELECT & deduplicates mixed-case targets)
+        if isinstance(parsed_exp, exp.Create) and parsed_exp.args.get("exists") and not parsed_exp.args.get("replace"):
+            existing_target = self._ddl.qualify_identifier(
+                IcebergSQLParser.extract_table_name(parsed_exp, self.dialect, lowercase=self._lowercase_identifiers)
+            )
+            cands = tuple(iter_case_fallback_ids(existing_target, self._lowercase_identifiers))
+            if is_ctas or len(cands) > 1:
+                for cand in cands:
+                    try:
+                        if self._catalog.table_exists(cand):
+                            return
+                    except (NoSuchNamespaceError, ValueError):
+                        continue
+
         is_dml = isinstance(parsed_exp, (exp.Insert, exp.Update, exp.Delete, exp.TruncateTable, exp.Merge)) or is_ctas
 
         is_auto_commit = False

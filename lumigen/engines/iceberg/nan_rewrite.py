@@ -170,6 +170,25 @@ _LIST_ELEM_AGG_EXPRS = tuple(
 )
 
 _MAP_KEYS_EXP = getattr(exp, "MapKeys", None)
+_TRANSFORM_EXP = getattr(exp, "Transform", None)
+_REDUCE_EXP = getattr(exp, "Reduce", None)
+_FLATTEN_EXP = getattr(exp, "Flatten", None)
+_ARRAY_APPEND_EXP = getattr(exp, "ArrayAppend", None)
+_ARRAY_PREPEND_EXP = getattr(exp, "ArrayPrepend", None)
+_ARRAY_INSERT_EXP = getattr(exp, "ArrayInsert", None)
+
+
+def _extract_transform_lambda(node: exp.Expression) -> t.Optional[exp.Lambda]:
+    if _TRANSFORM_EXP is not None and isinstance(node, _TRANSFORM_EXP):
+        lam = node.expression
+        return lam if isinstance(lam, exp.Lambda) else None
+    if isinstance(node, exp.Anonymous) and (node.name or "").upper() in (
+        "TRANSFORM", "LIST_TRANSFORM", "ARRAY_TRANSFORM",
+    ):
+        exprs = node.expressions or ()
+        if len(exprs) >= 2 and isinstance(exprs[1], exp.Lambda):
+            return exprs[1]
+    return None
 
 
 def _is_always_float_anon_name(fname: str) -> bool:
@@ -1061,8 +1080,29 @@ class _FloatNaNRewriter:
                         ) and parent.expressions:
                             arr_arg = parent.expressions[0]
                             is_reduce = fname in ("LIST_REDUCE", "REDUCE")
-                    if arr_arg is not None and not (is_reduce and param_names.index(name_lower) == 0 and len(param_names) > 1):
+                    if arr_arg is not None:
                         outer_scope = parent.find_ancestor(*_SCOPE_TYPES) if parent is not None else start_scope
+                        param_idx = param_names.index(name_lower)
+                        if is_reduce and param_idx == 0 and len(param_names) > 1:
+                            init_expr: t.Optional[exp.Expression] = None
+                            if _REDUCE_EXP is not None and isinstance(parent, _REDUCE_EXP):
+                                init_expr = parent.args.get("initial")
+                            elif isinstance(parent, exp.Anonymous) and len(parent.expressions or ()) >= 3:
+                                init_expr = (
+                                    parent.expressions[1]
+                                    if curr is parent.expressions[2]
+                                    else parent.expressions[2]
+                                )
+                            elem_info = self._unnest_elem_info(arr_arg, outer_scope)
+                            if init_expr is None:
+                                return elem_info
+                            init_kind = self._expr_type_kind(init_expr, outer_scope)
+                            init_sf, init_snn, init_sa = self._expr_struct_subpaths(init_expr, outer_scope)
+                            if init_kind == "float":
+                                return "float", init_sf, init_snn, init_sa
+                            if init_kind in ("numeric", "null") and elem_info[0] == "float":
+                                return "float", init_sf | elem_info[1], init_snn, init_sa | elem_info[3]
+                            return init_kind, init_sf, init_snn, init_sa
                         return self._unnest_elem_info(arr_arg, outer_scope)
                     return None
             curr = curr.parent
@@ -1106,7 +1146,9 @@ class _FloatNaNRewriter:
             if tbl is not None and (id(tbl) in self.tid_floats or id(tbl) in self.tid_all or id(tbl) in self.tid_non_num):
                 tbl_visible = True
                 tbl_scope = tbl.find_ancestor(exp.Select)
-                if tbl_scope is not None:
+                if tbl.args.get("pivots") or (tbl_scope is not None and tbl_scope.args.get("pivots")):
+                    tbl_visible = False
+                if tbl_visible and tbl_scope is not None:
                     has_anti_semi = any(
                         (j.kind or "").upper() in ("ANTI", "SEMI")
                         for j in (tbl_scope.args.get("joins") or ())
@@ -1284,6 +1326,12 @@ class _FloatNaNRewriter:
                     break
             if elem_exprs is None and inner is not None:
                 elem_exprs = [inner]
+        elif (lam := _extract_transform_lambda(unwrapped)) is not None:
+            elem_exprs = [lam.this] if lam.this is not None else []
+        elif (pair := self._extract_array_append_pair(unwrapped, start_scope)) is not None:
+            return self._append_elem_subpaths(pair[0], pair[1], start_scope)
+        elif _FLATTEN_EXP is not None and isinstance(unwrapped, _FLATTEN_EXP) and unwrapped.this is not None:
+            return self._flatten_subpaths(unwrapped.this, start_scope)
         elif isinstance(unwrapped, exp.Anonymous):
             fname = (unwrapped.name or "").upper()
             if fname in _LIST_CTOR_ANON_NAMES:
@@ -1303,6 +1351,8 @@ class _FloatNaNRewriter:
                     acc_f, acc_nn, acc_a = _merge_subpath_maps(acc_f, acc_nn, acc_a, sf, snn, sa, inited)
                     inited = True
                 return acc_f, acc_nn, acc_a
+            elif fname in ("FLATTEN", "LIST_FLATTEN") and unwrapped.expressions:
+                return self._flatten_subpaths(unwrapped.expressions[0], start_scope)
             elif fname in _ARRAY_PASSTHROUGH_ANON_NAMES and unwrapped.expressions:
                 return self._expr_struct_subpaths(unwrapped.expressions[0], start_scope)
 
@@ -1456,6 +1506,77 @@ class _FloatNaNRewriter:
                 break
         return float_subpaths, nn_subpaths, all_subpaths
 
+    def _extract_array_append_pair(
+        self,
+        node: exp.Expression,
+        start_scope: t.Optional[exp.Expression],
+    ) -> t.Optional[t.Tuple[exp.Expression, exp.Expression]]:
+        if _ARRAY_APPEND_EXP is not None and isinstance(node, _ARRAY_APPEND_EXP):
+            if node.this is not None and node.expression is not None:
+                return node.this, node.expression
+            return None
+        if _ARRAY_INSERT_EXP is not None and isinstance(node, _ARRAY_INSERT_EXP):
+            if node.this is not None and node.expression is not None:
+                return node.this, node.expression
+            return None
+        if _ARRAY_PREPEND_EXP is not None and isinstance(node, _ARRAY_PREPEND_EXP):
+            if node.this is not None and node.expression is not None:
+                if self._container_element_kind(node.this, start_scope) != "other":
+                    return node.this, node.expression
+                return node.expression, node.this
+            return None
+        if isinstance(node, exp.Anonymous):
+            fname = (node.name or "").upper()
+            args = node.expressions or ()
+            if len(args) >= 2:
+                if fname in ("LIST_APPEND", "ARRAY_APPEND", "ARRAY_PREPEND"):
+                    return args[0], args[1]
+                if fname == "LIST_PREPEND":
+                    return args[1], args[0]
+        return None
+
+    def _append_elem_subpaths(
+        self,
+        arr_expr: exp.Expression,
+        elem_expr: exp.Expression,
+        start_scope: t.Optional[exp.Expression],
+    ) -> t.Tuple[t.Set[str], t.Set[str], t.Set[str]]:
+        arr_f, arr_nn, arr_a = self._expr_struct_subpaths(arr_expr, start_scope)
+        ek = self._expr_type_kind(elem_expr, start_scope)
+        esf, esnn, esa = self._expr_struct_subpaths(elem_expr, start_scope)
+        el_f: t.Set[str] = {f"[].{sp}" for sp in esf}
+        el_nn: t.Set[str] = {f"[].{sp}" for sp in esnn}
+        el_a: t.Set[str] = {"[]", *(f"[].{sp}" for sp in esa)}
+        if ek == "float":
+            el_f.add("[]")
+        elif ek == "other":
+            el_nn.add("[]")
+        return _merge_subpath_maps(arr_f, arr_nn, arr_a, el_f, el_nn, el_a, bool(arr_a or arr_f or arr_nn))
+
+    def _flatten_subpaths(
+        self,
+        inner_expr: exp.Expression,
+        start_scope: t.Optional[exp.Expression],
+    ) -> t.Tuple[t.Set[str], t.Set[str], t.Set[str]]:
+        sf, snn, sa = self._expr_struct_subpaths(inner_expr, start_scope)
+        return (
+            {p[3:] for p in sf if p.startswith("[].")},
+            {p[3:] for p in snn if p.startswith("[].")},
+            {p[3:] for p in sa if p.startswith("[].")},
+        )
+
+    def _flatten_elem_kind(
+        self,
+        inner_expr: exp.Expression,
+        start_scope: t.Optional[exp.Expression],
+    ) -> str:
+        f_sf, f_snn, f_sa = self._flatten_subpaths(inner_expr, start_scope)
+        if "[]" in f_sf:
+            return "float"
+        if "[]" in f_snn:
+            return "other"
+        return "numeric" if "[]" in f_sa else "other"
+
     def _container_key_kind(
         self,
         container_expr: t.Optional[exp.Expression],
@@ -1540,6 +1661,15 @@ class _FloatNaNRewriter:
             return self._container_element_kind(base_u.this, start_scope)
         if _MAP_KEYS_EXP is not None and isinstance(base_u, _MAP_KEYS_EXP):
             return self._container_key_kind(base_u.this, start_scope)
+        if (lam := _extract_transform_lambda(base_u)) is not None:
+            return self._expr_type_kind(lam.this, start_scope)
+        if (pair := self._extract_array_append_pair(base_u, start_scope)) is not None:
+            return _merge_kinds(
+                self._container_element_kind(pair[0], start_scope),
+                self._expr_type_kind(pair[1], start_scope),
+            )
+        if _FLATTEN_EXP is not None and isinstance(base_u, _FLATTEN_EXP) and base_u.this is not None:
+            return self._flatten_elem_kind(base_u.this, start_scope)
         if isinstance(base_u, exp.Anonymous):
             fname = (base_u.name or "").upper()
             if fname in _LIST_CTOR_ANON_NAMES:
@@ -1555,6 +1685,8 @@ class _FloatNaNRewriter:
                 return _merge_all(self._expr_type_kind(e, start_scope) for e in elems)
             if fname in ("LIST_CONCAT", "ARRAY_CONCAT"):
                 return _merge_all(self._container_element_kind(e, start_scope) for e in (base_u.expressions or ()))
+            if fname in ("FLATTEN", "LIST_FLATTEN") and base_u.expressions:
+                return self._flatten_elem_kind(base_u.expressions[0], start_scope)
             if fname in _ARRAY_PASSTHROUGH_ANON_NAMES and base_u.expressions:
                 return self._container_element_kind(base_u.expressions[0], start_scope)
             if fname in ("MAP_EXTRACT", "MAP_VALUES") and base_u.expressions:
@@ -1716,8 +1848,23 @@ class _FloatNaNRewriter:
             return k
         if _LIST_ELEM_AGG_EXPRS and isinstance(unwrapped, _LIST_ELEM_AGG_EXPRS):
             return self._container_element_kind(unwrapped.this, start_scope)
+        if _REDUCE_EXP is not None and isinstance(unwrapped, _REDUCE_EXP):
+            fin = unwrapped.args.get("finish")
+            merge = unwrapped.args.get("merge")
+            if isinstance(fin, exp.Lambda) and fin.this is not None:
+                return self._expr_type_kind(fin.this, start_scope)
+            if isinstance(merge, exp.Lambda) and merge.this is not None:
+                return self._expr_type_kind(merge.this, start_scope)
+            return self._container_element_kind(unwrapped.this, start_scope)
         if isinstance(unwrapped, exp.Anonymous):
             fname = (unwrapped.name or "").upper()
+            if fname in ("LIST_REDUCE", "REDUCE"):
+                lam = next((a for a in (unwrapped.expressions or ()) if isinstance(a, exp.Lambda)), None)
+                if isinstance(lam, exp.Lambda) and lam.this is not None:
+                    return self._expr_type_kind(lam.this, start_scope)
+                if unwrapped.expressions:
+                    return self._container_element_kind(unwrapped.expressions[0], start_scope)
+                return "other"
             if fname in ("LIST_EXTRACT", "ARRAY_EXTRACT", "ELEMENT_AT", "MAP_EXTRACT_VALUE"):
                 if unwrapped.expressions:
                     return self._container_element_kind(unwrapped.expressions[0], start_scope)
@@ -2156,7 +2303,8 @@ class _FloatNaNRewriter:
                     pos_list.append((cname, kind, sub_f, sub_nn, sub_a))
             else:
                 if pos_list is not None:
-                    pos_list.append((None, self._expr_type_kind(proj, node), set(), set(), set()))
+                    sub_f, sub_nn, sub_a = self._expr_struct_subpaths(proj, node)
+                    pos_list.append((None, self._expr_type_kind(proj, node), sub_f, sub_nn, sub_a))
         self.query_float_cols[id(node)] = out_set
         self.query_non_num_cols[id(node)] = out_nn
         self.query_all_cols[id(node)] = out_all

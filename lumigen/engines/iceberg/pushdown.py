@@ -628,7 +628,13 @@ def extract_pushdown_literal(node: exp.Expression, col_type: IcebergType) -> t.T
                     neg_lit, lit = _unwrap_literal_with_sign(inner)
                     if lit is None or lit.is_string or not (lit.is_int or lit.is_number):
                         return False, None
-                    raw_d = Decimal(f"-{lit.this}" if neg_lit else lit.this)
+                    raw_lit = f"-{lit.this}" if neg_lit else lit.this
+                    if lit.is_number and (
+                        "e" in raw_lit or "E" in raw_lit or len(raw_lit.lstrip("-+").replace(".", "")) > 38
+                    ):
+                        # DuckDB parses scientific and >38-digit numeric literals as DOUBLE before CAST to DECIMAL.
+                        return False, None
+                    raw_d = Decimal(raw_lit)
                 if not raw_d.is_finite():
                     return False, None
                 cast_params = node.to.expressions if isinstance(node, (exp.Cast, exp.TryCast)) else []
@@ -761,14 +767,17 @@ def extract_pushdown_literal(node: exp.Expression, col_type: IcebergType) -> t.T
 
     if node.is_number:
         raw_num = f"-{node.this}" if neg else node.this
+        is_sci = "e" in raw_num or "E" in raw_num
+        sig_digits = len(raw_num.lstrip("-+").replace(".", ""))
         if isinstance(col_type, DecimalType):
+            # Scientific-notation and >38-digit literals parse as DOUBLE in SQL/DuckDB and widen DECIMAL to DOUBLE.
+            if is_sci or sig_digits > 38:
+                return False, None
             try:
                 return _coerce_decimal_for_col(Decimal(raw_num), col_type)
             except InvalidOperation:
                 return False, None
         if isinstance(col_type, (FloatType, DoubleType)):
-            is_sci = "e" in raw_num or "E" in raw_num
-            sig_digits = len(raw_num.lstrip("-+").replace(".", ""))
             return _coerce_float_for_col(
                 float(raw_num),
                 col_type,

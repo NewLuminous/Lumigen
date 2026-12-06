@@ -8,6 +8,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pandas as pd
@@ -60,6 +61,7 @@ from sqlglot import exp, parse_one
 from engines.iceberg.arrow import (
     SpillableArrowBuffer,
     _compact_masked_list_children,
+    _placeholder_array,
     _rewrap_extension_type,
     _strip_validity_bitmap,
     _unwrap_extension_storage,
@@ -1751,6 +1753,80 @@ class TestIcebergArrow(unittest.TestCase):
         self.assertIsNone(out_fsl.to_pylist()[0])
         self.assertEqual(out_fsl.to_pylist()[1], [3, 4])
         self.assertEqual(out_fsl.values.null_count, 0)
+
+    def test_extract_pushdown_literal_rejects_double_widening_literals_on_decimal(self):
+        self.assertEqual(
+            extract_pushdown_literal(parse_one("1e19", dialect=Iceberg), DecimalType(38, 0)),
+            (False, None),
+        )
+        self.assertEqual(
+            extract_pushdown_literal(
+                parse_one("10000000000000000000.0000000000000000000", dialect=Iceberg),
+                DecimalType(38, 0),
+            ),
+            (False, None),
+        )
+        cast_res = extract_pushdown_literal(
+            parse_one("CAST(1.0000000000000000001e19 AS DECIMAL(38, 0))", dialect=Iceberg),
+            DecimalType(38, 0),
+        )
+        self.assertNotEqual(cast_res, (True, Decimal("10000000000000000001")))
+        self.assertIn(cast_res, ((False, None), (True, Decimal("10000000000000000000"))))
+
+    def test_decimal_pushdown_preserves_duckdb_double_widening_in_select_count_and_delete(self):
+        cur = IcebergCursor(catalog=self.catalog, flush_threshold_bytes=128 * 1024 * 1024)
+        try:
+            cur.execute("CREATE TABLE db.dec_sci (id INT, d DECIMAL(38, 0))")
+            cur.execute("INSERT INTO db.dec_sci VALUES (1, 10000000000000000001), (2, 10000000000000000000)")
+
+            with self.subTest("select_scientific"):
+                cur.execute("SELECT id FROM db.dec_sci WHERE d = 1e19 ORDER BY id")
+                self.assertEqual(cur.fetchall(), [(1,), (2,)])
+
+            with self.subTest("count_scientific"):
+                cur.execute("SELECT COUNT(*) FROM db.dec_sci WHERE d = 1e19")
+                self.assertEqual(cur.fetchall(), [(2,)])
+
+            with self.subTest("select_over_38_digits"):
+                cur.execute("SELECT id FROM db.dec_sci WHERE d = 10000000000000000000.0000000000000000000 ORDER BY id")
+                self.assertEqual(cur.fetchall(), [(1,), (2,)])
+
+            with self.subTest("select_cast_scientific_to_decimal"):
+                cur.execute(
+                    "SELECT id FROM db.dec_sci WHERE d = CAST(1.0000000000000000001e19 AS DECIMAL(38, 0)) ORDER BY id"
+                )
+                self.assertEqual(cur.fetchall(), [(2,)])
+
+            with self.subTest("delete_scientific"):
+                cur.execute("DELETE FROM db.dec_sci WHERE d = 1e19")
+                cur.execute("SELECT id FROM db.dec_sci ORDER BY id")
+                self.assertEqual(cur.fetchall(), [])
+        finally:
+            cur.close()
+
+    def test_spillable_arrow_buffer_spilled_to_table_reads_ipc_directly_without_concat(self):
+        with SpillableArrowBuffer(threshold_bytes=1, prefix="s18_test") as buf:
+            buf.append(pa.table({"id": pa.array([1, 2], type=pa.int32())}))
+            buf.append(pa.table({"id": pa.array([3, 4], type=pa.int32())}))
+            self.assertTrue(buf.spilled)
+            with patch("engines.iceberg.arrow.pa.concat_tables", wraps=pa.concat_tables) as spy_concat:
+                tbl = buf.to_table()
+                self.assertEqual(spy_concat.call_count, 0)
+            self.assertIsNotNone(tbl)
+            self.assertEqual(tbl.to_pydict(), {"id": [1, 2, 3, 4]})
+
+    def test_placeholder_array_uses_vectorized_offsets_for_list_and_map(self):
+        for dtype in (
+            pa.list_(pa.int32()),
+            pa.large_list(pa.string()),
+            pa.map_(pa.string(), pa.int64()),
+        ):
+            with self.subTest(dtype=str(dtype)):
+                arr = _placeholder_array(dtype, 5)
+                arr.validate(full=True)
+                self.assertEqual(len(arr), 5)
+                self.assertEqual(arr.null_count, 0)
+                self.assertTrue(all(len(v) == 0 for v in arr.to_pylist()))
 
 
 if __name__ == "__main__":

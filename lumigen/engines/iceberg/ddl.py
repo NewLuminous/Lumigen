@@ -1115,50 +1115,51 @@ class DDLExecutor:
         if canonical_old_view and canonical_old_view != view_name:
             self._query.evict_view_cache(canonical_old_view)
 
-    def _drop_namespace_cascade(self, ns_name: str) -> None:
+    def _drop_namespace_cascade(self, ns_name: str, _root: bool = True) -> None:
         try:
-            child_namespaces = self._catalog.list_namespaces(ns_name)
-        except (NotImplementedError, AttributeError, NoSuchNamespaceError):
-            child_namespaces = ()
-        for child_ns in child_namespaces:
-            child_str = (
-                self._catalog.namespace_to_string(child_ns)
-                if hasattr(self._catalog, "namespace_to_string")
-                else ".".join(child_ns)
-            )
-            if child_str and child_str != ns_name:
-                self._drop_namespace_cascade(child_str)
-
-        try:
-            views = self._catalog.list_views(ns_name)
-        except (NotImplementedError, AttributeError, NoSuchNamespaceError):
-            views = ()
-        for view_ident in views:
             try:
-                self._catalog.drop_view(view_ident)
-            except (NoSuchViewError, NotImplementedError, AttributeError):
-                pass
-            view_str = ".".join(view_ident) if isinstance(view_ident, tuple) else str(view_ident)
-            self._query.evict_view_cache(view_str)
+                child_namespaces = self._catalog.list_namespaces(ns_name)
+            except (NotImplementedError, AttributeError, NoSuchNamespaceError):
+                child_namespaces = ()
+            for child_ns in child_namespaces:
+                child_str = (
+                    self._catalog.namespace_to_string(child_ns)
+                    if hasattr(self._catalog, "namespace_to_string")
+                    else ".".join(child_ns)
+                )
+                if child_str and child_str != ns_name:
+                    self._drop_namespace_cascade(child_str, _root=False)
 
-        try:
-            tables = self._catalog.list_tables(ns_name)
-        except NoSuchNamespaceError:
-            tables = ()
-        for tbl_ident in tables:
             try:
-                self._catalog.drop_table(tbl_ident)
-            except NoSuchTableError:
-                pass
-            tbl_str = ".".join(tbl_ident) if isinstance(tbl_ident, tuple) else str(tbl_ident)
-            canon_tbl = self._query.strip_catalog_prefix(tbl_str)
-            if self._txn.has_table(canon_tbl):
-                self._txn.drop_table_state(canon_tbl)
-            elif self._txn.has_table(canon_tbl.lower()):
-                self._txn.drop_table_state(canon_tbl.lower())
-            self._query.evict_table_cache(tbl_str)
+                views = self._catalog.list_views(ns_name)
+            except (NotImplementedError, AttributeError, NoSuchNamespaceError):
+                views = ()
+            for view_ident in views:
+                try:
+                    self._catalog.drop_view(view_ident)
+                except (NoSuchViewError, NotImplementedError, AttributeError):
+                    pass
 
-        self._catalog.drop_namespace(ns_name)
+            try:
+                tables = self._catalog.list_tables(ns_name)
+            except NoSuchNamespaceError:
+                tables = ()
+            for tbl_ident in tables:
+                try:
+                    self._catalog.drop_table(tbl_ident)
+                except NoSuchTableError:
+                    pass
+                tbl_str = ".".join(tbl_ident) if isinstance(tbl_ident, tuple) else str(tbl_ident)
+                canon_tbl = self._query.strip_catalog_prefix(tbl_str)
+                if self._txn.has_table(canon_tbl):
+                    self._txn.drop_table_state(canon_tbl)
+                elif self._txn.has_table(canon_tbl.lower()):
+                    self._txn.drop_table_state(canon_tbl.lower())
+
+            self._catalog.drop_namespace(ns_name)
+        finally:
+            if _root:
+                self._query.clear_caches()
 
     def execute_drop(self, drop_exp: exp.Drop) -> None:
         target_table = IcebergSQLParser.extract_table_name(drop_exp, self.dialect, lowercase=self._lowercase_identifiers)
@@ -1240,7 +1241,7 @@ class DDLExecutor:
             self._query.evict_view_cache(target_table)
             if resolved_target != target_table:
                 self._query.evict_view_cache(resolved_target)
-        else:
+        elif not cascade:
             self._query.clear_caches()
 
     def execute_alter(self, query: str) -> None:
