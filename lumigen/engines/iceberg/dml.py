@@ -37,6 +37,8 @@ from engines.iceberg.nan_rewrite import (
 )
 from engines.iceberg.parser import IcebergSQLParser
 from engines.iceberg.arrow import (
+    DEFAULT_SPILL_THRESHOLD_BYTES,
+    SpillableArrowBuffer,
     align_arrow_table_to_schema,
     build_aligned_record_batch_reader,
     repeat_arrow_scalar,
@@ -105,7 +107,7 @@ class _MergeContext:
     handled_rids: t.Set[int] = field(default_factory=set)
     matched_mutated_rids: t.Set[int] = field(default_factory=set)
     keys_to_overwrite: t.List[pa.Table] = field(default_factory=list)
-    rows_to_write: t.List[pa.Table] = field(default_factory=list)
+    write_buffers: t.List[SpillableArrowBuffer] = field(default_factory=list)
     mutated_rows: int = 0
     deleted_rows: int = 0
 
@@ -148,6 +150,26 @@ class DMLExecutor:
     def _exceeds_key_filter_cap(self, unique_key_count: int, num_cols: int) -> bool:
         cap = self.max_single_key_rows if num_cols == 1 else self.max_composite_rows
         return unique_key_count > cap
+
+    def _spill_threshold(self) -> int:
+        return (
+            self._txn.flush_threshold_bytes
+            if self._txn.flush_threshold_bytes > 0
+            else DEFAULT_SPILL_THRESHOLD_BYTES
+        )
+
+    def _resolve_target_table(
+        self,
+        target_node: exp.Expression,
+        target_table: t.Optional[str] = None,
+        iceberg_tbl: t.Optional[PyIcebergTable] = None,
+    ) -> t.Tuple[str, PyIcebergTable]:
+        if target_table is not None and iceberg_tbl is not None:
+            return target_table, iceberg_tbl
+        raw_target = IcebergSQLParser.extract_table_name(target_node, self.dialect, lowercase=self._lowercase_identifiers)
+        loaded = iceberg_tbl if iceberg_tbl is not None else self._query.load_table(raw_target)
+        resolved = target_table if target_table is not None else self._query.canonical_table_id(loaded)
+        return resolved, loaded
 
     def _parse_insert_clauses(
         self,
@@ -280,12 +302,17 @@ class DMLExecutor:
                     self.partition_overwrite_mode == "dynamic" and is_partitioned and not is_full_static_partition
                 )
                 if static_sql_preds and not is_dynamic_overwrite:
-                    if has_non_native_static_part:
+                    bound_filter = (
+                        None
+                        if has_non_native_static_part
+                        else _try_bind_static_partition_filter(iceberg_schema, preds)
+                    )
+                    if bound_filter is not None:
+                        overwrite_filter = bound_filter
+                    else:
                         non_native_replace_where = (
                             exp.and_(*static_sql_preds) if len(static_sql_preds) > 1 else static_sql_preds[0]
                         )
-                    else:
-                        overwrite_filter = And(*preds) if len(preds) > 1 else preds[0]
 
         return _InsertClauses(
             is_overwrite=is_overwrite,
@@ -303,7 +330,7 @@ class DMLExecutor:
         target_table: str,
         iceberg_tbl: PyIcebergTable,
         non_native_replace_where: exp.Expression,
-        chunks: t.Sequence[pa.Table],
+        chunks: t.Iterable[pa.Table],
         with_exp: t.Optional[exp.With] = None,
     ) -> int:
         savepoint = self._txn.snapshot_table_state(target_table)
@@ -423,48 +450,59 @@ class DMLExecutor:
     ) -> int:
         has_props = bool(props_to_set or props_to_remove)
         if clauses.non_native_replace_where is not None:
-            incoming_chunks: t.List[pa.Table] = []
-            for batch in reader:
-                if batch.num_rows == 0:
-                    continue
-                aligned = prep_batch(batch)
-                if aligned.num_rows > 0:
-                    incoming_chunks.append(aligned)
-            self._query.clear_registered_tables()
-            written = self._stage_non_native_replace_where(
-                clauses.target_tbl_node,
-                target_table,
-                iceberg_tbl,
-                clauses.non_native_replace_where,
-                incoming_chunks,
-                with_exp=with_exp,
-            )
+            with SpillableArrowBuffer(self._spill_threshold(), prefix="replace_where") as spill_buf:
+                for batch in reader:
+                    if batch.num_rows == 0:
+                        continue
+                    aligned = prep_batch(batch)
+                    spill_buf.append(aligned)
+                self._query.clear_registered_tables()
+                written = self._stage_non_native_replace_where(
+                    clauses.target_tbl_node,
+                    target_table,
+                    iceberg_tbl,
+                    clauses.non_native_replace_where,
+                    spill_buf.iter_tables(),
+                    with_exp=with_exp,
+                )
             if has_props:
                 self._txn.stage_property_updates(target_table, props_to_set, props_to_remove)
             return written
 
-        # Dynamic partition overwrite must inspect all partition values in a single pa.Table
+        # Dynamic partition overwrite must inspect touched partitions before replacing data files
         if clauses.is_dynamic_overwrite:
-            chunks: t.List[pa.Table] = []
-            for batch in reader:
-                if batch.num_rows == 0:
-                    continue
-                aligned = prep_batch(batch)
-                if aligned.num_rows > 0:
-                    chunks.append(aligned)
-            if chunks:
-                full_tbl = chunks[0] if len(chunks) == 1 else pa.concat_tables(chunks)
-                self._txn.stage(target_table, StagedOperation(
-                    action=DMLOperation.DYNAMIC_OVERWRITE,
-                    table=target_table,
-                    data=full_tbl,
-                ))
-                if has_props:
-                    self._txn.stage_property_updates(target_table, props_to_set, props_to_remove)
-                return full_tbl.num_rows
+            spill_buf = SpillableArrowBuffer(self._spill_threshold(), prefix="dyn_overwrite")
+            transferred = False
+            try:
+                for batch in reader:
+                    if batch.num_rows == 0:
+                        continue
+                    aligned = prep_batch(batch)
+                    spill_buf.append(aligned)
+                total_rows = spill_buf.total_rows
+                if total_rows > 0:
+                    if not spill_buf.spilled:
+                        full_tbl = spill_buf.to_table()
+                        spill_buf.close()
+                        self._txn.stage(target_table, StagedOperation(
+                            action=DMLOperation.DYNAMIC_OVERWRITE,
+                            table=target_table,
+                            data=full_tbl,
+                        ))
+                    else:
+                        spill_buf.finalize()
+                        self._txn.stage(target_table, StagedOperation(
+                            action=DMLOperation.DYNAMIC_OVERWRITE,
+                            table=target_table,
+                            data_buffer=spill_buf,
+                        ))
+                        transferred = True
+            finally:
+                if not transferred:
+                    spill_buf.close()
             if has_props:
                 self._txn.stage_property_updates(target_table, props_to_set, props_to_remove)
-            return 0
+            return total_rows
 
         # Zero-buffer streaming fast path for auto-commit unpartitioned tables
         state = self._txn.get_state(target_table)
@@ -900,60 +938,75 @@ class DMLExecutor:
 
         try:
             reader = self._query.build_select_relation(select_exp).to_arrow_reader(self.batch_size)
-            chunks: t.List[pa.Table] = []
             key_chunks: t.List[pa.Table] = []
             buffered_key_rows = 0
-            for batch in reader:
-                if batch.num_rows == 0:
-                    continue
-                chunk_tbl = pa.Table.from_batches([batch])
-                chunk_keys = deduplicate_keys(
-                    chunk_tbl.select(old_key_cols).rename_columns(key_cols),
-                    key_cols,
-                )
-                key_chunks.append(chunk_keys)
-                buffered_key_rows += chunk_keys.num_rows
-                if self._exceeds_key_filter_cap(buffered_key_rows, len(key_cols)) or len(key_chunks) >= 32:
-                    merged_keys = deduplicate_keys(
-                        key_chunks[0] if len(key_chunks) == 1 else pa.concat_tables(key_chunks),
+            with SpillableArrowBuffer(self._spill_threshold(), prefix="keyed_upd") as spill_buf:
+                for batch in reader:
+                    if batch.num_rows == 0:
+                        continue
+                    chunk_tbl = pa.Table.from_batches([batch])
+                    chunk_keys = deduplicate_keys(
+                        chunk_tbl.select(old_key_cols).rename_columns(key_cols),
                         key_cols,
                     )
-                    key_chunks = [merged_keys]
-                    buffered_key_rows = merged_keys.num_rows
-                    if self._exceeds_key_filter_cap(buffered_key_rows, len(key_cols)):
-                        self._query.clear_registered_tables()
-                        return self._execute_full_cow(
-                            update_exp, target_table, iceberg_tbl, where_exp, update_assignments, with_exp=with_exp
+                    key_chunks.append(chunk_keys)
+                    buffered_key_rows += chunk_keys.num_rows
+                    if self._exceeds_key_filter_cap(buffered_key_rows, len(key_cols)) or len(key_chunks) >= 32:
+                        merged_keys = deduplicate_keys(
+                            key_chunks[0] if len(key_chunks) == 1 else pa.concat_tables(key_chunks),
+                            key_cols,
                         )
-                chunks.append(chunk_tbl)
+                        key_chunks = [merged_keys]
+                        buffered_key_rows = merged_keys.num_rows
+                        if self._exceeds_key_filter_cap(buffered_key_rows, len(key_cols)):
+                            self._query.clear_registered_tables()
+                            return self._execute_full_cow(
+                                update_exp, target_table, iceberg_tbl, where_exp, update_assignments, with_exp=with_exp
+                            )
+                    spill_buf.append(chunk_tbl)
 
-            if not chunks or not key_chunks:
-                return 0
-            unique_old = (
-                key_chunks[0]
-                if len(key_chunks) == 1
-                else deduplicate_keys(pa.concat_tables(key_chunks), key_cols)
-            )
-            if self._exceeds_key_filter_cap(len(unique_old), len(key_cols)):
-                self._query.clear_registered_tables()
-                return self._execute_full_cow(
-                    update_exp, target_table, iceberg_tbl, where_exp, update_assignments, with_exp=with_exp
+                if spill_buf.total_rows == 0 or not key_chunks:
+                    return 0
+                unique_old = (
+                    key_chunks[0]
+                    if len(key_chunks) == 1
+                    else deduplicate_keys(pa.concat_tables(key_chunks), key_cols)
                 )
-            result_df = chunks[0] if len(chunks) == 1 else pa.concat_tables(chunks)
-            overwrite_filter = build_null_safe_match_filter(unique_old, key_cols, deduplicated=True)
-            aligned_df = align_arrow_table_to_schema(
-                result_df.select(target_columns),
-                iceberg_tbl,
-                arrow_schema=arrow_schema,
-                iceberg_schema=iceberg_schema,
-            )
-            self._txn.stage(target_table, StagedOperation(
-                action=DMLOperation.OVERWRITE,
-                table=target_table,
-                data=aligned_df,
-                overwrite_filter=overwrite_filter,
-            ))
-            return aligned_df.num_rows
+                if self._exceeds_key_filter_cap(len(unique_old), len(key_cols)) or _has_inf_float32_keys(
+                    iceberg_schema, unique_old, key_cols
+                ):
+                    self._query.clear_registered_tables()
+                    return self._execute_full_cow(
+                        update_exp, target_table, iceberg_tbl, where_exp, update_assignments, with_exp=with_exp
+                    )
+                overwrite_filter = build_null_safe_match_filter(unique_old, key_cols, deduplicated=True)
+                self._query.clear_registered_tables()
+
+                savepoint = self._txn.snapshot_table_state(target_table)
+                written_rows = 0
+                first_chunk = True
+                try:
+                    for result_chunk in spill_buf.iter_tables():
+                        aligned_df = align_arrow_table_to_schema(
+                            result_chunk.select(target_columns),
+                            iceberg_tbl,
+                            arrow_schema=arrow_schema,
+                            iceberg_schema=iceberg_schema,
+                        )
+                        if aligned_df.num_rows == 0:
+                            continue
+                        written_rows += aligned_df.num_rows
+                        self._txn.stage(target_table, StagedOperation(
+                            action=DMLOperation.OVERWRITE if first_chunk else DMLOperation.APPEND,
+                            table=target_table,
+                            data=aligned_df,
+                            overwrite_filter=overwrite_filter if first_chunk else ALWAYS_TRUE,
+                        ))
+                        first_chunk = False
+                except Exception:
+                    self._txn.restore_table_state(target_table, savepoint)
+                    raise
+                return written_rows
         finally:
             self._query.clear_registered_tables()
 
@@ -1010,7 +1063,9 @@ class DMLExecutor:
 
             if len(matched_df) == 0:
                 return 0
-            if self._exceeds_key_filter_cap(len(matched_df), len(target_columns)):
+            if self._exceeds_key_filter_cap(len(matched_df), len(target_columns)) or _has_inf_float32_keys(
+                iceberg_schema, matched_df, target_columns
+            ):
                 return self._execute_full_cow(
                     parsed_exp, target_table, iceberg_tbl, where_exp, update_assignments, with_exp=with_exp
                 )
@@ -1160,13 +1215,18 @@ class DMLExecutor:
         finally:
             self._query.clear_registered_tables()
 
-    def execute_update(self, update_exp: exp.Update) -> int:
+    def execute_update(
+        self,
+        update_exp: exp.Update,
+        target_table: t.Optional[str] = None,
+        iceberg_tbl: t.Optional[PyIcebergTable] = None,
+    ) -> int:
         if update_exp.args.get("from_") or update_exp.args.get("from") or update_exp.args.get("joins"):
             raise NotImplementedError("UPDATE ... FROM / JOIN is not supported; use MERGE INTO instead.")
 
-        raw_target = IcebergSQLParser.extract_table_name(update_exp.this, self.dialect, lowercase=self._lowercase_identifiers)
-        iceberg_tbl = self._query.load_table(raw_target)
-        target_table = self._query.canonical_table_id(iceberg_tbl)
+        target_table, iceberg_tbl = self._resolve_target_table(
+            update_exp.this, target_table=target_table, iceberg_tbl=iceberg_tbl
+        )
 
         target_node: exp.Table = update_exp.this
         target_alias = target_node.alias_or_name
@@ -1322,17 +1382,9 @@ class DMLExecutor:
         _, preds, static_sql_preds, has_non_native_static_part = _build_static_partition_filters(
             iceberg_schema, static_partition_exprs
         )
-        if not has_non_native_static_part and preds:
-            filter_expr = preds[0]
-            for pred in preds[1:]:
-                filter_expr = And(filter_expr, pred)
-            bound_ok = False
-            try:
-                bind_iceberg_expr(iceberg_schema, filter_expr, case_sensitive=False)
-                bound_ok = True
-            except (ValueError, TypeError, AttributeError):
-                bound_ok = False
-            if bound_ok:
+        if not has_non_native_static_part:
+            filter_expr = _try_bind_static_partition_filter(iceberg_schema, preds)
+            if filter_expr is not None:
                 self._txn.stage(
                     target_table,
                     StagedOperation(action=DMLOperation.TRUNCATE, table=target_table, overwrite_filter=filter_expr),
@@ -1343,16 +1395,21 @@ class DMLExecutor:
             exp.and_(*static_sql_preds) if len(static_sql_preds) > 1 else static_sql_preds[0]
         )
         del_exp = exp.Delete(this=target_node.copy(), where=exp.Where(this=combined_sql_pred))
-        self.execute_delete(del_exp)
+        self.execute_delete(del_exp, target_table=target_table, iceberg_tbl=iceberg_tbl)
         return -1
 
-    def execute_delete(self, delete_exp: exp.Delete) -> int:
+    def execute_delete(
+        self,
+        delete_exp: exp.Delete,
+        target_table: t.Optional[str] = None,
+        iceberg_tbl: t.Optional[PyIcebergTable] = None,
+    ) -> int:
         if delete_exp.args.get("tables") or delete_exp.args.get("using") or delete_exp.args.get("joins"):
             raise NotImplementedError("DELETE ... USING / JOIN is not supported; use MERGE INTO or WHERE IN (SELECT ...) instead.")
 
-        raw_target = IcebergSQLParser.extract_table_name(delete_exp.this, self.dialect, lowercase=self._lowercase_identifiers)
-        iceberg_tbl = self._query.load_table(raw_target)
-        target_table = self._query.canonical_table_id(iceberg_tbl)
+        target_table, iceberg_tbl = self._resolve_target_table(
+            delete_exp.this, target_table=target_table, iceberg_tbl=iceberg_tbl
+        )
 
         where_exp = delete_exp.args.get("where")
         if not where_exp:
@@ -1407,9 +1464,10 @@ class DMLExecutor:
                 if target_node.alias
                 else ((target_node.catalog or "").lower(), (target_node.db or "").lower())
             )
+            s_unaliased = isinstance(source_node, exp.Table) and not source_node.alias
             s_qual = (
                 ("", "")
-                if (not isinstance(source_node, exp.Table) or source_node.alias)
+                if not s_unaliased
                 else ((source_node.catalog or "").lower(), (source_node.db or "").lower())
             )
             if t_qual == s_qual:
@@ -1417,6 +1475,15 @@ class DMLExecutor:
                     f"Ambiguous MERGE: target and source both resolve to alias '{target_alias}'. "
                     f"Please specify explicit aliases (e.g. 'MERGE INTO ... t USING ... s')."
                 )
+            t_quals = {t_qual}
+            if not target_node.alias and t_qual[1]:
+                t_quals.add(("", t_qual[1]))
+            s_quals = {s_qual}
+            if s_unaliased and s_qual[1]:
+                s_quals.add(("", s_qual[1]))
+            t_only = t_quals - s_quals
+            s_only = s_quals - t_quals
+
             target_alias, source_alias = "__merge_tgt", "__merge_src"
             for expr_root in (on_condition, whens_exp):
                 for col in expr_root.find_all(exp.Column):
@@ -1424,11 +1491,11 @@ class DMLExecutor:
                         if _is_column_shadowed_in_subquery(col, ta_lower, expr_root, qual_slot="table"):
                             continue
                         col_qual = ((col.catalog or "").lower(), (col.db or "").lower())
-                        if col_qual == t_qual:
+                        if col_qual in t_only:
                             col.set("table", exp.Identifier(this=target_alias, quoted=True))
                             col.args["db"] = None
                             col.args["catalog"] = None
-                        elif col_qual == s_qual:
+                        elif col_qual in s_only:
                             col.set("table", exp.Identifier(this=source_alias, quoted=True))
                             col.args["db"] = None
                             col.args["catalog"] = None
@@ -1436,10 +1503,10 @@ class DMLExecutor:
                         if _is_column_shadowed_in_subquery(col, ta_lower, expr_root, qual_slot="db"):
                             continue
                         col_qual = ("", (col.catalog or "").lower())
-                        if col_qual == t_qual:
+                        if col_qual in t_only:
                             col.set("db", exp.Identifier(this=target_alias, quoted=True))
                             col.args["catalog"] = None
-                        elif col_qual == s_qual:
+                        elif col_qual in s_only:
                             col.set("db", exp.Identifier(this=source_alias, quoted=True))
                             col.args["catalog"] = None
         else:
@@ -1617,7 +1684,7 @@ class DMLExecutor:
         target_row_filter: t.Optional[BooleanExpression],
         all_keys_tbl: pa.Table,
         overwrite_key_cols: t.List[str],
-        rows_to_write: t.List[pa.Table],
+        write_buffers: t.Sequence[SpillableArrowBuffer],
     ) -> None:
         full_target_tmp = target_temp_table
         if target_row_filter is not None:
@@ -1658,17 +1725,18 @@ class DMLExecutor:
                 ))
                 first_chunk = False
 
-            for tbl_chunk in rows_to_write:
-                if tbl_chunk.num_rows == 0:
-                    continue
-                has_data = True
-                self._txn.stage(target_table, StagedOperation(
-                    action=DMLOperation.OVERWRITE if first_chunk else DMLOperation.APPEND,
-                    table=target_table,
-                    data=tbl_chunk,
-                    overwrite_filter=ALWAYS_TRUE,
-                ))
-                first_chunk = False
+            for buf in write_buffers:
+                for tbl_chunk in buf.iter_tables():
+                    if tbl_chunk.num_rows == 0:
+                        continue
+                    has_data = True
+                    self._txn.stage(target_table, StagedOperation(
+                        action=DMLOperation.OVERWRITE if first_chunk else DMLOperation.APPEND,
+                        table=target_table,
+                        data=tbl_chunk,
+                        overwrite_filter=ALWAYS_TRUE,
+                    ))
+                    first_chunk = False
 
             if not has_data:
                 self._txn.stage(target_table, StagedOperation(
@@ -1840,6 +1908,17 @@ class DMLExecutor:
         if ctx.track_rids:
             ctx.handled_rids.update(rids)
 
+    @staticmethod
+    def _compact_merge_keys(ctx: _MergeContext, force: bool = False) -> None:
+        if not ctx.keys_to_overwrite or (not force and len(ctx.keys_to_overwrite) < 32):
+            return
+        combined = (
+            ctx.keys_to_overwrite[0]
+            if len(ctx.keys_to_overwrite) == 1
+            else pa.concat_tables(ctx.keys_to_overwrite)
+        )
+        ctx.keys_to_overwrite = [deduplicate_keys(combined, ctx.overwrite_key_cols)]
+
     def _execute_merge_delete_branch(
         self,
         ctx: _MergeContext,
@@ -1861,12 +1940,16 @@ class DMLExecutor:
             select_exp = select_exp.where(final_condition)
 
         self._register_merge_branch_tables(ctx, select_exp)
-        deleted_df = self._query.conn.sql(select_exp.sql(IcebergDuckDB)).to_arrow_table()
-        if len(deleted_df) > 0:
+        del_reader = self._query.conn.sql(select_exp.sql(IcebergDuckDB)).to_arrow_reader(self.batch_size)
+        for batch in del_reader:
+            if batch.num_rows == 0:
+                continue
+            deleted_df = pa.Table.from_batches([batch])
             if include_rid:
                 self._record_merge_rids(ctx, deleted_df[ctx.rid_col].to_pylist(), check_matched_cardinality)
             ctx.deleted_rows += len(deleted_df)
             ctx.keys_to_overwrite.append(deleted_df.select(ctx.overwrite_key_cols))
+            self._compact_merge_keys(ctx)
 
     def _parse_merge_update_assignments(
         self,
@@ -1941,19 +2024,33 @@ class DMLExecutor:
             select_exp = select_exp.where(final_condition)
 
         self._register_merge_branch_tables(ctx, select_exp)
-        result_df = self._query.conn.sql(select_exp.sql(IcebergDuckDB)).to_arrow_table()
-        if len(result_df) > 0:
-            if include_rid:
-                self._record_merge_rids(ctx, result_df[ctx.rid_col].to_pylist(), check_matched_cardinality)
-            ctx.keys_to_overwrite.append(result_df.select(old_key_aliases).rename_columns(ctx.overwrite_key_cols))
-            aligned_upd = align_arrow_table_to_schema(
-                result_df.select(ctx.target_columns),
-                ctx.iceberg_tbl,
-                arrow_schema=ctx.arrow_schema,
-                iceberg_schema=ctx.iceberg_schema,
-            )
-            ctx.mutated_rows += aligned_upd.num_rows
-            ctx.rows_to_write.append(aligned_upd)
+        upd_reader = self._query.conn.sql(select_exp.sql(IcebergDuckDB)).to_arrow_reader(self.batch_size)
+        branch_buf = SpillableArrowBuffer(self._spill_threshold(), prefix="merge_upd")
+        transferred = False
+        try:
+            for batch in upd_reader:
+                if batch.num_rows == 0:
+                    continue
+                result_df = pa.Table.from_batches([batch])
+                if include_rid:
+                    self._record_merge_rids(ctx, result_df[ctx.rid_col].to_pylist(), check_matched_cardinality)
+                ctx.keys_to_overwrite.append(result_df.select(old_key_aliases).rename_columns(ctx.overwrite_key_cols))
+                self._compact_merge_keys(ctx)
+                aligned_upd = align_arrow_table_to_schema(
+                    result_df.select(ctx.target_columns),
+                    ctx.iceberg_tbl,
+                    arrow_schema=ctx.arrow_schema,
+                    iceberg_schema=ctx.iceberg_schema,
+                )
+                if aligned_upd.num_rows > 0:
+                    branch_buf.append(aligned_upd)
+                    ctx.mutated_rows += aligned_upd.num_rows
+            if branch_buf.total_rows > 0:
+                ctx.write_buffers.append(branch_buf)
+                transferred = True
+        finally:
+            if not transferred:
+                branch_buf.close()
 
     def _parse_merge_insert_exprs(
         self,
@@ -2025,16 +2122,29 @@ class DMLExecutor:
             select_exp = select_exp.where(final_condition)
 
         self._register_merge_branch_tables(ctx, select_exp)
-        inserted_df = self._query.conn.sql(select_exp.sql(IcebergDuckDB)).to_arrow_table()
-        if len(inserted_df) > 0:
-            aligned_ins = align_arrow_table_to_schema(
-                inserted_df,
-                ctx.iceberg_tbl,
-                arrow_schema=ctx.arrow_schema,
-                iceberg_schema=ctx.iceberg_schema,
-            )
-            ctx.mutated_rows += aligned_ins.num_rows
-            ctx.rows_to_write.append(aligned_ins)
+        ins_reader = self._query.conn.sql(select_exp.sql(IcebergDuckDB)).to_arrow_reader(self.batch_size)
+        branch_buf = SpillableArrowBuffer(self._spill_threshold(), prefix="merge_ins")
+        transferred = False
+        try:
+            for batch in ins_reader:
+                if batch.num_rows == 0:
+                    continue
+                inserted_df = pa.Table.from_batches([batch])
+                aligned_ins = align_arrow_table_to_schema(
+                    inserted_df,
+                    ctx.iceberg_tbl,
+                    arrow_schema=ctx.arrow_schema,
+                    iceberg_schema=ctx.iceberg_schema,
+                )
+                if aligned_ins.num_rows > 0:
+                    branch_buf.append(aligned_ins)
+                    ctx.mutated_rows += aligned_ins.num_rows
+            if branch_buf.total_rows > 0:
+                ctx.write_buffers.append(branch_buf)
+                transferred = True
+        finally:
+            if not transferred:
+                branch_buf.close()
 
     def _execute_merge_group_per_branch(
         self,
@@ -2151,22 +2261,37 @@ class DMLExecutor:
             )
             self._register_merge_branch_tables(ctx, fused_sel)
 
+            group_buf = SpillableArrowBuffer(self._spill_threshold(), prefix="merge_fused")
+            transferred = False
+            group_rows = 0
             try:
-                fused_df = self._query.conn.sql(fused_sel.sql(IcebergDuckDB)).to_arrow_table()
+                fused_reader = self._query.conn.sql(fused_sel.sql(IcebergDuckDB)).to_arrow_reader(self.batch_size)
+                for batch in fused_reader:
+                    if batch.num_rows == 0:
+                        continue
+                    fused_df = pa.Table.from_batches([batch])
+                    aligned_ins = align_arrow_table_to_schema(
+                        fused_df.select(ctx.target_columns),
+                        ctx.iceberg_tbl,
+                        arrow_schema=ctx.arrow_schema,
+                        iceberg_schema=ctx.iceberg_schema,
+                    )
+                    if aligned_ins.num_rows > 0:
+                        group_buf.append(aligned_ins)
+                        group_rows += aligned_ins.num_rows
             except (duckdb.ConversionException, duckdb.BinderException):
+                group_buf.close()
                 self._execute_merge_group_per_branch(ctx, reachable, include_rid, check_matched_cardinality)
                 return
-
-            if len(fused_df) > 0:
-                aligned_ins = align_arrow_table_to_schema(
-                    fused_df.select(ctx.target_columns),
-                    ctx.iceberg_tbl,
-                    arrow_schema=ctx.arrow_schema,
-                    iceberg_schema=ctx.iceberg_schema,
-                )
-                ctx.mutated_rows += aligned_ins.num_rows
-                ctx.rows_to_write.append(aligned_ins)
-            return
+            else:
+                if group_buf.total_rows > 0:
+                    ctx.mutated_rows += group_rows
+                    ctx.write_buffers.append(group_buf)
+                    transferred = True
+                return
+            finally:
+                if not transferred:
+                    group_buf.close()
 
         delete_ids = [b.branch_id for b in active if b.action_kind == "DELETE"]
         update_ids = [b.branch_id for b in active if b.action_kind == "UPDATE"]
@@ -2210,37 +2335,59 @@ class DMLExecutor:
         )
         self._register_merge_branch_tables(ctx, fused_sel)
 
+        group_buf = SpillableArrowBuffer(self._spill_threshold(), prefix="merge_fused")
+        transferred = False
+        group_keys: t.List[pa.Table] = []
+        group_rids: t.List[int] = []
+        group_deleted = 0
+        group_mutated = 0
+        del_id_arr = pa.array(delete_ids, type=pa.int64()) if delete_ids else None
+        upd_id_arr = pa.array(update_ids, type=pa.int64()) if update_ids else None
         try:
-            fused_df = self._query.conn.sql(fused_sel.sql(IcebergDuckDB)).to_arrow_table()
+            fused_reader = self._query.conn.sql(fused_sel.sql(IcebergDuckDB)).to_arrow_reader(self.batch_size)
+            for batch in fused_reader:
+                if batch.num_rows == 0:
+                    continue
+                fused_df = pa.Table.from_batches([batch])
+                if include_rid:
+                    group_rids.extend(fused_df[ctx.rid_col].to_pylist())
+                branch_arr = fused_df.column(branch_col)
+                if del_id_arr is not None:
+                    del_df = fused_df.filter(pc.is_in(branch_arr, value_set=del_id_arr))
+                    if len(del_df) > 0:
+                        group_deleted += len(del_df)
+                        group_keys.append(del_df.select(old_key_aliases).rename_columns(ctx.overwrite_key_cols))
+                if upd_id_arr is not None:
+                    upd_df = fused_df.filter(pc.is_in(branch_arr, value_set=upd_id_arr))
+                    if len(upd_df) > 0:
+                        group_keys.append(upd_df.select(old_key_aliases).rename_columns(ctx.overwrite_key_cols))
+                        aligned_upd = align_arrow_table_to_schema(
+                            upd_df.select(ctx.target_columns),
+                            ctx.iceberg_tbl,
+                            arrow_schema=ctx.arrow_schema,
+                            iceberg_schema=ctx.iceberg_schema,
+                        )
+                        if aligned_upd.num_rows > 0:
+                            group_buf.append(aligned_upd)
+                            group_mutated += aligned_upd.num_rows
         except (duckdb.ConversionException, duckdb.BinderException):
+            group_buf.close()
             self._execute_merge_group_per_branch(ctx, reachable, include_rid, check_matched_cardinality)
             return
-
-        if len(fused_df) == 0:
-            return
-        if include_rid:
-            self._record_merge_rids(ctx, fused_df[ctx.rid_col].to_pylist(), check_matched_cardinality)
-
-        branch_arr = fused_df.column(branch_col)
-        if delete_ids:
-            del_mask = pc.is_in(branch_arr, value_set=pa.array(delete_ids, type=pa.int64()))
-            del_df = fused_df.filter(del_mask)
-            if len(del_df) > 0:
-                ctx.deleted_rows += len(del_df)
-                ctx.keys_to_overwrite.append(del_df.select(old_key_aliases).rename_columns(ctx.overwrite_key_cols))
-        if update_ids:
-            upd_mask = pc.is_in(branch_arr, value_set=pa.array(update_ids, type=pa.int64()))
-            upd_df = fused_df.filter(upd_mask)
-            if len(upd_df) > 0:
-                ctx.keys_to_overwrite.append(upd_df.select(old_key_aliases).rename_columns(ctx.overwrite_key_cols))
-                aligned_upd = align_arrow_table_to_schema(
-                    upd_df.select(ctx.target_columns),
-                    ctx.iceberg_tbl,
-                    arrow_schema=ctx.arrow_schema,
-                    iceberg_schema=ctx.iceberg_schema,
-                )
-                ctx.mutated_rows += aligned_upd.num_rows
-                ctx.rows_to_write.append(aligned_upd)
+        else:
+            if include_rid and group_rids:
+                self._record_merge_rids(ctx, group_rids, check_matched_cardinality)
+            ctx.deleted_rows += group_deleted
+            ctx.mutated_rows += group_mutated
+            if group_keys:
+                ctx.keys_to_overwrite.extend(group_keys)
+                self._compact_merge_keys(ctx)
+            if group_buf.total_rows > 0:
+                ctx.write_buffers.append(group_buf)
+                transferred = True
+        finally:
+            if not transferred:
+                group_buf.close()
 
     def _collect_keyless_merge_survivors(
         self,
@@ -2266,16 +2413,28 @@ class DMLExecutor:
                 kind="ANTI",
             ))
         )
-        survivors = self._query.conn.sql(survivor_query.sql(IcebergDuckDB)).to_arrow_table()
-        if len(survivors) > 0:
-            ctx.rows_to_write.append(
-                align_arrow_table_to_schema(
-                    survivors,
-                    ctx.iceberg_tbl,
-                    arrow_schema=ctx.arrow_schema,
-                    iceberg_schema=ctx.iceberg_schema,
+        surv_reader = self._query.conn.sql(survivor_query.sql(IcebergDuckDB)).to_arrow_reader(self.batch_size)
+        surv_buf = SpillableArrowBuffer(self._spill_threshold(), prefix="merge_surv")
+        transferred = False
+        try:
+            for batch in surv_reader:
+                if batch.num_rows == 0:
+                    continue
+                survivors = pa.Table.from_batches([batch])
+                surv_buf.append(
+                    align_arrow_table_to_schema(
+                        survivors,
+                        ctx.iceberg_tbl,
+                        arrow_schema=ctx.arrow_schema,
+                        iceberg_schema=ctx.iceberg_schema,
+                    )
                 )
-            )
+            if surv_buf.total_rows > 0:
+                ctx.write_buffers.append(surv_buf)
+                transferred = True
+        finally:
+            if not transferred:
+                surv_buf.close()
 
     def _stage_merge_mutations(
         self,
@@ -2283,14 +2442,8 @@ class DMLExecutor:
         target_temp_table: str,
         target_row_filter: t.Optional[BooleanExpression],
     ) -> None:
-        all_keys_tbl = (
-            deduplicate_keys(
-                ctx.keys_to_overwrite[0] if len(ctx.keys_to_overwrite) == 1 else pa.concat_tables(ctx.keys_to_overwrite),
-                ctx.overwrite_key_cols,
-            )
-            if ctx.keys_to_overwrite
-            else None
-        )
+        self._compact_merge_keys(ctx, force=True)
+        all_keys_tbl = ctx.keys_to_overwrite[0] if ctx.keys_to_overwrite else None
         if ctx.track_rids and all_keys_tbl is not None and len(all_keys_tbl) > 0:
             self._collect_keyless_merge_survivors(ctx, target_temp_table, all_keys_tbl)
 
@@ -2298,6 +2451,7 @@ class DMLExecutor:
         if all_keys_tbl is not None and (
             _has_non_filterable_key_cols(ctx.iceberg_schema, ctx.overwrite_key_cols)
             or self._exceeds_key_filter_cap(len(all_keys_tbl), len(ctx.overwrite_key_cols))
+            or _has_inf_float32_keys(ctx.iceberg_schema, all_keys_tbl, ctx.overwrite_key_cols)
         ):
             self._stage_merge_full_cow(
                 ctx.target_table,
@@ -2309,7 +2463,7 @@ class DMLExecutor:
                 target_row_filter,
                 all_keys_tbl,
                 ctx.overwrite_key_cols,
-                ctx.rows_to_write,
+                ctx.write_buffers,
             )
             return
 
@@ -2318,30 +2472,53 @@ class DMLExecutor:
             if all_keys_tbl is not None
             else None
         )
-        combined_data = (
-            pa.concat_tables(ctx.rows_to_write)
-            if len(ctx.rows_to_write) > 1
-            else (ctx.rows_to_write[0] if ctx.rows_to_write else None)
-        )
+        has_write_rows = any(buf.total_rows > 0 for buf in ctx.write_buffers)
 
-        # Stage MERGE operations at once
-        if combined_filter is not None and combined_data is not None:
-            self._txn.stage(ctx.target_table, StagedOperation(
-                action=DMLOperation.OVERWRITE, table=ctx.target_table, data=combined_data, overwrite_filter=combined_filter
-            ))
+        if combined_filter is not None and has_write_rows:
+            savepoint = self._txn.snapshot_table_state(ctx.target_table)
+            first_chunk = True
+            try:
+                for buf in ctx.write_buffers:
+                    for tbl_chunk in buf.iter_tables():
+                        if tbl_chunk.num_rows == 0:
+                            continue
+                        self._txn.stage(ctx.target_table, StagedOperation(
+                            action=DMLOperation.OVERWRITE if first_chunk else DMLOperation.APPEND,
+                            table=ctx.target_table,
+                            data=tbl_chunk,
+                            overwrite_filter=combined_filter if first_chunk else ALWAYS_TRUE,
+                        ))
+                        first_chunk = False
+            except Exception:
+                self._txn.restore_table_state(ctx.target_table, savepoint)
+                raise
         elif combined_filter is not None:
             self._txn.stage(ctx.target_table, StagedOperation(
                 action=DMLOperation.TRUNCATE, table=ctx.target_table, overwrite_filter=combined_filter
             ))
-        elif combined_data is not None:
-            self._txn.stage(ctx.target_table, StagedOperation(
-                action=DMLOperation.APPEND, table=ctx.target_table, data=combined_data
-            ))
+        elif has_write_rows:
+            savepoint = self._txn.snapshot_table_state(ctx.target_table)
+            try:
+                for buf in ctx.write_buffers:
+                    for tbl_chunk in buf.iter_tables():
+                        if tbl_chunk.num_rows > 0:
+                            self._txn.stage(ctx.target_table, StagedOperation(
+                                action=DMLOperation.APPEND, table=ctx.target_table, data=tbl_chunk
+                            ))
+            except Exception:
+                self._txn.restore_table_state(ctx.target_table, savepoint)
+                raise
 
-    def execute_merge(self, merge_exp: exp.Merge, df: t.Optional[DataFrame] = None) -> int:
-        raw_target = IcebergSQLParser.extract_table_name(merge_exp.this, self.dialect, lowercase=self._lowercase_identifiers)
-        iceberg_tbl = self._query.load_table(raw_target)
-        target_table = self._query.canonical_table_id(iceberg_tbl)
+    def execute_merge(
+        self,
+        merge_exp: exp.Merge,
+        df: t.Optional[DataFrame] = None,
+        target_table: t.Optional[str] = None,
+        iceberg_tbl: t.Optional[PyIcebergTable] = None,
+    ) -> int:
+        target_table, iceberg_tbl = self._resolve_target_table(
+            merge_exp.this, target_table=target_table, iceberg_tbl=iceberg_tbl
+        )
         iceberg_schema = iceberg_tbl.schema()
         arrow_schema = iceberg_schema.as_arrow()
 
@@ -2508,6 +2685,10 @@ class DMLExecutor:
             self._stage_merge_mutations(ctx, target_temp_table, target_row_filter)
             return ctx.mutated_rows + ctx.deleted_rows
         finally:
+            if "ctx" in locals():
+                for buf in ctx.write_buffers:
+                    buf.close()
+                ctx.write_buffers.clear()
             self._query.clear_registered_tables()
 
 def _is_true(cond: exp.Expression) -> exp.Expression:
@@ -2738,11 +2919,16 @@ def _build_static_partition_filters(
             and isinstance(val, float)
             and math.isnan(val)
         )
-        is_non_native_part = isinstance(field.field_type, UUIDType) or is_nan_part or "." in field.name
+        is_non_finite_float = (
+            isinstance(field.field_type, (FloatType, DoubleType))
+            and isinstance(val, float)
+            and not math.isfinite(val)
+        )
+        is_non_native_part = isinstance(field.field_type, UUIDType) or is_non_finite_float or "." in field.name
         is_finite_float_part = (
             isinstance(field.field_type, (FloatType, DoubleType))
             and val is not None
-            and not is_nan_part
+            and not is_non_finite_float
         )
         if is_non_native_part:
             has_non_native_static_part = True
@@ -2766,6 +2952,31 @@ def _build_static_partition_filters(
                 else:
                     static_sql_preds.append(exp.EQ(this=_qcol(field.name), expression=p_val_expr.copy()))
     return static_partitions, preds, static_sql_preds, has_non_native_static_part
+
+
+def _try_bind_static_partition_filter(
+    iceberg_schema: t.Any,
+    preds: t.List[BooleanExpression],
+) -> t.Optional[BooleanExpression]:
+    if not preds:
+        return None
+    filter_expr = preds[0]
+    for pred in preds[1:]:
+        filter_expr = And(filter_expr, pred)
+    try:
+        bind_iceberg_expr(iceberg_schema, filter_expr, case_sensitive=False)
+        return filter_expr
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _has_inf_float32_keys(schema: t.Any, tbl: pa.Table, cols: t.Sequence[str]) -> bool:
+    """PyIceberg 0.12 folds DoubleLiteral(±inf).to(FloatType()) to AlwaysFalse; route to full CoW."""
+    return any(
+        isinstance(schema.find_field(c, case_sensitive=False).field_type, FloatType)
+        and bool(pc.any(pc.is_inf(tbl.column(c))).as_py())
+        for c in cols
+    )
 
 
 def _has_unfilterable_dml_cols(schema: t.Any, cols: t.Sequence[str]) -> bool:

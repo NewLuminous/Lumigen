@@ -1,4 +1,6 @@
 from __future__ import annotations
+import os
+import tempfile
 import typing as t
 import binascii
 import datetime
@@ -14,9 +16,26 @@ if t.TYPE_CHECKING:
 
 from utils.collections import SQLIdentifierSet
 
+DEFAULT_SPILL_THRESHOLD_BYTES = 128 * 1024 * 1024
+TEMP_DIR_PREFIX = "lumigen_"
+
+
+def make_temp_dir_prefix(label: str) -> str:
+    clean = label.strip("_")
+    return f"{TEMP_DIR_PREFIX}{clean}_" if clean else TEMP_DIR_PREFIX
+
 
 def _is_uuid_type(dtype: pa.DataType) -> bool:
     return getattr(dtype, "extension_name", None) == "arrow.uuid"
+
+
+def _is_binary_like(dtype: pa.DataType) -> bool:
+    return (
+        pa.types.is_fixed_size_binary(dtype)
+        or pa.types.is_binary(dtype)
+        or pa.types.is_large_binary(dtype)
+        or pa.types.is_binary_view(dtype)
+    )
 
 
 def _parse_uuid_bytes(v: str) -> bytes:
@@ -157,20 +176,29 @@ def _compact_masked_list_children(
 
     new_lengths = pc.if_else(null_mask, pa.scalar(0, type=offsets.type), lengths)
     new_offsets = pa.concat_arrays([pa.array([0], type=offsets.type), pc.cumulative_sum(new_lengths)])
-    valid_runs: t.List[t.Tuple[int, int]] = []
-    for is_null, s, e in zip(null_mask.to_pylist(), starts.to_pylist(), ends.to_pylist()):
-        if is_null or s == e:
-            continue
-        if valid_runs and valid_runs[-1][1] == s:
-            valid_runs[-1] = (valid_runs[-1][0], e)
-        else:
-            valid_runs.append((s, e))
+    keep = pc.and_(pc.invert(null_mask), pc.greater(lengths, 0))
+    keep_starts = pc.filter(starts, keep)
+    keep_ends = pc.filter(ends, keep)
+    n_keep = len(keep_starts)
+    if n_keep == 0:
+        return new_offsets, [_empty_arrow_array(ch.type) for ch in children]
+    if n_keep == 1:
+        s0, e0 = keep_starts[0].as_py(), keep_ends[0].as_py()
+        return new_offsets, [ch.slice(s0, e0 - s0) for ch in children]
+
+    is_break = pc.not_equal(keep_starts[1:], keep_ends[:-1])
+    start_mask = pa.concat_arrays([pa.array([True], type=pa.bool_()), is_break])
+    end_mask = pa.concat_arrays([is_break, pa.array([True], type=pa.bool_())])
+    valid_runs = list(
+        zip(
+            pc.filter(keep_starts, start_mask).to_pylist(),
+            pc.filter(keep_ends, end_mask).to_pylist(),
+        )
+    )
 
     compacted: t.List[pa.Array] = []
     for ch in children:
-        if not valid_runs:
-            compacted.append(_empty_arrow_array(ch.type))
-        elif len(valid_runs) == 1:
+        if len(valid_runs) == 1:
             s, e = valid_runs[0]
             compacted.append(ch.slice(s, e - s))
         else:
@@ -592,12 +620,7 @@ def cast_array_to_type(
     if _is_uuid_type(target_type):
         if pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type) or pa.types.is_string_view(arr.type):
             return _cast_string_array_to_uuid(arr, target_type)
-        if (
-            pa.types.is_fixed_size_binary(arr.type)
-            or pa.types.is_binary(arr.type)
-            or pa.types.is_large_binary(arr.type)
-            or pa.types.is_binary_view(arr.type)
-        ):
+        if _is_binary_like(arr.type):
             storage = arr if arr.type == pa.binary(16) else arr.cast(pa.binary(16))
             return pa.ExtensionArray.from_storage(target_type, storage)
     if _is_uuid_type(arr.type) and (
@@ -609,10 +632,7 @@ def cast_array_to_type(
     if pa.types.is_time(target_type) and (
         pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type) or pa.types.is_string_view(arr.type)
     ):
-        return pa.array(
-            [_parse_iso_time(v) if v is not None else None for v in arr.to_pylist()],
-            type=target_type,
-        )
+        return _cast_string_array_to_time(arr, target_type)
     if pa.types.is_timestamp(arr.type) and pa.types.is_timestamp(target_type):
         if arr.type.unit == "ns" and target_type.unit == "us":
             return arr.cast(target_type, safe=False)
@@ -709,6 +729,219 @@ def cast_array_to_type(
     return arr.cast(target_type)
 
 
+def _cast_string_array_to_time(arr: pa.Array, target_type: pa.DataType) -> pa.Array:
+    """Vectorized ISO-8601 time string cast with Python fallback for >9 fractional digits."""
+    str_arr = arr.cast(pa.string()) if pa.types.is_string_view(arr.type) else arr
+    try:
+        trimmed = pc.utf8_trim_whitespace(str_arr)
+        joined = pc.binary_join_element_wise(
+            pa.scalar("1970-01-01T", type=trimmed.type),
+            trimmed,
+            pa.scalar("", type=trimmed.type),
+        )
+        if pa.types.is_time64(target_type):
+            ts = joined.cast(pa.timestamp("ns"))
+            if target_type.unit == "us":
+                return ts.cast(pa.timestamp("us"), safe=False).cast(target_type)
+            return ts.cast(target_type)
+        return joined.cast(pa.timestamp(target_type.unit)).cast(target_type)
+    except pa.ArrowInvalid:
+        return pa.array(
+            [_parse_iso_time(v) if v is not None else None for v in arr.to_pylist()],
+            type=target_type,
+        )
+
+
+class SpillableArrowBuffer:
+    """Buffers Arrow tables in memory up to threshold_bytes, then spills to an Arrow IPC file."""
+
+    def __init__(self, threshold_bytes: int, prefix: str = "spill") -> None:
+        self._threshold = threshold_bytes if threshold_bytes > 0 else DEFAULT_SPILL_THRESHOLD_BYTES
+        self._prefix = make_temp_dir_prefix(prefix)
+        self._schema: t.Optional[pa.Schema] = None
+        self._chunks: t.List[pa.Table] = []
+        self._total_rows = 0
+        self._total_bytes = 0
+        self._tmp_dir: t.Optional[tempfile.TemporaryDirectory] = None
+        self._ipc_path: t.Optional[str] = None
+        self._ipc_writer: t.Any = None
+        self._active_iters: t.Set[t.Iterator[t.Any]] = set()
+
+    @property
+    def total_rows(self) -> int:
+        return self._total_rows
+
+    @property
+    def total_bytes(self) -> int:
+        return self._total_bytes
+
+    @property
+    def spilled(self) -> bool:
+        return self._ipc_path is not None
+
+    @property
+    def schema(self) -> t.Optional[pa.Schema]:
+        return self._schema
+
+    def _spill_to_disk(self) -> None:
+        assert self._schema is not None
+        self._tmp_dir = tempfile.TemporaryDirectory(prefix=self._prefix)
+        self._ipc_path = os.path.join(self._tmp_dir.name, "staged.arrow")
+        self._ipc_writer = pa.ipc.new_file(self._ipc_path, self._schema)
+        for chunk in self._chunks:
+            for batch in chunk.to_batches():
+                if batch.num_rows > 0:
+                    self._ipc_writer.write_batch(batch)
+        self._chunks.clear()
+
+    def append(self, chunk: pa.Table) -> None:
+        if chunk.num_rows == 0:
+            return
+        if self._schema is None:
+            self._schema = chunk.schema
+        elif chunk.schema != self._schema:
+            chunk = chunk.cast(self._schema)
+        self._total_rows += chunk.num_rows
+        self._total_bytes += chunk.nbytes
+        if self._ipc_writer is not None:
+            for batch in chunk.to_batches():
+                if batch.num_rows > 0:
+                    self._ipc_writer.write_batch(batch)
+            return
+        self._chunks.append(chunk)
+        if self._total_bytes > self._threshold:
+            self._spill_to_disk()
+
+    def finalize(self) -> None:
+        if self._ipc_writer is not None:
+            self._ipc_writer.close()
+            self._ipc_writer = None
+
+    def to_table(self) -> t.Optional[pa.Table]:
+        self.finalize()
+        if self._total_rows == 0:
+            return None
+        if not self.spilled:
+            return self._chunks[0] if len(self._chunks) == 1 else pa.concat_tables(self._chunks)
+        tables = list(self.iter_tables())
+        return tables[0] if len(tables) == 1 else pa.concat_tables(tables)
+
+    def _iter_raw_batches(self) -> t.Iterator[pa.RecordBatch]:
+        self.finalize()
+        if self._total_rows == 0 or self._schema is None:
+            return
+        if not self.spilled:
+            for chunk in self._chunks:
+                for batch in chunk.to_batches():
+                    if batch.num_rows > 0:
+                        yield batch
+            return
+        assert self._ipc_path is not None
+        with pa.ipc.open_file(self._ipc_path) as ipc_reader:
+            for idx in range(ipc_reader.num_record_batches):
+                batch = ipc_reader.get_batch(idx)
+                if batch.num_rows > 0:
+                    yield batch
+
+    def iter_tables(self, max_chunk_bytes: t.Optional[int] = None) -> t.Iterator[pa.Table]:
+        self.finalize()
+        if self._total_rows == 0 or self._schema is None:
+            return iter(())
+        schema = self._schema
+        chunks_snapshot = list(self._chunks)
+
+        def _gen() -> t.Iterator[pa.Table]:
+            try:
+                if max_chunk_bytes is None:
+                    if not self.spilled:
+                        for chunk in chunks_snapshot:
+                            if chunk.num_rows > 0:
+                                yield chunk
+                        return
+                    assert self._ipc_path is not None
+                    with pa.ipc.open_file(self._ipc_path) as ipc_reader:
+                        for idx in range(ipc_reader.num_record_batches):
+                            batch = ipc_reader.get_batch(idx)
+                            if batch.num_rows > 0:
+                                yield pa.Table.from_batches([batch], schema=schema)
+                    return
+
+                pending: t.List[pa.Table] = []
+                pending_bytes = 0
+                raw_gen = self._iter_raw_batches()
+                self._active_iters.add(raw_gen)
+                try:
+                    for batch in raw_gen:
+                        tbl = pa.Table.from_batches([batch], schema=schema)
+                        pending.append(tbl)
+                        pending_bytes += tbl.nbytes
+                        if pending_bytes >= max_chunk_bytes:
+                            yield pending[0] if len(pending) == 1 else pa.concat_tables(pending)
+                            pending.clear()
+                            pending_bytes = 0
+                    if pending:
+                        yield pending[0] if len(pending) == 1 else pa.concat_tables(pending)
+                finally:
+                    self._active_iters.discard(raw_gen)
+                    raw_gen.close()
+            finally:
+                self._active_iters.discard(gen)
+
+        gen = _gen()
+        self._active_iters.add(gen)
+        return gen
+
+    def to_record_batch_reader(self, empty_schema: t.Optional[pa.Schema] = None) -> pa.RecordBatchReader:
+        self.finalize()
+        target_schema = self._schema or empty_schema
+        if target_schema is None:
+            raise ValueError("Cannot build RecordBatchReader from an empty SpillableArrowBuffer without schema.")
+        if self._total_rows == 0:
+            return pa.RecordBatchReader.from_batches(target_schema, ())
+
+        gen = self._iter_raw_batches()
+        self._active_iters.add(gen)
+
+        def _tracked() -> t.Iterator[pa.RecordBatch]:
+            try:
+                yield from gen
+            finally:
+                self._active_iters.discard(gen)
+                self._active_iters.discard(outer)
+                gen.close()
+
+        outer = _tracked()
+        self._active_iters.add(outer)
+        return pa.RecordBatchReader.from_batches(target_schema, outer)
+
+    def close(self) -> None:
+        for it in list(self._active_iters):
+            try:
+                close_fn = getattr(it, "close", None)
+                if close_fn is not None:
+                    close_fn()
+            except Exception:
+                pass
+        self._active_iters.clear()
+        if self._ipc_writer is not None:
+            try:
+                self._ipc_writer.close()
+            except Exception:
+                pass
+            self._ipc_writer = None
+        self._chunks.clear()
+        self._ipc_path = None
+        if self._tmp_dir is not None:
+            self._tmp_dir.cleanup()
+            self._tmp_dir = None
+
+    def __enter__(self) -> SpillableArrowBuffer:
+        return self
+
+    def __exit__(self, exc_type: t.Any, exc_val: t.Any, exc_tb: t.Any) -> None:
+        self.close()
+
+
 def repeat_arrow_scalar(val: t.Any, num_rows: int, target_type: pa.DataType) -> pa.Array:
     """Builds a constant Arrow array in C++ by casting once and repeating the typed scalar."""
     if val is None:
@@ -757,7 +990,7 @@ def repeat_arrow_scalar(val: t.Any, num_rows: int, target_type: pa.DataType) -> 
             )[0]
         return pa.repeat(typed_scalar, num_rows)
     if isinstance(val, UUID):
-        val = val.bytes if (pa.types.is_fixed_size_binary(target_type) or pa.types.is_binary(target_type)) else str(val)
+        val = val.bytes if _is_binary_like(target_type) else str(val)
     elif isinstance(val, str) and pa.types.is_time(target_type):
         val = _parse_iso_time(val)
     typed_scalar = cast_array_to_type(pa.array([val]), target_type)[0]

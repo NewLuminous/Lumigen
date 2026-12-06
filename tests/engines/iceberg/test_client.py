@@ -1356,6 +1356,112 @@ class TestIcebergClientAndConnection(IcebergTestCase):
         self.cursor.execute("SELECT id FROM db.rep_loc ORDER BY id")
         self.assertEqual(self.cursor.fetchall(), [(42,), (43,)])
 
+    def test_create_view_referencing_table_in_hyphenated_namespace(self):
+        self.cursor.execute("CREATE DATABASE `my-db`")
+        self.cursor.execute("CREATE TABLE `my-db`.t (id INT)")
+        self.cursor.execute("INSERT INTO `my-db`.t VALUES (1)")
+        self.cursor.execute("CREATE VIEW db.v AS SELECT id FROM t")
+        self.cursor.execute("SELECT * FROM db.v")
+        self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+    def test_execute_tokenizes_once_and_resolves_dml_target_once(self):
+        import sqlglot
+        import engines.iceberg.parser as parser_mod
+
+        self.cursor.execute("CREATE TABLE db.opt_cnt (id INT, v INT)")
+        self.cursor.execute("INSERT INTO db.opt_cnt VALUES (1, 10), (2, 20)")
+
+        for label, sql in [
+            ("select", "SELECT id, v FROM db.opt_cnt ORDER BY id"),
+            ("update", "UPDATE db.opt_cnt SET v = v + 1 WHERE id = 1"),
+            ("delete", "DELETE FROM db.opt_cnt WHERE id = 2"),
+            ("merge", "MERGE INTO db.opt_cnt t USING (SELECT 1 AS id, 99 AS v) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v"),
+        ]:
+            with self.subTest(stmt=label):
+                tok_calls = 0
+                orig_tok = sqlglot.tokenize
+
+                def _spy_tok(*args, **kwargs):
+                    nonlocal tok_calls
+                    tok_calls += 1
+                    return orig_tok(*args, **kwargs)
+
+                cat_load_calls = 0
+                orig_cat_load = self.catalog.load_table
+
+                def _spy_cat_load(ident, *args, **kwargs):
+                    nonlocal cat_load_calls
+                    if str(ident).endswith("opt_cnt"):
+                        cat_load_calls += 1
+                    return orig_cat_load(ident, *args, **kwargs)
+
+                with (
+                    patch.object(parser_mod, "tokenize", side_effect=_spy_tok),
+                    patch("engines.iceberg.client.tokenize", side_effect=_spy_tok),
+                    patch.object(self.catalog, "load_table", side_effect=_spy_cat_load),
+                ):
+                    if label in ("update", "delete", "merge"):
+                        dml_method = f"execute_{label}"
+                        with patch.object(
+                            self.cursor._dml, dml_method, wraps=getattr(self.cursor._dml, dml_method)
+                        ) as spy_dml:
+                            self.cursor.execute(sql)
+                            self.assertIsNotNone(spy_dml.call_args.kwargs.get("target_table"))
+                            self.assertIsNotNone(spy_dml.call_args.kwargs.get("iceberg_tbl"))
+                    else:
+                        self.cursor.execute(sql)
+
+                self.assertEqual(tok_calls, 2)
+                self.assertEqual(cat_load_calls, 1)
+
+    def test_create_or_replace_view_prefers_atomic_replace_view(self):
+        self.cursor.execute("CREATE TABLE db.v_at_src (id INT, v STRING)")
+        self.cursor.execute("INSERT INTO db.v_at_src VALUES (1, 'old')")
+        self.cursor.execute("CREATE VIEW db.v_at AS SELECT id, v FROM db.v_at_src")
+
+        replace_calls = []
+
+        def _pure_atomic_replace(identifier, schema, view_version, properties=None):
+            replace_calls.append(identifier)
+            parts = self.catalog._norm_ident(identifier)
+            self.catalog._views.pop(parts, None)
+            return self.catalog.create_view(identifier, schema, view_version, properties=properties or {})
+
+        with (
+            patch.object(self.catalog, "replace_view", create=True, side_effect=_pure_atomic_replace),
+            patch.object(self.catalog, "drop_view", side_effect=AssertionError("drop_view should not be called")),
+        ):
+            self.cursor.execute("CREATE OR REPLACE VIEW db.v_at AS SELECT id, 'new' AS v FROM db.v_at_src")
+
+        self.assertEqual(len(replace_calls), 1)
+        self.cursor.execute("SELECT id, v FROM db.v_at")
+        self.assertEqual(self.cursor.fetchall(), [(1, "new")])
+
+        with patch.object(self.catalog, "replace_view", create=True, side_effect=NotImplementedError("unsupported")):
+            self.cursor.execute("CREATE OR REPLACE VIEW db.v_at AS SELECT id, 'fallback' AS v FROM db.v_at_src")
+        self.cursor.execute("SELECT id, v FROM db.v_at")
+        self.assertEqual(self.cursor.fetchall(), [(1, "fallback")])
+
+    def test_self_referencing_ctas_replace_spills_when_exceeding_flush_threshold(self):
+        self.cursor.execute("CREATE TABLE db.self_rep (id INT, payload STRING)")
+        self.cursor.execute(
+            "INSERT INTO db.self_rep SELECT CAST(i AS INT), REPEAT('p', 40) FROM range(30) AS r(i)"
+        )
+
+        low_cur = self.make_cursor(flush_threshold_bytes=128)
+        low_cur._query.batch_size = 5
+        try:
+            # Populate query engine cache so replace path sees cached self-reference
+            low_cur.execute("SELECT COUNT(*) FROM db.self_rep")
+            self.assertEqual(low_cur.fetchone()[0], 30)
+            low_cur.execute(
+                "CREATE OR REPLACE TABLE db.self_rep AS SELECT id, payload FROM db.self_rep WHERE id >= 10"
+            )
+            low_cur.execute("SELECT COUNT(*), MIN(id), MAX(id) FROM db.self_rep")
+            self.assertEqual(low_cur.fetchall(), [(20, 10, 29)])
+        finally:
+            low_cur.close()
+
 
 if __name__ == "__main__":
     unittest.main()

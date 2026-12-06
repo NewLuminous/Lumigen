@@ -1699,6 +1699,132 @@ class TestIcebergDML(IcebergTestCase):
         finally:
             low_cur.close()
 
+    def test_autocommit_update_after_add_column(self):
+        self.cursor.execute("CREATE TABLE db.t (id INT, s STRING)")
+        self.cursor.execute("INSERT INTO db.t VALUES (1, 'a')")
+        self.cursor.execute("ALTER TABLE db.t ADD COLUMN extra INT")
+
+        self.cursor.execute("UPDATE db.t SET s = 'updated' WHERE id = 1")
+        self.cursor.execute("SELECT * FROM db.t")
+        self.assertEqual(self.cursor.fetchall(), [(1, "updated", None)])
+
+    def test_autocommit_merge_after_add_column(self):
+        self.cursor.execute("CREATE TABLE db.t (id INT, s STRING)")
+        self.cursor.execute("INSERT INTO db.t VALUES (1, 'a')")
+        self.cursor.execute("ALTER TABLE db.t ADD COLUMN extra INT")
+
+        self.cursor.execute(
+            "MERGE INTO db.t t USING (SELECT 1 AS id, 'updated' AS s) s "
+            "ON t.id = s.id WHEN MATCHED THEN UPDATE SET s = s.s"
+        )
+        self.cursor.execute("SELECT * FROM db.t")
+        self.assertEqual(self.cursor.fetchall(), [(1, "updated", None)])
+
+    def test_autocommit_non_native_delete_after_add_column(self):
+        self.cursor.execute("CREATE TABLE db.t (id INT, s STRING)")
+        self.cursor.execute("INSERT INTO db.t VALUES (1, 'a'), (2, 'b')")
+        self.cursor.execute("ALTER TABLE db.t ADD COLUMN extra INT")
+
+        self.cursor.execute("DELETE FROM db.t WHERE COALESCE(extra, id) = 1")
+        self.cursor.execute("SELECT * FROM db.t")
+        self.assertEqual(self.cursor.fetchall(), [(2, "b", None)])
+
+    def test_autocommit_update_reading_renamed_column(self):
+        self.cursor.execute("CREATE TABLE db.t (id INT, s STRING)")
+        self.cursor.execute("INSERT INTO db.t VALUES (1, 'a')")
+        self.cursor.execute("ALTER TABLE db.t RENAME COLUMN s TO label")
+
+        self.cursor.execute("UPDATE db.t SET label = upper(label) WHERE id = 1")
+        self.cursor.execute("SELECT * FROM db.t")
+        self.assertEqual(self.cursor.fetchall(), [(1, "A")])
+
+    def test_merge_three_part_catalog_prefix_colliding_leaf_with_two_part_refs(self):
+        self.catalog.create_namespace("db2")
+        self.cursor.execute("CREATE TABLE db.items (id INT, val STRING)")
+        self.cursor.execute("CREATE TABLE db2.items (id INT, val STRING)")
+        self.cursor.execute("INSERT INTO db.items VALUES (1, 'old')")
+        self.cursor.execute("INSERT INTO db2.items VALUES (1, 'new')")
+
+        self.cursor.execute(
+            "MERGE INTO default.db.items USING default.db2.items "
+            "ON db.items.id = db2.items.id "
+            "WHEN MATCHED THEN UPDATE SET db.items.val = db2.items.val"
+        )
+        self.cursor.execute("SELECT * FROM db.items")
+        self.assertEqual(self.cursor.fetchall(), [(1, "new")])
+
+    def test_float32_inf_static_partition_overwrite_and_truncate(self):
+        self.cursor.execute("CREATE TABLE db.f_inf (id INT, p FLOAT) PARTITIONED BY (p)")
+        self.cursor.execute(
+            "INSERT INTO db.f_inf VALUES "
+            "(1, CAST(1.0 AS FLOAT)), "
+            "(2, CAST('inf' AS FLOAT)), "
+            "(3, CAST('-inf' AS FLOAT))"
+        )
+
+        self.cursor.execute("INSERT OVERWRITE db.f_inf PARTITION (p = CAST('inf' AS FLOAT)) VALUES (20)")
+        self.cursor.execute("SELECT id, p FROM db.f_inf ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 1.0), (3, float("-inf")), (20, float("inf"))])
+
+        self.cursor.execute("TRUNCATE TABLE db.f_inf PARTITION (p = CAST('-inf' AS FLOAT))")
+        self.cursor.execute("SELECT id, p FROM db.f_inf ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 1.0), (20, float("inf"))])
+
+    def test_merge_three_part_colliding_catalog_and_db_remains_ambiguous(self):
+        merge_ast = parse_one(
+            "MERGE INTO cat1.db.items USING cat2.db.items "
+            "ON db.items.id = db.items.id "
+            "WHEN MATCHED THEN UPDATE SET val = 'x'",
+            read=Iceberg,
+        )
+        _, _, on_cond, _ = self.cursor._dml._normalize_merge_aliases_and_keys(merge_ast)
+        # Ambiguous 2-part db.items.id must NOT be rewritten to __merge_tgt or __merge_src
+        tables = {col.table for col in on_cond.find_all(__import__("sqlglot").exp.Column)}
+        self.assertEqual(tables, {"items"})
+
+    def test_spilled_dynamic_overwrite_keyed_update_and_merge(self):
+        low_cur = self.make_cursor(flush_threshold_bytes=128, partition_overwrite_mode="dynamic")
+        low_cur._query.batch_size = 5
+        try:
+            with self.subTest("spilled_dynamic_overwrite"):
+                low_cur.execute("CREATE TABLE db.sp_dyn (id INT, p STRING, pad STRING) PARTITIONED BY (p)")
+                low_cur.execute(
+                    "INSERT INTO db.sp_dyn SELECT CAST(i AS INT), CASE WHEN i % 2 = 0 THEN 'e' ELSE 'o' END, "
+                    "REPEAT('x', 30) FROM range(20) AS r(i)"
+                )
+                low_cur.execute(
+                    "INSERT OVERWRITE db.sp_dyn SELECT CAST(100 + i AS INT), 'e', REPEAT('y', 30) FROM range(20) AS r(i)"
+                )
+                low_cur.execute("SELECT p, COUNT(*) FROM db.sp_dyn GROUP BY p ORDER BY p")
+                self.assertEqual(low_cur.fetchall(), [("e", 20), ("o", 10)])
+
+            with self.subTest("spilled_keyed_update"):
+                low_cur.execute("CREATE TABLE db.sp_upd (id INT, pad STRING, v INT, PRIMARY KEY (id))")
+                low_cur.execute(
+                    "INSERT INTO db.sp_upd SELECT CAST(i AS INT), REPEAT('x', 30), CAST(i AS INT) FROM range(20) AS r(i)"
+                )
+                low_cur.execute("UPDATE db.sp_upd SET v = v + 100 WHERE id >= 0 AND v IS NOT NULL")
+                low_cur.execute("SELECT COUNT(*), MIN(v), MAX(v) FROM db.sp_upd")
+                self.assertEqual(low_cur.fetchall(), [(20, 100, 119)])
+
+            with self.subTest("spilled_merge"):
+                low_cur.execute("CREATE TABLE db.sp_mrg (id INT, pad STRING, v INT, PRIMARY KEY (id))")
+                low_cur.execute(
+                    "INSERT INTO db.sp_mrg SELECT CAST(i AS INT), REPEAT('a', 30), CAST(i AS INT) FROM range(20) AS r(i)"
+                )
+                low_cur.execute(
+                    "MERGE INTO db.sp_mrg t "
+                    "USING (SELECT CAST(i AS INT) AS id, REPEAT('b', 30) AS pad, CAST(i * 10 AS INT) AS v FROM range(10, 25) AS r(i)) s "
+                    "ON t.id = s.id "
+                    "WHEN MATCHED AND s.id % 2 = 0 THEN UPDATE SET v = s.v, pad = s.pad "
+                    "WHEN MATCHED THEN DELETE "
+                    "WHEN NOT MATCHED THEN INSERT (id, pad, v) VALUES (s.id, s.pad, s.v)"
+                )
+                low_cur.execute("SELECT COUNT(*), MIN(id), MAX(id) FROM db.sp_mrg")
+                self.assertEqual(low_cur.fetchall(), [(20, 0, 24)])
+        finally:
+            low_cur.close()
+
 
 if __name__ == "__main__":
     unittest.main()

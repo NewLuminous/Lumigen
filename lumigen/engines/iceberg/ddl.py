@@ -2,8 +2,7 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass, field
 import logging
-import os
-import tempfile
+import re
 import typing as t
 import uuid
 import pyarrow as pa
@@ -27,6 +26,8 @@ if t.TYPE_CHECKING:
     from engines.iceberg.transaction import WAPTransactionManager
 
 from engines.iceberg.arrow import (
+    DEFAULT_SPILL_THRESHOLD_BYTES,
+    SpillableArrowBuffer,
     align_arrow_table_to_schema,
     build_aligned_record_batch_reader,
     normalize_arrow_schema_for_iceberg,
@@ -41,11 +42,12 @@ from engines.iceberg.parser import (
     RenameColumnAction,
     UpdateColumnAction,
 )
-from engines.iceberg.query import DEFAULT_SPILL_THRESHOLD_BYTES, iter_case_fallback_ids
+from engines.iceberg.query import iter_case_fallback_ids
 from engines.iceberg.transaction import DMLOperation, StagedOperation
 from utils.sql import visible_cte_map
 
 logger = logging.getLogger(__name__)
+_PLAIN_SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 @dataclass
@@ -59,6 +61,7 @@ class CreateTableResult:
     props_sync_table: t.Optional[str] = None
     props_to_set: t.Dict[str, str] = field(default_factory=dict)
     props_to_remove: t.List[str] = field(default_factory=list)
+    cleanup: t.Optional[t.Callable[[], None]] = None
 
 
 def _iceberg_types_match(t1: IcebergType, t2: IcebergType) -> bool:
@@ -522,48 +525,22 @@ class DDLExecutor:
         new_tbl: PyIcebergTable,
         create_meta: CreateTableMetadata,
         threshold: int,
-        ipc_path: t.Optional[str],
-        ipc_schema: t.Optional[pa.Schema],
-        aligned_chunks: t.List[pa.Table],
+        spill_buf: SpillableArrowBuffer,
     ) -> None:
-        if ipc_path is not None:
-            assert ipc_schema is not None
-            with pa.ipc.open_file(ipc_path) as ipc_reader:
-                out_reader = pa.RecordBatchReader.from_batches(
-                    ipc_schema,
-                    (ipc_reader.get_batch(i) for i in range(ipc_reader.num_record_batches)),
-                )
-                if create_meta.partition_spec.is_unpartitioned():
-                    new_tbl.append(out_reader)
-                else:
-                    self._append_reader_chunked(
-                        new_tbl,
-                        out_reader,
-                        lambda b: pa.Table.from_batches([b]),
-                    )
+        spill_buf.finalize()
+        if spill_buf.total_rows == 0:
             return
-        if aligned_chunks:
-            if create_meta.partition_spec.is_unpartitioned():
-                out_reader = pa.RecordBatchReader.from_batches(
-                    aligned_chunks[0].schema,
-                    (b for c in aligned_chunks for b in c.to_batches()),
-                )
-                new_tbl.append(out_reader)
-            elif len(aligned_chunks) == 1:
-                new_tbl.append(aligned_chunks[0])
-            else:
-                pending: t.List[pa.Table] = []
-                pending_bytes = 0
-                with new_tbl.transaction() as tx:
-                    for chunk in aligned_chunks:
-                        pending.append(chunk)
-                        pending_bytes += chunk.nbytes
-                        if pending_bytes >= threshold:
-                            tx.append(pending[0] if len(pending) == 1 else pa.concat_tables(pending))
-                            pending.clear()
-                            pending_bytes = 0
-                    if pending:
-                        tx.append(pending[0] if len(pending) == 1 else pa.concat_tables(pending))
+        if create_meta.partition_spec.is_unpartitioned():
+            new_tbl.append(spill_buf.to_record_batch_reader())
+            return
+        if not spill_buf.spilled:
+            tbl = spill_buf.to_table()
+            if tbl is not None:
+                new_tbl.append(tbl)
+            return
+        with new_tbl.transaction() as tx:
+            for chunk in spill_buf.iter_tables(max_chunk_bytes=threshold):
+                tx.append(chunk)
 
     def _replace_table_via_staging(
         self,
@@ -604,10 +581,6 @@ class DDLExecutor:
             self._catalog.rename_table(old_table_name, backup_name)
         except NotImplementedError:
             staging_dropped = False
-            ipc_tmp_dir: t.Optional[tempfile.TemporaryDirectory] = None
-            ipc_path: t.Optional[str] = None
-            ipc_schema: t.Optional[pa.Schema] = None
-            ipc_writer: t.Any = None
             try:
                 if create_meta.location is not None:
                     # Explicit location cannot be shared between staging_tbl and new_tbl; buffer/spill then drop staging first
@@ -616,44 +589,23 @@ class DDLExecutor:
                         if self._txn.flush_threshold_bytes > 0
                         else DEFAULT_SPILL_THRESHOLD_BYTES
                     )
-                    buffered_chunks: t.List[pa.Table] = []
-                    buffered_bytes = 0
-                    if is_ctas and staging_tbl.current_snapshot() is not None:
-                        for batch in staging_tbl.scan().to_arrow_batch_reader():
-                            if batch.num_rows == 0:
-                                continue
-                            chunk_tbl = pa.Table.from_batches([batch])
-                            if ipc_writer is not None:
-                                for ab in chunk_tbl.to_batches():
-                                    ipc_writer.write_batch(ab)
-                            else:
-                                buffered_chunks.append(chunk_tbl)
-                                buffered_bytes += chunk_tbl.nbytes
-                                if buffered_bytes > threshold:
-                                    ipc_tmp_dir = tempfile.TemporaryDirectory(prefix="lumigen_stage_spill_")
-                                    ipc_path = os.path.join(ipc_tmp_dir.name, "staged.arrow")
-                                    ipc_schema = buffered_chunks[0].schema
-                                    ipc_writer = pa.ipc.new_file(ipc_path, ipc_schema)
-                                    for c in buffered_chunks:
-                                        for ab in c.to_batches():
-                                            ipc_writer.write_batch(ab)
-                                    buffered_chunks.clear()
-                    if ipc_writer is not None:
-                        ipc_writer.close()
-                        ipc_writer = None
-                    self.drop_temp_table(staging_name, "temporary staging table")
-                    staging_dropped = True
-                    self._catalog.drop_table(old_table_name)
-                    new_tbl = self._catalog.create_table(
-                        create_meta.table_name,
-                        create_meta.schema,
-                        location=create_meta.location,
-                        partition_spec=create_meta.partition_spec,
-                        properties=create_meta.properties,
-                    )
-                    self._write_buffered_or_ipc_chunks(
-                        new_tbl, create_meta, threshold, ipc_path, ipc_schema, buffered_chunks
-                    )
+                    with SpillableArrowBuffer(threshold, prefix="stage_spill") as spill_buf:
+                        if is_ctas and staging_tbl.current_snapshot() is not None:
+                            for batch in staging_tbl.scan().to_arrow_batch_reader():
+                                if batch.num_rows > 0:
+                                    spill_buf.append(pa.Table.from_batches([batch]))
+                        spill_buf.finalize()
+                        self.drop_temp_table(staging_name, "temporary staging table")
+                        staging_dropped = True
+                        self._catalog.drop_table(old_table_name)
+                        new_tbl = self._catalog.create_table(
+                            create_meta.table_name,
+                            create_meta.schema,
+                            location=create_meta.location,
+                            partition_spec=create_meta.partition_spec,
+                            properties=create_meta.properties,
+                        )
+                        self._write_buffered_or_ipc_chunks(new_tbl, create_meta, threshold, spill_buf)
                 else:
                     self._catalog.drop_table(old_table_name)
                     new_tbl = self._catalog.create_table(
@@ -674,13 +626,6 @@ class DDLExecutor:
                                 lambda b: pa.Table.from_batches([b]),
                             )
             finally:
-                if ipc_writer is not None:
-                    try:
-                        ipc_writer.close()
-                    except Exception:
-                        pass
-                if ipc_tmp_dir is not None:
-                    ipc_tmp_dir.cleanup()
                 if not staging_dropped:
                     self.drop_temp_table(staging_name, "temporary staging table")
         except Exception:
@@ -718,15 +663,8 @@ class DDLExecutor:
             if self._txn.flush_threshold_bytes > 0
             else DEFAULT_SPILL_THRESHOLD_BYTES
         )
-        aligned_chunks: t.List[pa.Table] = []
-        buffered_bytes = 0
-        total_rows = 0
-        ipc_tmp_dir: t.Optional[tempfile.TemporaryDirectory] = None
-        ipc_path: t.Optional[str] = None
-        ipc_schema: t.Optional[pa.Schema] = None
-        ipc_writer: t.Any = None
 
-        try:
+        with SpillableArrowBuffer(threshold, prefix="replace") as spill_buf:
             if is_ctas:
                 if reader is not None:
                     try:
@@ -746,24 +684,7 @@ class DDLExecutor:
                                 arrow_schema=target_arrow_schema,
                                 iceberg_schema=create_meta.schema,
                             )
-                            if aligned.num_rows == 0:
-                                continue
-                            total_rows += aligned.num_rows
-                            if ipc_writer is not None:
-                                for ab in aligned.to_batches():
-                                    ipc_writer.write_batch(ab)
-                            else:
-                                aligned_chunks.append(aligned)
-                                buffered_bytes += aligned.nbytes
-                                if buffered_bytes > threshold:
-                                    ipc_tmp_dir = tempfile.TemporaryDirectory(prefix="lumigen_replace_")
-                                    ipc_path = os.path.join(ipc_tmp_dir.name, "staged.arrow")
-                                    ipc_schema = aligned_chunks[0].schema
-                                    ipc_writer = pa.ipc.new_file(ipc_path, ipc_schema)
-                                    for chunk in aligned_chunks:
-                                        for ab in chunk.to_batches():
-                                            ipc_writer.write_batch(ab)
-                                    aligned_chunks.clear()
+                            spill_buf.append(aligned)
                     finally:
                         self._query.clear_registered_tables()
                 elif pa_table is not None:
@@ -780,14 +701,9 @@ class DDLExecutor:
                         arrow_schema=target_arrow_schema,
                         iceberg_schema=create_meta.schema,
                     )
-                    if aligned.num_rows > 0:
-                        aligned_chunks.append(aligned)
-                        total_rows = aligned.num_rows
+                    spill_buf.append(aligned)
 
-            if ipc_writer is not None:
-                ipc_writer.close()
-                ipc_writer = None
-
+            spill_buf.finalize()
             self._catalog.drop_table(old_table_name)
             new_tbl = self._catalog.create_table(
                 create_meta.table_name,
@@ -796,20 +712,10 @@ class DDLExecutor:
                 partition_spec=create_meta.partition_spec,
                 properties=create_meta.properties,
             )
-            if ipc_path is not None or aligned_chunks:
-                self._write_buffered_or_ipc_chunks(
-                    new_tbl, create_meta, threshold, ipc_path, ipc_schema, aligned_chunks
-                )
-                return total_rows
+            if spill_buf.total_rows > 0:
+                self._write_buffered_or_ipc_chunks(new_tbl, create_meta, threshold, spill_buf)
+                return spill_buf.total_rows
             return 0 if is_ctas else -1
-        finally:
-            if ipc_writer is not None:
-                try:
-                    ipc_writer.close()
-                except Exception:
-                    pass
-            if ipc_tmp_dir is not None:
-                ipc_tmp_dir.cleanup()
 
     def execute_create_table(
         self,
@@ -821,169 +727,192 @@ class DDLExecutor:
         reader: t.Optional[pa.RecordBatchReader] = None
         pa_table: t.Optional[pa.Table] = None
         inferred_schema = None
+        ctas_cleanup: t.Optional[t.Callable[[], None]] = None
 
-        if is_ctas:
-            pa_schema = None
-            if isinstance(create_exp.expression, (exp.Query, exp.Values)):
-                query_src = (
-                    exp.select("*").from_(exp.Subquery(this=create_exp.expression.copy()))
-                    if isinstance(create_exp.expression, exp.Values)
-                    else create_exp.expression.copy()
-                )
-                IcebergSQLParser.propagate_create_with(query_src, create_exp)
-                rel = self._query.build_select_relation(query_src)
-                if create_exp.args.get("replace"):
-                    target_name = self.qualify_identifier(
-                        IcebergSQLParser.extract_table_name(create_exp, self.dialect, lowercase=self._lowercase_identifiers)
+        try:
+            if is_ctas:
+                pa_schema = None
+                if isinstance(create_exp.expression, (exp.Query, exp.Values)):
+                    query_src = (
+                        exp.select("*").from_(exp.Subquery(this=create_exp.expression.copy()))
+                        if isinstance(create_exp.expression, exp.Values)
+                        else create_exp.expression.copy()
                     )
-                    if self._query.has_cached_table(target_name):
-                        # Materialize before replacing target (works even for views referencing target)
-                        materialized = rel.to_arrow_table()
-                        reader = pa.RecordBatchReader.from_batches(
-                            materialized.schema, materialized.to_batches(max_chunksize=self._batch_size)
+                    IcebergSQLParser.propagate_create_with(query_src, create_exp)
+                    rel = self._query.build_select_relation(query_src)
+                    if create_exp.args.get("replace"):
+                        target_name = self.qualify_identifier(
+                            IcebergSQLParser.extract_table_name(create_exp, self.dialect, lowercase=self._lowercase_identifiers)
                         )
+                        if self._query.has_cached_table(target_name):
+                            # Drain into a spillable buffer before replacing target (works even for self-referencing views)
+                            threshold = (
+                                self._txn.flush_threshold_bytes
+                                if self._txn.flush_threshold_bytes > 0
+                                else DEFAULT_SPILL_THRESHOLD_BYTES
+                            )
+                            ctas_spill = SpillableArrowBuffer(threshold, prefix="ctas_replace")
+                            ctas_cleanup = ctas_spill.close
+                            raw_reader = rel.to_arrow_reader(self._batch_size)
+                            raw_schema = raw_reader.schema
+                            for batch in raw_reader:
+                                if batch.num_rows > 0:
+                                    ctas_spill.append(pa.Table.from_batches([batch]))
+                            reader = ctas_spill.to_record_batch_reader(empty_schema=raw_schema)
+                        else:
+                            reader = rel.to_arrow_reader(self._batch_size)
                     else:
                         reader = rel.to_arrow_reader(self._batch_size)
-                else:
-                    reader = rel.to_arrow_reader(self._batch_size)
-                pa_schema = reader.schema
-            elif df is not None:
-                pa_table = pa.Table.from_pandas(df, preserve_index=False)
-                pa_schema = pa_table.schema
+                    pa_schema = reader.schema
+                elif df is not None:
+                    pa_table = pa.Table.from_pandas(df, preserve_index=False)
+                    pa_schema = pa_table.schema
 
-            if pa_schema and not isinstance(create_exp.this, exp.Schema):
-                raw_schema = _pyarrow_to_schema_without_ids(normalize_arrow_schema_for_iceberg(pa_schema))
-                inferred_schema = assign_fresh_schema_ids(raw_schema)
+                if pa_schema and not isinstance(create_exp.this, exp.Schema):
+                    raw_schema = _pyarrow_to_schema_without_ids(normalize_arrow_schema_for_iceberg(pa_schema))
+                    inferred_schema = assign_fresh_schema_ids(raw_schema)
 
-        create_meta = IcebergSQLParser.parse_create_table(
-            create_exp, self.dialect, inferred_schema=inferred_schema, lowercase=self._lowercase_identifiers
-        )
-        create_meta.table_name = self.qualify_identifier(create_meta.table_name)
-        namespace_tuple = self._catalog.namespace_from(create_meta.table_name)
-        if namespace_tuple and not self._catalog.namespace_exists(namespace_tuple):
-            namespace_str = self._catalog.namespace_to_string(namespace_tuple)
-            raise NoSuchNamespaceError(
-                f"Cannot create table '{create_meta.table_name}'. "
-                f"Namespace '{namespace_str}' does not exist."
+            create_meta = IcebergSQLParser.parse_create_table(
+                create_exp, self.dialect, inferred_schema=inferred_schema, lowercase=self._lowercase_identifiers
             )
+            create_meta.table_name = self.qualify_identifier(create_meta.table_name)
+            namespace_tuple = self._catalog.namespace_from(create_meta.table_name)
+            if namespace_tuple and not self._catalog.namespace_exists(namespace_tuple):
+                namespace_str = self._catalog.namespace_to_string(namespace_tuple)
+                raise NoSuchNamespaceError(
+                    f"Cannot create table '{create_meta.table_name}'. "
+                    f"Namespace '{namespace_str}' does not exist."
+                )
 
-        # CREATE OR REPLACE TABLE
-        if create_exp.args.get("replace"):
-            existing_tbl: t.Optional[PyIcebergTable] = None
-            try:
-                existing_tbl = self._query.load_table(create_meta.table_name)
-            except NoSuchTableError:
-                existing_tbl = None
+            # CREATE OR REPLACE TABLE
+            if create_exp.args.get("replace"):
+                existing_tbl: t.Optional[PyIcebergTable] = None
+                try:
+                    existing_tbl = self._query.load_table(create_meta.table_name)
+                except NoSuchTableError:
+                    existing_tbl = None
 
-            if existing_tbl is not None:
-                canonical_old_id = self._query.canonical_table_id(existing_tbl)
-                if _table_metadata_matches(existing_tbl, create_meta):
-                    # Preserve Table UUID & snapshot history via in-place overwrite/truncate and property sync
-                    txn_state = self._txn.get_state(canonical_old_id) if self._txn.is_active else None
-                    to_set, to_remove = _compute_property_diff(
-                        existing_tbl,
-                        create_meta,
-                        pending_props_to_set=txn_state.pending_props_to_set if txn_state is not None else None,
-                        pending_props_to_remove=txn_state.pending_props_to_remove if txn_state is not None else None,
+                if existing_tbl is not None:
+                    canonical_old_id = self._query.canonical_table_id(existing_tbl)
+                    if _table_metadata_matches(existing_tbl, create_meta):
+                        # Preserve Table UUID & snapshot history via in-place overwrite/truncate and property sync
+                        txn_state = self._txn.get_state(canonical_old_id) if self._txn.is_active else None
+                        to_set, to_remove = _compute_property_diff(
+                            existing_tbl,
+                            create_meta,
+                            pending_props_to_set=txn_state.pending_props_to_set if txn_state is not None else None,
+                            pending_props_to_remove=txn_state.pending_props_to_remove if txn_state is not None else None,
+                        )
+                        if is_ctas:
+                            return CreateTableResult(
+                                reader=reader,
+                                pa_table=pa_table,
+                                already_populated=False,
+                                props_sync_table=canonical_old_id if (to_set or to_remove) else None,
+                                props_to_set=to_set,
+                                props_to_remove=to_remove,
+                                cleanup=ctas_cleanup,
+                            )
+                        if self._txn.is_active:
+                            self._txn.ensure_table(canonical_old_id, existing_tbl)
+                            if to_set or to_remove:
+                                self._txn.stage_property_updates(canonical_old_id, to_set, to_remove)
+                            self._txn.stage(canonical_old_id, StagedOperation(action=DMLOperation.TRUNCATE, table=canonical_old_id))
+                        else:
+                            has_snap = existing_tbl.current_snapshot() is not None
+                            if to_set or to_remove or has_snap:
+                                with existing_tbl.transaction() as txn:
+                                    if to_set:
+                                        txn.set_properties(to_set)
+                                    if to_remove:
+                                        txn.remove_properties(*to_remove)
+                                    if has_snap:
+                                        txn.delete(delete_filter=ALWAYS_TRUE)
+                                self._query.evict_table_cache(create_meta.table_name)
+                        if ctas_cleanup is not None:
+                            ctas_cleanup()
+                            ctas_cleanup = None
+                        return CreateTableResult(already_populated=True, rowcount=-1)
+
+                    is_positional = isinstance(create_exp.expression, (exp.Query, exp.Values))
+                    same_explicit_location = (
+                        create_meta.location is not None
+                        and create_meta.location.rstrip("/") == existing_tbl.location().rstrip("/")
                     )
-                    if is_ctas:
-                        return CreateTableResult(
+                    if not same_explicit_location:
+                        replaced_rows = self._replace_table_via_staging(
+                            create_meta,
+                            canonical_old_id,
+                            namespace_tuple,
+                            is_ctas=is_ctas,
+                            is_positional=is_positional,
                             reader=reader,
                             pa_table=pa_table,
-                            already_populated=False,
-                            props_sync_table=canonical_old_id if (to_set or to_remove) else None,
-                            props_to_set=to_set,
-                            props_to_remove=to_remove,
                         )
-                    if self._txn.is_active:
-                        self._txn.ensure_table(canonical_old_id, existing_tbl)
-                        if to_set or to_remove:
-                            self._txn.stage_property_updates(canonical_old_id, to_set, to_remove)
-                        self._txn.stage(canonical_old_id, StagedOperation(action=DMLOperation.TRUNCATE, table=canonical_old_id))
                     else:
-                        has_snap = existing_tbl.current_snapshot() is not None
-                        if to_set or to_remove or has_snap:
-                            with existing_tbl.transaction() as txn:
-                                if to_set:
-                                    txn.set_properties(to_set)
-                                if to_remove:
-                                    txn.remove_properties(*to_remove)
-                                if has_snap:
-                                    txn.delete(delete_filter=ALWAYS_TRUE)
-                            self._query.evict_table_cache(create_meta.table_name)
-                    return CreateTableResult(already_populated=True, rowcount=-1)
+                        replaced_rows = self._replace_table_same_location(
+                            create_meta,
+                            canonical_old_id,
+                            is_ctas=is_ctas,
+                            is_positional=is_positional,
+                            reader=reader,
+                            pa_table=pa_table,
+                        )
 
+                    if ctas_cleanup is not None:
+                        ctas_cleanup()
+                        ctas_cleanup = None
+                    self._txn.drop_table_state(canonical_old_id)
+                    self._query.evict_table_cache(canonical_old_id)
+                    if create_meta.table_name != canonical_old_id:
+                        self._query.evict_table_cache(create_meta.table_name)
+                    return CreateTableResult(already_populated=True, rowcount=replaced_rows)
+
+            if is_ctas:
                 is_positional = isinstance(create_exp.expression, (exp.Query, exp.Values))
-                same_explicit_location = (
-                    create_meta.location is not None
-                    and create_meta.location.rstrip("/") == existing_tbl.location().rstrip("/")
-                )
-                if not same_explicit_location:
-                    replaced_rows = self._replace_table_via_staging(
-                        create_meta,
-                        canonical_old_id,
-                        namespace_tuple,
-                        is_ctas=is_ctas,
-                        is_positional=is_positional,
-                        reader=reader,
-                        pa_table=pa_table,
+                if reader is not None:
+                    validate_arrow_schema(
+                        create_meta.schema,
+                        create_meta.table_name,
+                        reader.schema,
+                        is_positional_insert=is_positional,
                     )
-                else:
-                    replaced_rows = self._replace_table_same_location(
-                        create_meta,
-                        canonical_old_id,
-                        is_ctas=is_ctas,
-                        is_positional=is_positional,
-                        reader=reader,
-                        pa_table=pa_table,
+                elif pa_table is not None:
+                    validate_arrow_schema(
+                        create_meta.schema,
+                        create_meta.table_name,
+                        pa_table,
+                        is_positional_insert=is_positional,
                     )
 
-                self._txn.drop_table_state(canonical_old_id)
-                self._query.evict_table_cache(canonical_old_id)
-                if create_meta.table_name != canonical_old_id:
-                    self._query.evict_table_cache(create_meta.table_name)
-                return CreateTableResult(already_populated=True, rowcount=replaced_rows)
-
-        if is_ctas:
-            is_positional = isinstance(create_exp.expression, (exp.Query, exp.Values))
-            if reader is not None:
-                validate_arrow_schema(
-                    create_meta.schema,
+            if create_meta.if_not_exists:
+                self._catalog.create_table_if_not_exists(
                     create_meta.table_name,
-                    reader.schema,
-                    is_positional_insert=is_positional,
-                )
-            elif pa_table is not None:
-                validate_arrow_schema(
                     create_meta.schema,
-                    create_meta.table_name,
-                    pa_table,
-                    is_positional_insert=is_positional,
+                    location=create_meta.location,
+                    partition_spec=create_meta.partition_spec,
+                    properties=create_meta.properties,
                 )
-
-        if create_meta.if_not_exists:
-            self._catalog.create_table_if_not_exists(
-                create_meta.table_name,
-                create_meta.schema,
-                location=create_meta.location,
-                partition_spec=create_meta.partition_spec,
-                properties=create_meta.properties,
+            else:
+                self._catalog.create_table(
+                    create_meta.table_name,
+                    create_meta.schema,
+                    location=create_meta.location,
+                    partition_spec=create_meta.partition_spec,
+                    properties=create_meta.properties,
+                )
+            self._query.evict_table_cache(create_meta.table_name)
+            return CreateTableResult(
+                reader=reader,
+                pa_table=pa_table,
+                already_populated=False,
+                created_new_table=create_meta.table_name if is_ctas else None,
+                cleanup=ctas_cleanup,
             )
-        else:
-            self._catalog.create_table(
-                create_meta.table_name,
-                create_meta.schema,
-                location=create_meta.location,
-                partition_spec=create_meta.partition_spec,
-                properties=create_meta.properties,
-            )
-        self._query.evict_table_cache(create_meta.table_name)
-        return CreateTableResult(
-            reader=reader,
-            pa_table=pa_table,
-            already_populated=False,
-            created_new_table=create_meta.table_name if is_ctas else None,
-        )
+        except Exception:
+            if ctas_cleanup is not None:
+                ctas_cleanup()
+            raise
 
     def execute_create_view(self, create_exp: exp.Create) -> None:
         if not isinstance(create_exp.expression, exp.Query):
@@ -1080,12 +1009,15 @@ class DDLExecutor:
                     ns_str, leaf_name = canonical_id.rsplit(".", 1)
                     ns_parts = [p for p in ns_str.split(".") if p]
                     if len(ns_parts) >= 2:
-                        tbl_node.set("catalog", exp.Identifier(this=".".join(ns_parts[:-1]), quoted=False))
-                        tbl_node.set("db", exp.Identifier(this=ns_parts[-1], quoted=False))
+                        tbl_node.set("catalog", exp.Identifier(this=".".join(ns_parts[:-1]), quoted=True))
+                        tbl_node.set("db", exp.Identifier(this=ns_parts[-1], quoted=True))
                     elif len(ns_parts) == 1:
-                        tbl_node.set("db", exp.Identifier(this=ns_parts[0], quoted=False))
+                        tbl_node.set("db", exp.Identifier(this=ns_parts[0], quoted=True))
                     if leaf_name.lower() == tbl_node.name.lower() and leaf_name != tbl_node.name:
-                        quoted = isinstance(tbl_node.this, exp.Identifier) and bool(tbl_node.this.quoted)
+                        quoted = (
+                            (isinstance(tbl_node.this, exp.Identifier) and bool(tbl_node.this.quoted))
+                            or not _PLAIN_SQL_IDENT_RE.match(leaf_name)
+                        )
                         tbl_node.set("this", exp.Identifier(this=leaf_name, quoted=quoted))
 
         view_sql = qualified_view_query.sql(dialect=self.dialect)
@@ -1105,35 +1037,49 @@ class DDLExecutor:
             default_namespace=default_ns,
         )
 
-        old_view = None
-        if replace:
-            old_view = self._query.try_load_view(view_name)
-            if old_view is not None:
+        old_view = self._query.try_load_view(view_name) if replace else None
+        replaced_atomically = False
+        if replace and old_view is not None:
+            replace_fn = getattr(self._catalog, "replace_view", None)
+            if callable(replace_fn):
+                try:
+                    replace_fn(
+                        identifier=view_name,
+                        schema=view_schema,
+                        view_version=view_version,
+                        properties=view_props,
+                    )
+                    replaced_atomically = True
+                except NotImplementedError:
+                    replaced_atomically = False
+
+        if not replaced_atomically:
+            if replace and old_view is not None:
                 try:
                     self._catalog.drop_view(view_name)
                 except NoSuchViewError:
                     old_view = None
 
-        try:
-            self._catalog.create_view(
-                identifier=view_name,
-                schema=view_schema,
-                view_version=view_version,
-                properties=view_props,
-            )
-        except Exception:
-            if old_view is not None:
-                try:
-                    self._catalog.create_view(
-                        identifier=view_name,
-                        schema=old_view.schema(),
-                        view_version=old_view.current_version(),
-                        location=old_view.location(),
-                        properties=dict(old_view.properties),
-                    )
-                except Exception as restore_err:
-                    logger.error(f"CRITICAL: Failed to restore replaced view '{view_name}': {restore_err}")
-            raise
+            try:
+                self._catalog.create_view(
+                    identifier=view_name,
+                    schema=view_schema,
+                    view_version=view_version,
+                    properties=view_props,
+                )
+            except Exception:
+                if old_view is not None:
+                    try:
+                        self._catalog.create_view(
+                            identifier=view_name,
+                            schema=old_view.schema(),
+                            view_version=old_view.current_version(),
+                            location=old_view.location(),
+                            properties=dict(old_view.properties),
+                        )
+                    except Exception as restore_err:
+                        logger.error(f"CRITICAL: Failed to restore replaced view '{view_name}': {restore_err}")
+                raise
         self._query.evict_view_cache(view_name)
 
     def execute_drop(self, drop_exp: exp.Drop) -> None:

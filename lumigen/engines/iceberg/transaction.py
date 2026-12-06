@@ -1,4 +1,5 @@
 from __future__ import annotations
+import itertools
 import logging
 import math
 import typing as t
@@ -13,9 +14,11 @@ from pyiceberg.io.pyarrow import _check_pyarrow_schema_compatible, _dataframe_to
 from pyiceberg.manifest import DataFileContent, ManifestContent
 from pyiceberg.table import ALWAYS_TRUE
 from pyiceberg.transforms import IdentityTransform
+from pyiceberg.types import DoubleType, FloatType, UUIDType
 
 if t.TYPE_CHECKING:
     from pyiceberg.table import Table as PyIcebergTable
+    from engines.iceberg.arrow import SpillableArrowBuffer
 
 logger = logging.getLogger(__name__)
 _NAN_PARTITION_SENTINEL = object()
@@ -42,24 +45,53 @@ class StagedOperation:
     table: str
     data: t.Optional[pa.Table] = None
     overwrite_filter: BooleanExpression = ALWAYS_TRUE
+    data_buffer: t.Optional[SpillableArrowBuffer] = None
+
+
+def _can_use_native_dynamic_overwrite(schema: t.Any, spec: t.Any) -> bool:
+    """PyIceberg native dynamic overwrite only handles non-float, non-UUID top-level identity fields."""
+    top_level_by_id = {f.field_id: f for f in schema.fields}
+    for pf in spec.fields:
+        if not isinstance(pf.transform, IdentityTransform):
+            return False
+        src_field = top_level_by_id.get(pf.source_id)
+        if (
+            src_field is None
+            or "." in src_field.name
+            or isinstance(src_field.field_type, (FloatType, DoubleType, UUIDType))
+        ):
+            return False
+    return True
+
+
+def _close_op_buffer(op: StagedOperation) -> None:
+    if op.data_buffer is not None:
+        op.data_buffer.close()
+        op.data_buffer = None
 
 
 def _normalize_staged_op(op: StagedOperation) -> t.Optional[StagedOperation]:
-    if op.action == DMLOperation.TRUNCATE and isinstance(op.overwrite_filter, AlwaysFalse):
-        return None
+    row_count = (op.data.num_rows if op.data is not None else 0) + (
+        op.data_buffer.total_rows if op.data_buffer is not None else 0
+    )
+    if op.action == DMLOperation.TRUNCATE:
+        _close_op_buffer(op)
+        return None if isinstance(op.overwrite_filter, AlwaysFalse) else op
     if op.action == DMLOperation.OVERWRITE and isinstance(op.overwrite_filter, AlwaysFalse):
-        if op.data is None or op.data.num_rows == 0:
+        if row_count == 0:
+            _close_op_buffer(op)
             return None
         return StagedOperation(
             action=DMLOperation.APPEND,
             table=op.table,
             data=op.data,
+            data_buffer=op.data_buffer,
         )
-    if op.action in (DMLOperation.APPEND, DMLOperation.DYNAMIC_OVERWRITE) and (
-        op.data is None or op.data.num_rows == 0
-    ):
+    if op.action in (DMLOperation.APPEND, DMLOperation.DYNAMIC_OVERWRITE) and row_count == 0:
+        _close_op_buffer(op)
         return None
-    if op.action == DMLOperation.OVERWRITE and (op.data is None or op.data.num_rows == 0):
+    if op.action == DMLOperation.OVERWRITE and row_count == 0:
+        _close_op_buffer(op)
         return StagedOperation(
             action=DMLOperation.TRUNCATE,
             table=op.table,
@@ -86,12 +118,18 @@ class TableTxnState:
         if normalized is None:
             return
         if normalized.action in (DMLOperation.OVERWRITE, DMLOperation.TRUNCATE) and normalized.overwrite_filter == ALWAYS_TRUE:
-            self.clear_queue()
+            self.clear_queue(exclude_buffer=normalized.data_buffer)
         self.ops_queue.append(normalized)
         if normalized.data is not None:
             self._queued_bytes += normalized.data.nbytes
+        if normalized.data_buffer is not None:
+            self._queued_bytes += normalized.data_buffer.total_bytes
 
-    def clear_queue(self) -> None:
+    def clear_queue(self, exclude_buffer: t.Optional[SpillableArrowBuffer] = None) -> None:
+        for op in self.ops_queue:
+            if op.data_buffer is not None and op.data_buffer is not exclude_buffer:
+                op.data_buffer.close()
+                op.data_buffer = None
         self.ops_queue.clear()
         self._queued_bytes = 0
 
@@ -325,7 +363,7 @@ class WAPTransactionManager:
     @staticmethod
     def coalesce_ops(ops_queue: t.List[StagedOperation]) -> t.List[StagedOperation]:
         """Coalesces consecutive writes in O(N) and prunes ops shadowed by full wipes."""
-        # Each entry: [action, table, list_of_pa_tables, overwrite_filter]
+        # Each entry: [action, table, list_of_pa_tables, overwrite_filter, data_buffer]
         grouped: t.List[t.List[t.Any]] = []
         for raw_op in ops_queue:
             op = _normalize_staged_op(raw_op)
@@ -336,10 +374,10 @@ class WAPTransactionManager:
 
             if action in (DMLOperation.OVERWRITE, DMLOperation.TRUNCATE) and op.overwrite_filter == ALWAYS_TRUE:
                 grouped.clear()
-                grouped.append([action, op.table, [data] if data is not None else [], ALWAYS_TRUE])
+                grouped.append([action, op.table, [data] if data is not None else [], ALWAYS_TRUE, op.data_buffer])
                 continue
 
-            if grouped and action == DMLOperation.APPEND:
+            if grouped and action == DMLOperation.APPEND and op.data_buffer is None and grouped[-1][4] is None:
                 prev = grouped[-1]
                 if prev[0] in (DMLOperation.APPEND, DMLOperation.OVERWRITE):
                     if data is not None:
@@ -350,14 +388,20 @@ class WAPTransactionManager:
                     prev[2].append(data)
                     continue
 
-            grouped.append([action, op.table, [data] if data is not None else [], op.overwrite_filter])
+            grouped.append([action, op.table, [data] if data is not None else [], op.overwrite_filter, op.data_buffer])
 
         result: t.List[StagedOperation] = []
-        for action, table, tables, filt in grouped:
+        for action, table, tables, filt, data_buf in grouped:
             merged_data = (tables[0] if len(tables) == 1 else pa.concat_tables(tables)) if tables else None
-            if action == DMLOperation.OVERWRITE and merged_data is None:
+            if action == DMLOperation.OVERWRITE and merged_data is None and data_buf is None:
                 action = DMLOperation.TRUNCATE
-            result.append(StagedOperation(action=action, table=table, data=merged_data, overwrite_filter=filt))
+            result.append(StagedOperation(
+                action=action,
+                table=table,
+                data=merged_data,
+                overwrite_filter=filt,
+                data_buffer=data_buf,
+            ))
         return result
 
     @staticmethod
@@ -403,34 +447,54 @@ class WAPTransactionManager:
     def _apply_dynamic_partition_overwrite(
         tx: t.Any,
         iceberg_tbl: PyIcebergTable,
-        df: pa.Table,
+        df: t.Optional[pa.Table],
         branch: t.Optional[str],
+        data_buffer: t.Optional[SpillableArrowBuffer] = None,
     ) -> None:
         spec = tx.table_metadata.spec()
         if spec.is_unpartitioned():
             raise ValueError("Cannot apply dynamic overwrite on an unpartitioned table.")
-        if all(isinstance(pf.transform, IdentityTransform) for pf in spec.fields):
-            branch_kwarg = {"branch": branch} if branch is not None else {}
-            tx.dynamic_partition_overwrite(df, **branch_kwarg)
-            return
 
+        if data_buffer is not None and not data_buffer.spilled:
+            df = data_buffer.to_table()
+            data_buffer = None
+
+        if data_buffer is None:
+            if df is None:
+                return
+            if _can_use_native_dynamic_overwrite(tx.table_metadata.schema(), spec):
+                branch_kwarg = {"branch": branch} if branch is not None else {}
+                tx.dynamic_partition_overwrite(df, **branch_kwarg)
+                return
+
+        input_schema = df.schema if df is not None else data_buffer.schema
+        total_rows = df.num_rows if df is not None else data_buffer.total_rows
+        if input_schema is None or total_rows == 0:
+            return
         _check_pyarrow_schema_compatible(
             tx.table_metadata.schema(),
-            provided_schema=df.schema,
+            provided_schema=input_schema,
             format_version=tx.table_metadata.format_version,
         )
-        if df.num_rows == 0:
-            return
 
         write_uuid = uuid.uuid4()
-        new_files = list(
-            _dataframe_to_data_files(
+        file_counter = itertools.count(0)
+        chunks_iter = (
+            data_buffer.iter_tables(max_chunk_bytes=data_buffer._threshold)
+            if data_buffer is not None
+            else (df,)
+        )
+        new_files = [
+            data_file
+            for chunk in chunks_iter
+            for data_file in _dataframe_to_data_files(
                 table_metadata=tx.table_metadata,
                 write_uuid=write_uuid,
-                df=df,
+                df=chunk,
                 io=iceberg_tbl.io,
+                counter=file_counter,
             )
-        )
+        ]
         part_type = spec.partition_type(tx.table_metadata.schema())
         num_part_fields = len(part_type.fields)
         touched_partition_keys: t.Set[t.Tuple[t.Any, ...]] = set()
@@ -503,8 +567,8 @@ class WAPTransactionManager:
                     tx.append(op.data, **branch_kwarg)
                 elif op.action == DMLOperation.OVERWRITE and op.data is not None:
                     tx.overwrite(op.data, overwrite_filter=op.overwrite_filter, case_sensitive=False, **branch_kwarg)
-                elif op.action == DMLOperation.DYNAMIC_OVERWRITE and op.data is not None:
-                    self._apply_dynamic_partition_overwrite(tx, iceberg_tbl, op.data, branch)
+                elif op.action == DMLOperation.DYNAMIC_OVERWRITE and (op.data is not None or op.data_buffer is not None):
+                    self._apply_dynamic_partition_overwrite(tx, iceberg_tbl, op.data, branch, data_buffer=op.data_buffer)
                 elif op.action == DMLOperation.TRUNCATE:
                     tx.delete(delete_filter=op.overwrite_filter, case_sensitive=False, **branch_kwarg)
 
@@ -812,6 +876,8 @@ class WAPTransactionManager:
     def _cleanup(self) -> None:
         # Do not call clear cursor state here
         # so result from the last query can still be fetched after transaction ends.
+        for state in self._states.values():
+            state.clear_queue()
         self._states.clear()
         self._is_active = False
         self._txn_id = None

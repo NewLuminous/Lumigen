@@ -1,6 +1,7 @@
 import datetime
 from decimal import Decimal
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -56,6 +57,8 @@ from pyiceberg.types import (
 from sqlglot import exp, parse_one
 
 from engines.iceberg.arrow import (
+    SpillableArrowBuffer,
+    _compact_masked_list_children,
     _rewrap_extension_type,
     _strip_validity_bitmap,
     _unwrap_extension_storage,
@@ -1500,6 +1503,97 @@ class TestIcebergArrow(unittest.TestCase):
             arr = repeat_arrow_scalar([], 2, map_type)
             self.assertEqual(arr.type, map_type)
             self.assertEqual(arr.to_pylist(), [[], []])
+
+    def test_repeat_arrow_scalar_uuid_to_iceberg_binary_type(self):
+        u = UUID("11111111-1111-1111-1111-111111111111")
+        binary_arrow_type = Schema(NestedField(1, "b", BinaryType())).as_arrow().field("b").type
+        arr = repeat_arrow_scalar(u, 2, binary_arrow_type)
+        self.assertEqual(arr.to_pylist(), [u.bytes, u.bytes])
+
+    def test_spillable_arrow_buffer_in_memory_and_spilled_cleanup(self):
+        schema = pa.schema([("id", pa.int32()), ("txt", pa.string())])
+        c1 = pa.table({"id": pa.array([1, 2], type=pa.int32()), "txt": ["a" * 20, "b" * 20]})
+        c2 = pa.table({"id": pa.array([3], type=pa.int32()), "txt": ["c" * 20]})
+
+        with self.subTest("in_memory"):
+            with SpillableArrowBuffer(1024 * 1024, prefix="test_mem_") as buf:
+                buf.append(c1)
+                buf.append(c2)
+                self.assertFalse(buf.spilled)
+                self.assertEqual(buf.total_rows, 3)
+                self.assertEqual(buf.to_table()["id"].to_pylist(), [1, 2, 3])
+                self.assertEqual(buf.to_record_batch_reader(schema).read_all()["id"].to_pylist(), [1, 2, 3])
+
+        with self.subTest("spilled_early_break_cleanup_windows"):
+            buf = SpillableArrowBuffer(1, prefix="test_spill_")
+            buf.append(c1)
+            buf.append(c2)
+            self.assertTrue(buf.spilled)
+            self.assertIsNotNone(buf._tmp_dir)
+            tmp_dir_path = buf._tmp_dir.name
+            self.assertTrue(os.path.isdir(tmp_dir_path))
+            it = buf.iter_tables()
+            first = next(it)
+            self.assertEqual(first["id"].to_pylist(), [1, 2])
+            buf.close()
+            self.assertFalse(os.path.exists(tmp_dir_path))
+
+        with self.subTest("spilled_roundtrip_and_chunked"):
+            with SpillableArrowBuffer(1, prefix="test_chunk_") as buf:
+                buf.append(c1)
+                buf.append(c2)
+                self.assertEqual([t["id"].to_pylist() for t in buf.iter_tables(max_chunk_bytes=10_000)], [[1, 2, 3]])
+                self.assertEqual(buf.to_record_batch_reader(schema).read_all()["id"].to_pylist(), [1, 2, 3])
+
+    def test_compact_masked_list_children_runs(self):
+        # Build list arrays with unmasked valid entries around NULL rows that hold masked garbage
+        validity = pa.array([True, True, False, True, True, False, True], type=pa.bool_())
+        offsets = pa.array([0, 2, 3, 5, 6, 6, 7, 9], type=pa.int32())
+        child = pa.array([1, 2, 3, 99, 100, 4, 88, 5, 6], type=pa.int32())
+        arr = pa.Array.from_buffers(
+            pa.list_(pa.int32()),
+            len(validity),
+            [validity.buffers()[1], offsets.buffers()[1]],
+            null_count=2,
+            children=[child],
+        )
+        new_off, (new_ch,) = _compact_masked_list_children(arr, offsets, child)
+        compacted = pa.ListArray.from_arrays(new_off, new_ch, mask=arr.is_null())
+        self.assertEqual(compacted.to_pylist(), [[1, 2], [3], None, [4], [], None, [5, 6]])
+        self.assertEqual(new_ch.to_pylist(), [1, 2, 3, 4, 5, 6])
+
+        # All-null with masked children -> completely empty child
+        v_all_null = pa.array([False, False], type=pa.bool_())
+        off_all = pa.array([0, 2, 3], type=pa.int32())
+        ch_all = pa.array([10, 20, 30], type=pa.int32())
+        arr_all = pa.Array.from_buffers(
+            pa.list_(pa.int32()), 2, [v_all_null.buffers()[1], off_all.buffers()[1]], null_count=2, children=[ch_all]
+        )
+        no2, (nc2,) = _compact_masked_list_children(arr_all, off_all, ch_all)
+        self.assertEqual(no2.to_pylist(), [0, 0, 0])
+        self.assertEqual(nc2.to_pylist(), [])
+
+    def test_vectorized_iso_time_string_casts_and_edge_cases(self):
+        samples = ["12:34:56", " 09:05:01.5 ", "12:34:56.123456789", None]
+        expected = [
+            datetime.time(12, 34, 56),
+            datetime.time(9, 5, 1, 500000),
+            datetime.time(12, 34, 56, 123456),
+            None,
+        ]
+        for str_type in (pa.string(), pa.large_string(), pa.string_view()):
+            with self.subTest(str_type=str(str_type)):
+                out = cast_array_to_type(pa.array(samples, type=str_type), pa.time64("us"))
+                self.assertEqual(out.type, pa.time64("us"))
+                self.assertEqual(out.to_pylist(), expected)
+
+        with self.subTest("gt_9_fractional_digits_fallback"):
+            out = cast_array_to_type(pa.array(["12:34:56.1234567891", None], type=pa.string()), pa.time64("us"))
+            self.assertEqual(out.to_pylist(), [datetime.time(12, 34, 56, 123456), None])
+
+        with self.subTest("rejects_timezone_suffix"):
+            with self.assertRaises((pa.ArrowInvalid, ValueError)):
+                cast_array_to_type(pa.array(["12:34:56Z"], type=pa.string()), pa.time64("us"))
 
 
 if __name__ == "__main__":

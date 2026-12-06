@@ -1,3 +1,4 @@
+from pathlib import Path
 import shutil
 import tempfile
 import time
@@ -103,7 +104,7 @@ class IcebergTestCase(unittest.TestCase):
     DEFAULT_NAMESPACE = "db"
 
     def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="test_iceberg_")
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="test_iceberg_")).as_posix()
         self.catalog = ViewCapableSqlCatalog(
             "default",
             **{

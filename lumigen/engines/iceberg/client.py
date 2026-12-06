@@ -2,7 +2,7 @@ from __future__ import annotations
 import typing as t
 import logging
 from threading import Lock
-from sqlglot import exp, parse_one, tokenize, TokenType
+from sqlglot import exp, tokenize, TokenType
 from pyiceberg.catalog import CatalogType, WAREHOUSE_LOCATION, URI
 from pyiceberg.io import load_file_io, AWS_REGION, S3_REGION
 from pyiceberg.exceptions import NoSuchNamespaceError
@@ -151,14 +151,19 @@ class IcebergCursor:
         for stmt in statements:
             self._execute_single(stmt, df=df, **kwargs)
 
-    def _execute_single(self, query: str, df: t.Optional[DataFrame] = None, **kwargs) -> None:
+    def _execute_single(
+        self,
+        query: str,
+        df: t.Optional[DataFrame] = None,
+        **kwargs,
+    ) -> None:
         self._clear_cursor_state()
         # Always clear per-statement caches (even inside a transaction): retaining them across
         # statements risks stale initial_snapshot_id / fast-forward conflicts, Table UUID
         # mismatch errors on refresh(), and leaked negative view/namespace lookups.
         self._query.clear_caches()
 
-        # Route token-parsed DDL statements before parse_one() to avoid double parsing and premature
+        # Route token-parsed DDL statements before AST parsing to avoid double tokenization and premature
         # ParseError on nested ALTER statements (e.g. CHANGE COLUMN s.a a_new BIGINT AFTER s.b).
         toks = tokenize(query, dialect=self.dialect)
         kw0 = toks[0].text.upper() if toks and toks[0].token_type != TokenType.STRING else ""
@@ -177,7 +182,7 @@ class IcebergCursor:
                 return
             raise ValueError(f"Unsupported SQL statement: {query}")
 
-        parsed_exp = parse_one(query, dialect=self.dialect)
+        parsed_exp = IcebergSQLParser.parse_tokens(toks, query, self.dialect)
 
         # USE DATABASE / SCHEMA
         if isinstance(parsed_exp, exp.Use):
@@ -289,13 +294,19 @@ class IcebergCursor:
                         )
                     # UPDATE
                     elif isinstance(parsed_exp, exp.Update):
-                        self._rowcount = self._dml.execute_update(parsed_exp)
+                        self._rowcount = self._dml.execute_update(
+                            parsed_exp, target_table=target_table, iceberg_tbl=iceberg_tbl
+                        )
                     # DELETE
                     elif isinstance(parsed_exp, exp.Delete):
-                        self._rowcount = self._dml.execute_delete(parsed_exp)
+                        self._rowcount = self._dml.execute_delete(
+                            parsed_exp, target_table=target_table, iceberg_tbl=iceberg_tbl
+                        )
                     # MERGE INTO
                     elif isinstance(parsed_exp, exp.Merge):
-                        self._rowcount = self._dml.execute_merge(parsed_exp, df=df)
+                        self._rowcount = self._dml.execute_merge(
+                            parsed_exp, df=df, target_table=target_table, iceberg_tbl=iceberg_tbl
+                        )
                     else:
                         raise ValueError(f"Unsupported SQL statement of type: '{type(parsed_exp).__name__.upper()}'")
             # DQL operation
@@ -336,6 +347,9 @@ class IcebergCursor:
                     ):
                         self._txn.drop_table_state(dml_tbl)
             raise
+        finally:
+            if create_result.cleanup is not None:
+                create_result.cleanup()
 
     def fetchone(self) -> t.Optional[t.Tuple]:
         return self._last_df.fetchone() if self._last_df else None

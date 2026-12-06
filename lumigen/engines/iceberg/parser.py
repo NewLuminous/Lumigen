@@ -3,8 +3,9 @@ import itertools
 import typing as t
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
-from sqlglot import exp, parse_one, tokenize, TokenType
-from sqlglot.dialects.dialect import Dialects
+from sqlglot import exp, parse_one, tokenize, Token, TokenType
+from sqlglot.dialects.dialect import Dialect, Dialects
+from sqlglot.errors import ParseError
 
 from pyiceberg.schema import Schema
 from pyiceberg.types import (
@@ -182,13 +183,20 @@ class IcebergSQLParser:
             if token.token_type == TokenType.SEMICOLON:
                 if has_tokens:
                     statements.append(query[start:token.start].strip())
+                    has_tokens = False
                 start = token.end + 1
-                has_tokens = False
             else:
                 has_tokens = True
         if has_tokens:
             statements.append(query[start:].strip())
         return statements
+
+    @staticmethod
+    def parse_tokens(tokens: t.List[Token], raw_sql: str, dialect: DialectType) -> exp.Expression:
+        result = Dialect.get_or_raise(dialect).parser().parse(tokens, raw_sql)
+        if not result or result[0] is None:
+            raise ParseError(f"No expression was parsed from '{raw_sql}'")
+        return exp.Block(expressions=result) if len(result) > 1 else result[0]
 
     @staticmethod
     def extract_table_name(parsed_exp: exp.Expression, dialect: DialectType, lowercase: bool = True) -> str:

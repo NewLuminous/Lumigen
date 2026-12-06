@@ -6,6 +6,7 @@ import math
 import struct
 from uuid import UUID
 import pyarrow as pa
+import pyarrow.compute as pc
 from sqlglot import exp, parse_one
 from pyiceberg.expressions import (
     AlwaysFalse,
@@ -120,11 +121,29 @@ def deduplicate_keys(df: pa.Table, join_cols: t.List[str]) -> pa.Table:
     if any(pa.types.is_nested(field.type) for field in key_tbl.schema):
         seen: t.Set[t.Tuple[t.Any, ...]] = set()
         keep_indices: t.List[int] = []
-        for idx, row in enumerate(key_tbl.to_pylist()):
-            frozen = tuple(_freeze_key_val(row[col]) for col in join_cols)
-            if frozen not in seen:
-                seen.add(frozen)
-                keep_indices.append(idx)
+        freeze_flags = [
+            pa.types.is_nested(f.type) or pa.types.is_floating(f.type)
+            for f in key_tbl.schema
+        ]
+        col_lists = [col.to_pylist() for col in key_tbl.columns]
+        if len(join_cols) == 1:
+            freeze0 = freeze_flags[0]
+            for idx, val in enumerate(col_lists[0]):
+                key = _freeze_key_val(val) if freeze0 else val
+                if key not in seen:
+                    seen.add(key)
+                    keep_indices.append(idx)
+        elif any(freeze_flags):
+            for idx, row in enumerate(zip(*col_lists)):
+                frozen = tuple(_freeze_key_val(v) if fr else v for v, fr in zip(row, freeze_flags))
+                if frozen not in seen:
+                    seen.add(frozen)
+                    keep_indices.append(idx)
+        else:
+            for idx, row in enumerate(zip(*col_lists)):
+                if row not in seen:
+                    seen.add(row)
+                    keep_indices.append(idx)
         return key_tbl.take(keep_indices)
     uuid_cols: t.List[str] = []
     for idx, col_name in enumerate(join_cols):
@@ -163,11 +182,17 @@ def build_null_safe_match_filter(
         return AlwaysFalse()
     if len(join_cols) == 1:
         col = join_cols[0]
-        is_float = pa.types.is_floating(unique_keys.schema.field(col).type)
-        vals = unique_keys[col].to_pylist()
-        has_null = any(v is None for v in vals)
-        has_nan = any(_is_nan(v) for v in vals)
-        regular_vals = [v for v in vals if v is not None and not _is_nan(v)]
+        col_arr = unique_keys[col]
+        is_float = pa.types.is_floating(col_arr.type)
+        has_null = col_arr.null_count > 0
+        if is_float:
+            is_nan = pc.is_nan(col_arr)
+            has_nan = bool(pc.any(is_nan).as_py())
+            valid_mask = pc.and_(pc.is_valid(col_arr), pc.invert(is_nan)) if has_null else pc.invert(is_nan)
+            regular_vals = pc.filter(col_arr, valid_mask).to_pylist()
+        else:
+            has_nan = False
+            regular_vals = (pc.drop_null(col_arr) if has_null else col_arr).to_pylist()
         parts: t.List[BooleanExpression] = []
         if regular_vals:
             reg_pred: BooleanExpression = In(col, regular_vals)

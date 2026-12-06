@@ -714,6 +714,23 @@ class TestWAPTransactionManager(IcebergTestCase):
         self.assertEqual(deleted_files, [old_file])
         self.assertEqual(appended_files, [new_file])
 
+    def test_dynamic_partition_overwrite_on_nested_struct_identity_partition(self):
+        schema = Schema(
+            NestedField(1, "id", IntegerType(), required=False),
+            NestedField(2, "s", StructType(NestedField(3, "p", StringType(), required=False)), required=False),
+        )
+        spec = PartitionSpec(PartitionField(source_id=3, field_id=1000, transform=IdentityTransform(), name="s_p"))
+        self.catalog.create_table("db.t", schema, partition_spec=spec)
+
+        cur = self.make_cursor(partition_overwrite_mode="dynamic")
+        try:
+            cur.execute("INSERT INTO db.t VALUES (1, STRUCT('a' AS p)), (2, STRUCT('b' AS p))")
+            cur.execute("INSERT OVERWRITE db.t VALUES (10, STRUCT('a' AS p))")
+            cur.execute("SELECT id FROM db.t ORDER BY id")
+            self.assertEqual(cur.fetchall(), [(2,), (10,)])
+        finally:
+            cur.close()
+
 
 if __name__ == "__main__":
     unittest.main()

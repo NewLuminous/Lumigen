@@ -1450,6 +1450,225 @@ class TestDuckDBQueryEngine(IcebergTestCase):
         self.assertNotIn("IS NULL", sql_triv)
         self.assertIn("ISNAN", sql_triv)
 
+    def test_txn_read_your_own_writes_after_add_and_drop_column(self):
+        with self.subTest("add_column"):
+            self.cursor.execute("CREATE TABLE db.t_add (id INT, s STRING)")
+            self.cursor.execute("INSERT INTO db.t_add VALUES (1, 'a')")
+            self.cursor.execute("ALTER TABLE db.t_add ADD COLUMN extra INT")
+
+            self.cursor.begin()
+            try:
+                self.cursor.execute("INSERT INTO db.t_add VALUES (2, 'b', 99)")
+                self.cursor.execute("SELECT * FROM db.t_add ORDER BY id")
+                self.assertEqual(self.cursor.fetchall(), [(1, "a", None), (2, "b", 99)])
+                self.cursor.commit()
+            finally:
+                if self.cursor._txn.is_active:
+                    self.cursor.rollback()
+
+        with self.subTest("drop_column"):
+            self.cursor.execute("CREATE TABLE db.t_drop (id INT, s STRING)")
+            self.cursor.execute("INSERT INTO db.t_drop VALUES (1, 'a')")
+            self.cursor.execute("ALTER TABLE db.t_drop DROP COLUMNS (s)")
+
+            self.cursor.begin()
+            try:
+                self.cursor.execute("INSERT INTO db.t_drop VALUES (2)")
+                self.cursor.execute("SELECT * FROM db.t_drop ORDER BY id")
+                self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+                self.cursor.commit()
+            finally:
+                if self.cursor._txn.is_active:
+                    self.cursor.rollback()
+
+    def test_txn_read_your_own_writes_after_widen_int_to_bigint(self):
+        self.cursor.execute("CREATE TABLE db.t (id INT, v INT)")
+        self.cursor.execute("INSERT INTO db.t VALUES (1, 10)")
+        self.cursor.execute("ALTER TABLE db.t ALTER COLUMN v TYPE BIGINT")
+
+        self.cursor.begin()
+        self.cursor.execute("INSERT INTO db.t VALUES (2, 5000000000)")
+        self.cursor.execute("SELECT id, v FROM db.t ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 10), (2, 5000000000)])
+        self.cursor.commit()
+
+    def test_fast_count_in_txn_after_add_column(self):
+        self.cursor.execute("CREATE TABLE db.t (id INT, p STRING) PARTITIONED BY (p)")
+        self.cursor.execute("INSERT INTO db.t VALUES (1, 'a'), (2, 'b')")
+        self.cursor.execute("ALTER TABLE db.t ADD COLUMN extra INT")
+
+        self.cursor.begin()
+        self.cursor.execute("INSERT INTO db.t SELECT 3, 'c', 1 WHERE 1 = 0")
+        self.cursor.execute("SELECT COUNT(*) FROM db.t WHERE extra IS NULL")
+        self.assertEqual(self.cursor.fetchall(), [(2,)])
+        self.cursor.rollback()
+
+    def test_column_pruning_correlated_outer_col_in_having_and_order_agg(self):
+        self.cursor.execute("CREATE TABLE db.prune_outer (id INT, outer_col INT)")
+        self.cursor.execute("CREATE TABLE db.prune_inner (g INT)")
+        self.cursor.execute("INSERT INTO db.prune_outer VALUES (1, 10), (2, -5)")
+        self.cursor.execute("INSERT INTO db.prune_inner VALUES (1)")
+
+        with self.subTest("having_agg"):
+            self.cursor.execute(
+                "SELECT prune_outer.id FROM db.prune_outer "
+                "GROUP BY prune_outer.id "
+                "HAVING EXISTS (SELECT 1 AS outer_col FROM db.prune_inner GROUP BY prune_inner.g HAVING SUM(outer_col) > 0)"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+        with self.subTest("order_agg"):
+            self.cursor.execute(
+                "SELECT prune_outer.id FROM db.prune_outer "
+                "GROUP BY prune_outer.id "
+                "HAVING EXISTS (SELECT 1 AS outer_col FROM db.prune_inner GROUP BY prune_inner.g ORDER BY SUM(outer_col) DESC) "
+                "ORDER BY prune_outer.id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+
+    def test_nan_rewrite_quantified_any_over_values_and_parenthesized_subquery(self):
+        self.cursor.execute("CREATE TABLE db.t (id INT, f DOUBLE)")
+        self.cursor.execute("CREATE TABLE db.s (v DOUBLE)")
+        self.cursor.execute("INSERT INTO db.t VALUES (1, 0.5), (2, 5.0), (3, CAST('NaN' AS DOUBLE))")
+        self.cursor.execute("INSERT INTO db.s VALUES (1.0), (CAST('NaN' AS DOUBLE))")
+
+        with self.subTest("any_values"):
+            self.cursor.execute(
+                "SELECT id FROM db.t WHERE f > ANY (VALUES (1.0), (CAST('NaN' AS DOUBLE))) ORDER BY id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+        with self.subTest("any_double_paren_subquery"):
+            self.cursor.execute("SELECT id FROM db.t WHERE f > ANY ((SELECT v FROM db.s)) ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+    def test_nan_rewrite_container_expressions_and_list_aggregates(self):
+        self.cursor.execute("CREATE TABLE db.t_arr (id INT, arr ARRAY<DOUBLE>)")
+        self.cursor.execute("INSERT INTO db.t_arr VALUES (1, ARRAY(CAST('NaN' AS DOUBLE))), (2, ARRAY(5.0))")
+        self.cursor.execute("CREATE TABLE db.t_agg (k INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.t_agg VALUES (1, CAST('NaN' AS DOUBLE)), (2, 5.0)")
+
+        with self.subTest("any_coalesce_arr"):
+            self.cursor.execute("SELECT id FROM db.t_arr WHERE 1.0 < ANY (COALESCE(arr, ARRAY())) ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+        with self.subTest("coalesce_arr_bracket"):
+            self.cursor.execute("SELECT id FROM db.t_arr WHERE COALESCE(arr, ARRAY())[0] > 1.0 ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+        with self.subTest("array_agg_bracket"):
+            self.cursor.execute("SELECT k FROM db.t_agg GROUP BY k HAVING ARRAY_AGG(f)[0] > 1.0 ORDER BY k")
+            self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+        with self.subTest("list_max"):
+            self.cursor.execute("SELECT id FROM db.t_arr WHERE LIST_MAX(arr) > 1.0 ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+        with self.subTest("list_sum"):
+            self.cursor.execute("SELECT id FROM db.t_arr WHERE LIST_SUM(arr) > 1.0 ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(2,)])
+
+    def test_nan_rewrite_tuple_comparison_and_string_nan_literal(self):
+        self.cursor.execute("CREATE TABLE db.t (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.t VALUES (1, 1.0), (2, CAST('NaN' AS DOUBLE))")
+
+        with self.subTest("tuple_cmp"):
+            self.cursor.execute("SELECT id FROM db.t WHERE (1, f) > (1, 0.0) ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+        with self.subTest("string_nan_literal"):
+            self.cursor.execute("SELECT id FROM db.t WHERE f < 'NaN' ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [])
+
+    def test_nan_rewrite_non_trivial_between_emits_single_list_transform(self):
+        from engines.iceberg.nan_rewrite import rewrite_float_nan_comparisons
+
+        ast = parse_one("SELECT f FROM db.t WHERE (f + 0.0) BETWEEN 1.0 AND 2.0", read=Iceberg)
+        rewrite_float_nan_comparisons(ast, float_cols_by_alias={"t": {"f"}}, all_cols_by_alias={"t": {"f"}})
+        sql = ast.sql(IcebergDuckDB)
+        self.assertEqual(sql.count("LIST_TRANSFORM"), 1)
+        self.assertEqual(sql.count("ISNAN"), 2)
+
+    def test_register_batch_stream_batches_spilled_inserts(self):
+        schema = pa.schema([("id", pa.int32()), ("val", pa.string())])
+        batches = [
+            pa.RecordBatch.from_pydict(
+                {"id": list(range(i * 5, (i + 1) * 5)), "val": [f"v{i}"] * 5},
+                schema=schema,
+            )
+            for i in range(20)
+        ]
+        engine = DuckDBQueryEngine(catalog=self.catalog, dialect=Iceberg, spill_threshold_bytes=200)
+        try:
+            real_conn = engine._duckdb_conn
+            insert_calls = []
+
+            class _SpyConn:
+                def execute(self, sql, *args, **kwargs):
+                    if isinstance(sql, str) and sql.startswith("INSERT INTO"):
+                        insert_calls.append(sql)
+                    return real_conn.execute(sql, *args, **kwargs)
+
+                def __getattr__(self, item):
+                    return getattr(real_conn, item)
+
+            engine._duckdb_conn = _SpyConn()
+            try:
+                engine.register_batch_stream("spill_batched", schema, batches)
+            finally:
+                engine._duckdb_conn = real_conn
+
+            self.assertLess(len(insert_calls), 10)
+            self.assertEqual(real_conn.execute('SELECT COUNT(*) FROM "spill_batched"').fetchone()[0], 100)
+        finally:
+            engine.close()
+
+    def test_nan_rewrite_tuple_and_string_nan_edge_cases(self):
+        self.cursor.execute("CREATE TABLE db.t_edge (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.t_edge VALUES (1, 1.0), (2, CAST('NaN' AS DOUBLE)), (3, NULL)")
+
+        with self.subTest("tuple_between"):
+            self.cursor.execute("SELECT id FROM db.t_edge WHERE (1, f) BETWEEN (1, 0.0) AND (1, 2.0) ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+        with self.subTest("tuple_first_elem_decides_with_null_and_nan"):
+            self.cursor.execute("SELECT id FROM db.t_edge WHERE (2, f) > (1, 0.0) ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1,), (2,), (3,)])
+
+        with self.subTest("tuple_tie_with_null_yields_null_filtered"):
+            self.cursor.execute("SELECT id FROM db.t_edge WHERE (1, f) > (1, 0.0) ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+        with self.subTest("nan_string_reversed_and_between"):
+            self.cursor.execute("SELECT id FROM db.t_edge WHERE 'NaN' > f ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [])
+            self.cursor.execute("SELECT id FROM db.t_edge WHERE f BETWEEN 0.0 AND 'NaN' ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [])
+
+    def test_concurrent_main_snapshot_isolation_after_schema_evolution(self):
+        self.cursor.execute("CREATE TABLE db.t_conc (id INT, s STRING)")
+        self.cursor.execute("INSERT INTO db.t_conc VALUES (1, 'a')")
+        self.cursor.execute("CREATE TABLE db.t_other (id INT)")
+
+        cur1 = self.make_cursor()
+        cur2 = self.make_cursor()
+        try:
+            cur1.begin()
+            # Trigger txn state tracking for db.t_conc at snap0 (append 0-row no-op or stage untouched snapshot)
+            cur1._txn.ensure_table("db.t_conc", self.catalog.load_table("db.t_conc"))
+
+            # Concurrent writer evolves schema AND moves main forward to snap1
+            cur2.execute("ALTER TABLE db.t_conc ADD COLUMN extra INT, RENAME COLUMN s TO label")
+            cur2.execute("INSERT INTO db.t_conc VALUES (2, 'b', 99)")
+
+            # cur1 reading db.t_conc with stale initial_snapshot_id should project snap0 onto evolved schema
+            cur1.execute("SELECT id, label, extra FROM db.t_conc ORDER BY id")
+            self.assertEqual(cur1.fetchall(), [(1, "a", None)])
+            cur1.rollback()
+        finally:
+            cur1.close()
+            cur2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

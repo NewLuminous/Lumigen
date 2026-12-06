@@ -10,7 +10,12 @@ from sqlglot import exp, parse_one
 from sqlglot.dialects.dialect import Dialects
 from pyiceberg.exceptions import NoSuchTableError, NoSuchViewError
 from pyiceberg.expressions.visitors import bind as bind_iceberg_expr
-from pyiceberg.table import ALWAYS_TRUE
+from pyiceberg.table import (
+    ALWAYS_TRUE,
+    DataScan,
+    _to_arrow_batch_reader_via_file_scan_tasks,
+    _to_arrow_via_file_scan_tasks,
+)
 from pyiceberg.types import (
     BooleanType,
     DateType, TimeType, TimestampType, TimestamptzType,
@@ -24,11 +29,12 @@ if t.TYPE_CHECKING:
     from duckdb import DuckDBPyConnection, DuckDBPyRelation
     from sqlglot import DialectType
     from pyiceberg.catalog import Catalog
+    from pyiceberg.schema import Schema
     from pyiceberg.table import Table as PyIcebergTable
     from pyiceberg.view import View as PyIcebergView
     from pyiceberg.expressions import BooleanExpression
 
-from engines.iceberg.arrow import empty_arrow_table
+from engines.iceberg.arrow import DEFAULT_SPILL_THRESHOLD_BYTES, empty_arrow_table, make_temp_dir_prefix
 from engines.iceberg.dialect import IcebergDuckDB
 from engines.iceberg.nan_rewrite import (
     collect_schema_path_info,
@@ -49,8 +55,6 @@ _COMPACT_TYPES = (
     DateType, TimeType, TimestampType, TimestamptzType,
     UUIDType,
 )
-
-DEFAULT_SPILL_THRESHOLD_BYTES = 128 * 1024 * 1024
 
 
 def validate_duckdb_threads(duckdb_threads: t.Optional[int]) -> t.Optional[int]:
@@ -388,7 +392,7 @@ class DuckDBQueryEngine:
 
     def _ensure_temp_directory(self) -> str:
         if self._temp_dir is None:
-            self._temp_dir = tempfile.mkdtemp(prefix="lumigen_duckdb_")
+            self._temp_dir = tempfile.mkdtemp(prefix=make_temp_dir_prefix("duckdb"))
             escaped = self._temp_dir.replace("'", "''")
             self._duckdb_conn.execute(f"SET temp_directory = '{escaped}'")
         return self._temp_dir
@@ -417,6 +421,26 @@ class DuckDBQueryEngine:
         scratch_registered = False
 
         try:
+            def _flush_buffered() -> None:
+                nonlocal spilled, scratch_registered, buffered_bytes
+                if not spilled:
+                    self._ensure_temp_directory()
+                    empty_tbl = empty_arrow_table(target_schema)
+                    self._duckdb_conn.register(scratch_name, empty_tbl)
+                    scratch_registered = True
+                    self._duckdb_conn.execute(
+                        f'CREATE TEMP TABLE "{qname}" AS SELECT * FROM "{scratch_name}" WHERE 1=0'
+                    )
+                    self._temp_tables.add(name)
+                    spilled = True
+                self._duckdb_conn.register(
+                    scratch_name, pa.Table.from_batches(buffered_batches, schema=target_schema)
+                )
+                scratch_registered = True
+                self._duckdb_conn.execute(f'INSERT INTO "{qname}" SELECT * FROM "{scratch_name}"')
+                buffered_batches.clear()
+                buffered_bytes = 0
+
             for batch in batches:
                 if batch.num_rows == 0:
                     continue
@@ -428,30 +452,12 @@ class DuckDBQueryEngine:
                 for cb in target_batches:
                     if cb.num_rows == 0:
                         continue
-                    if not spilled:
-                        buffered_batches.append(cb)
-                        buffered_bytes += cb.nbytes
-                        if buffered_bytes > threshold:
-                            self._ensure_temp_directory()
-                            empty_tbl = empty_arrow_table(target_schema)
-                            self._duckdb_conn.register(scratch_name, empty_tbl)
-                            scratch_registered = True
-                            self._duckdb_conn.execute(
-                                f'CREATE TEMP TABLE "{qname}" AS SELECT * FROM "{scratch_name}" WHERE 1=0'
-                            )
-                            self._temp_tables.add(name)
-                            spilled = True
-                            self._duckdb_conn.register(
-                                scratch_name, pa.Table.from_batches(buffered_batches, schema=target_schema)
-                            )
-                            self._duckdb_conn.execute(f'INSERT INTO "{qname}" SELECT * FROM "{scratch_name}"')
-                            buffered_batches.clear()
-                    else:
-                        self._duckdb_conn.register(
-                            scratch_name, pa.Table.from_batches([cb], schema=target_schema)
-                        )
-                        scratch_registered = True
-                        self._duckdb_conn.execute(f'INSERT INTO "{qname}" SELECT * FROM "{scratch_name}"')
+                    buffered_batches.append(cb)
+                    buffered_bytes += cb.nbytes
+                    if buffered_bytes > threshold:
+                        _flush_buffered()
+            if spilled and buffered_batches:
+                _flush_buffered()
         finally:
             if scratch_registered:
                 try:
@@ -920,6 +926,12 @@ class DuckDBQueryEngine:
                     if clause is not None and clause.parent is sel:
                         col_lower = col_exp.name.lower()
                         if not any(col_lower in table_cols_lower_by_tid.get(tid, ()) for tid in direct_tids_by_sel.get(id(sel), ())):
+                            anc_sel = sel.find_ancestor(exp.Select)
+                            while anc_sel is not None:
+                                for anc_tid in direct_tids_by_sel.get(id(anc_sel), ()):
+                                    if col_lower in table_cols_lower_by_tid.get(anc_tid, ()):
+                                        cols_by_tid[anc_tid].add(col_exp.name)
+                                anc_sel = anc_sel.find_ancestor(exp.Select)
                             continue
                 # Only disable pruning for physical tables actually in scope (including correlated ancestors)
                 curr_sel: t.Optional[exp.Select] = sel
@@ -955,6 +967,22 @@ class DuckDBQueryEngine:
                 result[tid] = ("*",)
         return result
 
+    @staticmethod
+    def _execute_data_scan(
+        data_scan: DataScan,
+        projected_schema: Schema,
+        materialize: bool,
+    ) -> t.Union[pa.Table, pa.RecordBatchReader]:
+        """Projects time-travel/branch scans onto the table's current schema when schema evolution occurred."""
+        if data_scan.snapshot_id is not None:
+            snap = data_scan.snapshot()
+            if snap is not None and snap.schema_id != data_scan.table_metadata.current_schema_id:
+                tasks = data_scan.plan_files()
+                if materialize:
+                    return _to_arrow_via_file_scan_tasks(data_scan, projected_schema, tasks)
+                return _to_arrow_batch_reader_via_file_scan_tasks(data_scan, projected_schema, tasks)
+        return data_scan.to_arrow() if materialize else data_scan.to_arrow_batch_reader()
+
     def register_single_table(
         self,
         origin_table: str,
@@ -976,6 +1004,7 @@ class DuckDBQueryEngine:
             projected_col_names = [f.name for f in arrow_schema]
         else:
             selected_fields = ("*",)
+            projected_schema = full_schema
             arrow_schema = full_schema.as_arrow()
             projected_col_names = None
 
@@ -1010,7 +1039,15 @@ class DuckDBQueryEngine:
             scan_kwargs: t.Dict[str, t.Any] = {"selected_fields": selected_fields, "case_sensitive": False}
             if scan_limit is not None and not uncommitted_pa_tables:
                 scan_kwargs["limit"] = scan_limit
-            if branch_target == "main" and state and not state.flushed_to_main and state.initial_snapshot_id is not None:
+            curr_snap = iceberg_tbl.current_snapshot()
+            curr_snap_id = curr_snap.snapshot_id if curr_snap is not None else None
+            if (
+                branch_target == "main"
+                and state
+                and not state.flushed_to_main
+                and state.initial_snapshot_id is not None
+                and state.initial_snapshot_id != curr_snap_id
+            ):
                 scan_kwargs["snapshot_id"] = state.initial_snapshot_id
 
             is_ast_or_str = isinstance(condition, (str, exp.Expression))
@@ -1035,7 +1072,7 @@ class DuckDBQueryEngine:
                 data_scan = data_scan.use_ref(branch_target)
 
             # Materialize prevents stream exhaustion when evaluating MERGE conditions sequentially
-            base_reader = data_scan.to_arrow() if materialize else data_scan.to_arrow_batch_reader()
+            base_reader = self._execute_data_scan(data_scan, projected_schema, materialize)
 
         if materialize and not uncommitted_pa_tables and base_reader is not None:
             self.register_temp_table(temp_table, base_reader)
@@ -1331,7 +1368,15 @@ class DuckDBQueryEngine:
 
             if not counted_via_summary:
                 scan_kwargs: t.Dict[str, t.Any] = {}
-                if state and not state.wap_branch_created and not state.flushed_to_main and state.initial_snapshot_id is not None:
+                curr_snap = iceberg_tbl.current_snapshot()
+                curr_snap_id = curr_snap.snapshot_id if curr_snap is not None else None
+                if (
+                    state
+                    and not state.wap_branch_created
+                    and not state.flushed_to_main
+                    and state.initial_snapshot_id is not None
+                    and state.initial_snapshot_id != curr_snap_id
+                ):
                     scan_kwargs["snapshot_id"] = state.initial_snapshot_id
                 scan = (
                     iceberg_tbl.scan(row_filter=native_filter, case_sensitive=False, **scan_kwargs)
