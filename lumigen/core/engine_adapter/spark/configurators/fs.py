@@ -32,5 +32,7 @@ class SparkFileSystemConfigurator(SparkAdapterConfigurator):
         )
         return SparkFileSystemEngineAdapter(
             spark_conn_with_kwargs,
-            external_db_config.file_options.model_dump() if external_db_config.file_options else {},
+            multithreaded=spark_config.concurrent_tasks > 1,
+            register_comments=spark_config.register_comments,
+            file_options=external_db_config.file_options.model_dump() if external_db_config.file_options else {},
         )

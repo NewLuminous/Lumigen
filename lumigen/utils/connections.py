@@ -108,7 +108,11 @@ class JdbcUriTranslator:
                     # Relative path (e.g., test.db) -> SQLAlchemy needs 3 slashes
                     return f"sqlite:///{remainder}"
             else:
-                new_scheme = scheme
+                new_query = urlencode(q_params)
+                suffix = (f"?{new_query}" if new_query else "") + (f"#{parsed.fragment}" if parsed.fragment else "")
+                if uri_core.lower().startswith("sqlite://"):
+                    return f"{scheme}://{new_netloc}{parsed.path}{suffix}"
+                return f"{scheme}:{parsed.path}{suffix}"
         else:
             new_scheme = cls.DIALECT_MAP.get(scheme, scheme) if is_jdbc else scheme
         

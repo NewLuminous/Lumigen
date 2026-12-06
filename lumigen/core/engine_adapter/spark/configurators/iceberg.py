@@ -203,4 +203,9 @@ class SparkIcebergConfigurator(SparkAdapterConfigurator):
                 "catalog": catalog,
             },
         )
-        return SparkEngineAdapter(conn_with_kwargs)
+        return SparkEngineAdapter(
+            conn_with_kwargs,
+            multithreaded=spark_config.concurrent_tasks > 1,
+            register_comments=spark_config.register_comments,
+            default_catalog=catalog,
+        )

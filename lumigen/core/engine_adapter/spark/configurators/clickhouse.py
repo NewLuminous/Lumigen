@@ -56,4 +56,10 @@ class SparkClickHouseConfigurator(SparkAdapterConfigurator):
                 "catalog": catalog,
             },
         )
-        return SparkClickHouseEngineAdapter(conn_with_kwargs, delegate_adapter=delegate_adapter)
+        return SparkClickHouseEngineAdapter(
+            conn_with_kwargs,
+            multithreaded=spark_config.concurrent_tasks > 1,
+            register_comments=spark_config.register_comments,
+            default_catalog=catalog,
+            delegate_adapter=delegate_adapter,
+        )

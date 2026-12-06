@@ -31,4 +31,10 @@ class SparkJDBCConfigurator(SparkAdapterConfigurator):
                 **{k: v for k, v in spark_config.dict().items() if k in spark_config._connection_kwargs_keys},
             },
         )
-        return SparkJDBCEngineAdapter(conn_with_kwargs, delegate_adapter=delegate_adapter)
+        return SparkJDBCEngineAdapter(
+            conn_with_kwargs,
+            multithreaded=spark_config.concurrent_tasks > 1,
+            register_comments=spark_config.register_comments,
+            default_catalog=external_db_config.get_catalog(),
+            delegate_adapter=delegate_adapter,
+        )

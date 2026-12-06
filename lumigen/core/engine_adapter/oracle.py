@@ -5,7 +5,6 @@ import typing as t
 
 import re
 from sqlglot import exp
-from sqlglot.dialects.oracle import Oracle
 from sqlglot.errors import ParseError
 import pandas as pd
 
@@ -29,6 +28,7 @@ if t.TYPE_CHECKING:
     from core._typing import SchemaName, TableName
     from sqlmesh.core.engine_adapter.base import QueryOrDF, DF
 
+from engines.oracle.dialect import Oracle
 from core.engine_adapter.mixins import EngineAdapterMixin, FetchBatchMixin
 from utils.dataset import columns_to_types_from_df, DataFrameConverter
 

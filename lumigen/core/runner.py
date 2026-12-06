@@ -91,7 +91,11 @@ class JobRunner(ABC):
                 source_query = base_query
 
         if source_query:
-            logger.info(f"Source query: {source_query}")
+            if isinstance(source_query, exp.Expression) and Dialect.get(reader.dialect):
+                logged_query = source_query.sql(dialect=reader.dialect)
+            else:
+                logged_query = source_query
+            logger.info(f"Source query: {logged_query}")
             return source_query
 
         error_message = (
