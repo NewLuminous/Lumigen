@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import unittest
 from uuid import UUID, uuid4
 
+import pandas as pd
 import pyarrow as pa
 from pyiceberg.catalog.sql import SqlCatalog
 from pyiceberg.expressions import (
@@ -1614,6 +1615,58 @@ class TestIcebergArrow(unittest.TestCase):
         finally:
             buf.close()
             shutil.rmtree(first_dir, ignore_errors=True)
+
+    def test_ctas_uint32_widens_to_long_without_int32_overflow(self):
+        cur = IcebergCursor(catalog=self.catalog, flush_threshold_bytes=128 * 1024 * 1024)
+        try:
+            with self.subTest("sql_ctas_uint32"):
+                cur.execute("CREATE TABLE db.u32_sql AS SELECT CAST(3000000000 AS UINT) AS x")
+                cur.execute("SELECT x FROM db.u32_sql")
+                self.assertEqual(cur.fetchall(), [(3000000000,)])
+
+            with self.subTest("dataframe_ctas_uint32"):
+                cur.execute(
+                    "CREATE TABLE db.u32_df",
+                    df=pd.DataFrame({"x": pd.Series([0, 3_000_000_000], dtype="uint32")}),
+                )
+                cur.execute("SELECT x FROM db.u32_df ORDER BY x")
+                self.assertEqual(cur.fetchall(), [(0,), (3000000000,)])
+
+            with self.subTest("nested_struct_and_array_uint32"):
+                cur.execute("CREATE TABLE db.u32_struct AS SELECT STRUCT(CAST(3000000000 AS UINT) AS u) AS s")
+                cur.execute("SELECT s.u FROM db.u32_struct")
+                self.assertEqual(cur.fetchall(), [(3000000000,)])
+
+                cur.execute("CREATE TABLE db.u32_arr AS SELECT ARRAY(CAST(3000000000 AS UINT)) AS a")
+                cur.execute("SELECT a[0] FROM db.u32_arr")
+                self.assertEqual(cur.fetchall(), [(3000000000,)])
+        finally:
+            cur.close()
+
+    def test_spillable_arrow_buffer_post_close_state_and_read_behavior(self):
+        for threshold in (1024 * 1024, 1):
+            with self.subTest(threshold=threshold):
+                buf = SpillableArrowBuffer(threshold_bytes=threshold)
+                tmp_dir = None
+                try:
+                    buf.append(pa.table({"id": pa.array([1, 2], type=pa.int32())}))
+                    if buf._tmp_dir is not None:
+                        tmp_dir = buf._tmp_dir.name
+                    buf.close()
+
+                    try:
+                        tbl = buf.to_table()
+                    except RuntimeError:
+                        # Explicit RuntimeError on closed buffer is acceptable
+                        pass
+                    else:
+                        self.assertIsNone(tbl)
+                        self.assertEqual(buf.total_rows, 0)
+                        self.assertEqual(buf.total_bytes, 0)
+                finally:
+                    buf.close()
+                    if tmp_dir:
+                        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 import datetime
+from decimal import Decimal
 import unittest
 from unittest.mock import MagicMock, patch
 from uuid import UUID
@@ -1537,6 +1538,79 @@ class TestIcebergClientAndConnection(IcebergTestCase):
         finally:
             zero_cur._query.clear_registered_tables()
             zero_cur.close()
+
+    def test_drop_table_and_view_resolution_and_if_exists_txn_integrity(self):
+        with self.subTest("drop_if_exists_case_mismatch_does_not_corrupt_txn_or_leave_table"):
+            self.cursor.execute("CREATE TABLE db.my_tbl (id INT)")
+            self.cursor.execute("INSERT INTO db.my_tbl VALUES (1)")
+            self.cursor.begin()
+            try:
+                self.cursor.execute("INSERT INTO db.my_tbl VALUES (2)")
+                self.cursor.execute("DROP TABLE IF EXISTS db.MY_TBL")
+                self.assertFalse(self.catalog.table_exists("db.my_tbl"))
+            finally:
+                if self.cursor._txn.is_active:
+                    self.cursor.rollback()
+
+        with self.subTest("drop_table_and_view_case_fallback"):
+            self.cursor.execute("CREATE TABLE db.cf_tbl (id INT)")
+            self.cursor.execute("CREATE VIEW db.cf_view AS SELECT 1 AS x")
+            self.cursor.execute("DROP VIEW db.CF_VIEW")
+            self.assertFalse(self.catalog.view_exists("db.cf_view"))
+            self.cursor.execute("DROP TABLE db.CF_TBL")
+            self.assertFalse(self.catalog.table_exists("db.cf_tbl"))
+
+        with self.subTest("drop_unqualified_table_and_view_discovery"):
+            self.cursor.execute("CREATE TABLE db.solo_drop_tbl (id INT)")
+            self.cursor.execute("CREATE VIEW db.solo_drop_view AS SELECT 1 AS x")
+            self.cursor.execute("DROP VIEW solo_drop_view")
+            self.assertFalse(self.catalog.view_exists("db.solo_drop_view"))
+            self.cursor.execute("DROP TABLE solo_drop_tbl")
+            self.assertFalse(self.catalog.table_exists("db.solo_drop_tbl"))
+
+    def test_failed_create_or_replace_table_in_txn_does_not_leak_pending_properties(self):
+        cur = self.make_cursor(flush_threshold_bytes=0)
+        try:
+            cur.execute("CREATE TABLE db.pt_leak (id INT) TBLPROPERTIES ('k'='v1')")
+            cur.execute("INSERT INTO db.pt_leak VALUES (1)")
+            cur.execute("CREATE TABLE db.pt_other (id INT)")
+
+            cur.begin()
+            cur.execute("INSERT INTO db.pt_other VALUES (10)")
+            with patch.object(cur._txn, "flush_table", side_effect=RuntimeError("simulated flush error")):
+                with self.assertRaisesRegex(RuntimeError, "simulated flush error"):
+                    cur.execute("CREATE OR REPLACE TABLE db.pt_leak (id INT) TBLPROPERTIES ('k'='leaked')")
+            cur.commit()
+
+            tbl = self.catalog.load_table("db.pt_leak")
+            self.assertEqual(tbl.properties.get("k"), "v1")
+            cur.execute("SELECT id FROM db.pt_leak")
+            self.assertEqual(cur.fetchall(), [(1,)])
+        finally:
+            cur.close()
+
+    def test_alter_table_add_decimal_column_with_unquantized_default(self):
+        self.cursor.execute("CREATE TABLE db.dec_def (id INT)")
+        self.cursor.execute("INSERT INTO db.dec_def VALUES (1)")
+
+        col_defs = (
+            ("p1", "p1 DECIMAL(10, 2) DEFAULT 1.5"),
+            ("p2", "p2 DECIMAL(10, 2) DEFAULT 0.0"),
+            ("p3", "p3 DECIMAL(10, 2) DEFAULT -1.5"),
+            ("p4", "p4 DECIMAL(10, 2) DEFAULT 1.500"),
+            ("p5", "p5 DECIMAL(10, 2) DEFAULT CAST('2.5' AS DECIMAL(10, 2))"),
+        )
+        for name, col_def in col_defs:
+            with self.subTest(name):
+                self.cursor.execute(f"ALTER TABLE db.dec_def ADD COLUMN {col_def}")
+
+        self.cursor.execute("INSERT INTO db.dec_def (id) VALUES (2)")
+        self.cursor.execute("SELECT id, p1, p2, p3, p4, p5 FROM db.dec_def ORDER BY id")
+        expected_vals = (Decimal("1.50"), Decimal("0.00"), Decimal("-1.50"), Decimal("1.50"), Decimal("2.50"))
+        self.assertEqual(
+            self.cursor.fetchall(),
+            [(1, *expected_vals), (2, *expected_vals)],
+        )
 
 
 if __name__ == "__main__":

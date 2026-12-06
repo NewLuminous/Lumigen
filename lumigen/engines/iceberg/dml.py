@@ -924,21 +924,19 @@ class DMLExecutor:
         iceberg_tbl: PyIcebergTable,
         where_exp: exp.Where,
         with_exp: t.Optional[exp.With] = None,
-    ) -> None:
+    ) -> int:
         """Executes conditional delete when WHERE cannot be pushed natively to PyIceberg."""
         iceberg_schema = iceberg_tbl.schema()
         pk_fields = iceberg_schema.identifier_field_ids
         if not pk_fields:
             dummy_delete = exp.Delete(this=target_node.copy(), where=where_exp.copy())
-            self._execute_scoped_cow(dummy_delete, target_table, iceberg_tbl, where_exp, with_exp=with_exp)
-            return
+            return self._execute_scoped_cow(dummy_delete, target_table, iceberg_tbl, where_exp, with_exp=with_exp)
 
         target_alias = target_node.alias_or_name
         join_cols = [iceberg_schema.find_column_name(fid) for fid in pk_fields]
         if _has_unfilterable_dml_cols(iceberg_schema, join_cols):
             dummy_delete = exp.Delete(this=target_node.copy(), where=where_exp.copy())
-            self._execute_full_cow(dummy_delete, target_table, iceberg_tbl, where_exp, with_exp=with_exp)
-            return
+            return self._execute_full_cow(dummy_delete, target_table, iceberg_tbl, where_exp, with_exp=with_exp)
         key_cap = self.max_single_key_rows if len(join_cols) == 1 else self.max_composite_rows
         select_exprs = [_qcol(col, table=target_alias) for col in join_cols]
         select_exp = _attach_with(
@@ -952,14 +950,15 @@ class DMLExecutor:
                 if self._exceeds_key_filter_cap(len(deleted_df), len(join_cols)):
                     self._query.clear_registered_tables()
                     dummy_delete = exp.Delete(this=target_node.copy(), where=where_exp.copy())
-                    self._execute_full_cow(dummy_delete, target_table, iceberg_tbl, where_exp, with_exp=with_exp)
-                    return
+                    return self._execute_full_cow(dummy_delete, target_table, iceberg_tbl, where_exp, with_exp=with_exp)
                 overwrite_filter = build_null_safe_match_filter(deleted_df, join_cols, deduplicated=True)
                 self._txn.stage(target_table, StagedOperation(
                     action=DMLOperation.TRUNCATE,
                     table=target_table,
                     overwrite_filter=overwrite_filter,
                 ))
+                return -1
+            return 0
         finally:
             self._query.clear_registered_tables()
 
@@ -1159,9 +1158,22 @@ class DMLExecutor:
 
         match_col: t.Optional[str] = None
         if isinstance(parsed_exp, exp.Delete):
-            full_query = exp.select(*[_qcol(c, table=target_alias) for c in target_columns]).from_(target_node.copy())
-            if where_exp:
-                full_query = full_query.where(_negate_is_true(t.cast("exp.Condition", where_exp.this)))
+            if where_exp is not None:
+                match_col = _make_internal_col(target_columns, "__iceberg_del_match")
+                inner_select = exp.select(
+                    *[_qcol(c, table=target_alias) for c in target_columns],
+                    _qalias(_is_true(t.cast("exp.Condition", where_exp.this)), match_col),
+                ).from_(target_node.copy())
+                inner_subq = exp.Subquery(
+                    this=inner_select,
+                    alias=exp.TableAlias(this=exp.Identifier(this=target_alias, quoted=True)),
+                )
+                full_query = exp.select(
+                    _qcol(match_col, table=target_alias),
+                    *[_qcol(c, table=target_alias) for c in target_columns],
+                ).from_(inner_subq)
+            else:
+                full_query = exp.select(*[_qcol(c, table=target_alias) for c in target_columns]).from_(target_node.copy())
         else:
             if where_exp is not None and update_assignments:
                 match_col = _make_internal_col(target_columns, "__iceberg_upd_match")
@@ -1217,7 +1229,7 @@ class DMLExecutor:
 
         savepoint = self._txn.snapshot_table_state(target_table)
         try:
-            if isinstance(parsed_exp, exp.Update) and match_col is not None:
+            if match_col is not None:
                 full_copy = full_query.copy()
                 self._query.register_tables_for_ast(full_copy)
                 probe_from = full_copy.args["from_"].this.copy()
@@ -1239,14 +1251,21 @@ class DMLExecutor:
             has_data = False
             written_rows = 0
             matched_rows = 0
+            is_delete = isinstance(parsed_exp, exp.Delete)
             for batch in reader:
                 if batch.num_rows == 0:
                     continue
-                has_data = True
                 batch_tbl = pa.Table.from_batches([batch])
                 if match_col is not None:
-                    matched_rows += int(pc.sum(batch_tbl.column(match_col)).as_py() or 0)
-                    batch_tbl = batch_tbl.drop([match_col])
+                    match_arr = batch_tbl.column(match_col)
+                    matched_rows += int(pc.sum(match_arr).as_py() or 0)
+                    if is_delete:
+                        batch_tbl = batch_tbl.filter(pc.invert(match_arr)).drop([match_col])
+                        if batch_tbl.num_rows == 0:
+                            continue
+                    else:
+                        batch_tbl = batch_tbl.drop([match_col])
+                has_data = True
                 aligned_chunk = align_arrow_table_to_schema(
                     batch_tbl, iceberg_tbl, arrow_schema=arrow_schema, iceberg_schema=iceberg_schema
                 )
@@ -1264,12 +1283,12 @@ class DMLExecutor:
                     table=target_table,
                     overwrite_filter=ALWAYS_TRUE,
                 ))
+            if where_exp is not None and matched_rows == 0:
+                self._txn.restore_table_state(target_table, savepoint)
+                return 0
             if isinstance(parsed_exp, exp.Update):
-                if where_exp is not None and matched_rows == 0:
-                    self._txn.restore_table_state(target_table, savepoint)
-                    return 0
                 return matched_rows if where_exp is not None else written_rows
-            return -1
+            return matched_rows if where_exp is not None else -1
         except Exception:
             self._txn.restore_table_state(target_table, savepoint)
             raise
@@ -1496,10 +1515,9 @@ class DMLExecutor:
             ))
             return -1
 
-        self._execute_delete_by_condition(
+        return self._execute_delete_by_condition(
             target_node, target_table, iceberg_tbl, where_exp, with_exp=delete_exp.args.get("with_")
         )
-        return -1
 
     def _normalize_merge_aliases_and_keys(
         self,

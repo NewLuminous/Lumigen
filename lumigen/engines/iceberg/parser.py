@@ -2,13 +2,14 @@ from __future__ import annotations
 import itertools
 import typing as t
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from sqlglot import exp, parse_one, tokenize, Token, TokenType
 from sqlglot.dialects.dialect import Dialect, Dialects
 from sqlglot.errors import ParseError
 
 from pyiceberg.schema import Schema
 from pyiceberg.types import (
+    DecimalType,
     IcebergType,
     NestedField,
     ListType,
@@ -408,6 +409,56 @@ class IcebergSQLParser:
         return None
 
     @staticmethod
+    def quantize_decimal_default(val: t.Any, decimal_type: DecimalType) -> Decimal:
+        """Converts and losslessly quantizes a default value to match `decimal_type` scale and precision."""
+        if isinstance(val, bool) or not isinstance(val, (Decimal, int, float, str)):
+            raise ValueError(f"Default value {val!r} is not a valid decimal for {decimal_type}.")
+        try:
+            dec = val if isinstance(val, Decimal) else Decimal(str(val).strip())
+        except InvalidOperation as exc:
+            raise ValueError(f"Default value {val!r} is not a valid decimal for {decimal_type}.") from exc
+        if not dec.is_finite():
+            raise ValueError(f"Default value {val!r} must be finite for {decimal_type}.")
+
+        quantum = Decimal(1).scaleb(-decimal_type.scale)
+        with localcontext() as ctx:
+            ctx.prec = max(decimal_type.precision, 38) + 2
+            try:
+                quantized = dec.quantize(quantum)
+            except InvalidOperation as exc:
+                raise ValueError(f"Default value {val!r} cannot be represented as {decimal_type}.") from exc
+            if quantized != dec:
+                raise ValueError(f"Default value {val!r} cannot be represented losslessly as {decimal_type}.")
+            int_limit = Decimal(10) ** (decimal_type.precision - decimal_type.scale)
+            if abs(quantized) >= int_limit:
+                raise ValueError(f"Default value {val!r} exceeds precision of {decimal_type}.")
+        return quantized
+
+    @staticmethod
+    def _is_string_concat_literal(expr: t.Optional[exp.Expression]) -> bool:
+        if expr is None:
+            return False
+        u = IcebergSQLParser.unwrap_parens(expr)
+        if isinstance(u, exp.Literal):
+            return bool(u.is_string)
+        if isinstance(u, exp.Concat) and u.expressions:
+            return all(IcebergSQLParser._is_string_concat_literal(e) for e in u.expressions)
+        return False
+
+    @staticmethod
+    def _is_literal_default_expr(expr: t.Optional[exp.Expression]) -> bool:
+        if expr is None:
+            return False
+        u = IcebergSQLParser.unwrap_parens(expr)
+        if isinstance(u, (exp.Null, exp.Literal, exp.HexString, exp.Boolean)):
+            return True
+        if isinstance(u, (exp.Neg, exp.Cast, exp.TryCast, exp.Date, exp.DateStrToDate, exp.TsOrDsToDate, exp.Timestamp, exp.TsOrDsToTimestamp, exp.Time)):
+            return IcebergSQLParser._is_literal_default_expr(u.this)
+        if isinstance(u, exp.Concat):
+            return bool(u.expressions) and all(IcebergSQLParser._is_string_concat_literal(e) for e in u.expressions)
+        return False
+
+    @staticmethod
     def extract_literal_value(expr: t.Optional[exp.Expression]) -> t.Any:
         if expr is None:
             return None
@@ -432,7 +483,13 @@ class IcebergSQLParser:
                         if isinstance(inner_val, str):
                             return float(inner_val.strip())
                     elif tname in ("DECIMAL", "NUMERIC"):
-                        return Decimal(str(inner_val).strip())
+                        dec = Decimal(str(inner_val).strip())
+                        params = expr.to.expressions or []
+                        if params:
+                            p_val = int(params[0].sql())
+                            s_val = int(params[1].sql()) if len(params) > 1 else 0
+                            return IcebergSQLParser.quantize_decimal_default(dec, DecimalType(p_val, s_val))
+                        return dec
                     elif tname in ("BOOLEAN", "BOOL"):
                         if isinstance(inner_val, bool):
                             return inner_val
@@ -454,6 +511,8 @@ class IcebergSQLParser:
         if isinstance(expr, (exp.Date, exp.DateStrToDate, exp.TsOrDsToDate, exp.Timestamp, exp.TsOrDsToTimestamp, exp.Time)):
             if expr.this is not None:
                 return IcebergSQLParser.extract_literal_value(expr.this)
+        if isinstance(expr, exp.Concat) and expr.expressions and IcebergSQLParser._is_string_concat_literal(expr):
+            return "".join(str(IcebergSQLParser.extract_literal_value(e)) for e in expr.expressions)
         if isinstance(expr, exp.Literal):
             return expr.to_py()
         if isinstance(expr, exp.HexString):
@@ -534,6 +593,7 @@ class IcebergSQLParser:
                     required=col_meta.required,
                     doc=col_meta.doc,
                     initial_default=col_meta.initial_default,
+                    write_default=col_meta.initial_default,
                 ))
             return StructType(*fields)
 
@@ -554,10 +614,16 @@ class IcebergSQLParser:
             elif isinstance(constr.kind, exp.CommentColumnConstraint):
                 comment_col_constr = IcebergSQLParser.extract_property_str(constr.kind.this)
             elif isinstance(constr.kind, exp.DefaultColumnConstraint):
+                if not IcebergSQLParser._is_literal_default_expr(constr.kind.this):
+                    raise ValueError(
+                        f"Unsupported non-literal DEFAULT expression: {constr.kind.this.sql()}"
+                    )
                 default_col_constr = IcebergSQLParser.extract_literal_value(constr.kind.this)
         
         field_type = IcebergSQLParser.convert_data_type(col_def.kind, id_counter)
-        if (
+        if default_col_constr is not None and isinstance(field_type, DecimalType):
+            default_col_constr = IcebergSQLParser.quantize_decimal_default(default_col_constr, field_type)
+        elif (
             isinstance(default_col_constr, str)
             and isinstance(field_type, (TimestampType, TimestamptzType))
         ):
@@ -605,6 +671,7 @@ class IcebergSQLParser:
                     required=True if is_pk else field.required,
                     doc=field.doc,
                     initial_default=field.initial_default,
+                    write_default=field.initial_default,
                 )
             )
 
@@ -830,6 +897,7 @@ class IcebergSQLParser:
                                     required=part_col.required,
                                     doc=part_col.doc,
                                     initial_default=part_col.initial_default,
+                                    write_default=part_col.initial_default,
                                 ))
                                 schema = Schema(*fields, identifier_field_ids=identifier_field_ids)
                             transform = IdentityTransform()

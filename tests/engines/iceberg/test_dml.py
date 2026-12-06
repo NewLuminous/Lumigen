@@ -1990,6 +1990,30 @@ class TestIcebergDML(IcebergTestCase):
         self.cursor.execute("SELECT k, tag, v FROM db.kl_dup ORDER BY k, tag")
         self.assertEqual(self.cursor.fetchall(), [(1, "a", "upd_a"), (1, "b", "keep_b")])
 
+    def test_full_cow_delete_skips_zero_row_rewrite_and_returns_exact_rowcount(self):
+        self.cursor.execute("CREATE TABLE db.cow_del (id INT, tags ARRAY<STRING>)")
+        self.cursor.execute(
+            "INSERT INTO db.cow_del VALUES (1, ARRAY('a')), (2, ARRAY('b')), (3, ARRAY('c'))"
+        )
+        snap_before = self.catalog.load_table("db.cow_del").current_snapshot().snapshot_id
+
+        self.cursor.execute("DELETE FROM db.cow_del WHERE id + 0 = 999")
+        self.assertEqual(self.cursor.rowcount, 0)
+        self.assertEqual(
+            self.catalog.load_table("db.cow_del").current_snapshot().snapshot_id,
+            snap_before,
+        )
+
+        self.cursor.execute("DELETE FROM db.cow_del WHERE id + 0 >= 2")
+        self.assertEqual(self.cursor.rowcount, 2)
+        self.cursor.execute("SELECT id FROM db.cow_del ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+        self.cursor.execute("DELETE FROM db.cow_del WHERE id + 0 = 1")
+        self.assertEqual(self.cursor.rowcount, 1)
+        self.cursor.execute("SELECT id FROM db.cow_del")
+        self.assertEqual(self.cursor.fetchall(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

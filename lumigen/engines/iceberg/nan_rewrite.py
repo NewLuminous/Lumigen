@@ -139,10 +139,37 @@ _ARRAY_PASSTHROUGH_ANON_NAMES = frozenset({
     "LIST_FILTER", "ARRAY_REMOVE", "ARRAY_COMPACT",
 })
 
+_ARRAY_PASSTHROUGH_EXPRS = tuple(
+    cls
+    for cls in (
+        getattr(exp, "ArrayDistinct", None),
+        getattr(exp, "ArraySort", None),
+        getattr(exp, "ArrayCompact", None),
+        getattr(exp, "ArrayRemove", None),
+        getattr(exp, "ArraySlice", None),
+        getattr(exp, "ArrayFilter", None),
+        getattr(exp, "Reverse", None),
+    )
+    if cls is not None
+)
+
 _LIST_ELEM_AGG_ANON_NAMES = frozenset({
     "LIST_MAX", "LIST_MIN", "LIST_SUM", "LIST_MEDIAN", "LIST_MODE",
     "LIST_FIRST", "LIST_LAST", "LIST_ANY_VALUE", "ARRAY_MAX", "ARRAY_MIN",
 })
+
+_LIST_ELEM_AGG_EXPRS = tuple(
+    cls
+    for cls in (
+        getattr(exp, "ArrayMax", None),
+        getattr(exp, "ArrayMin", None),
+        getattr(exp, "ArrayFirst", None),
+        getattr(exp, "ArrayLast", None),
+    )
+    if cls is not None
+)
+
+_MAP_KEYS_EXP = getattr(exp, "MapKeys", None)
 
 
 def _is_always_float_anon_name(fname: str) -> bool:
@@ -182,6 +209,9 @@ def _collect_iceberg_type_paths(
     elif isinstance(field_type, MapType):
         non_num_paths.add(fpath)
         _collect_iceberg_type_paths(
+            field_type.key_type, f"{fpath}.[k]", float_paths, non_num_paths, all_paths
+        )
+        _collect_iceberg_type_paths(
             field_type.value_type, f"{fpath}.[]", float_paths, non_num_paths, all_paths
         )
     elif not isinstance(field_type, (IntegerType, LongType, DecimalType)):
@@ -219,6 +249,7 @@ def collect_schema_path_info(
         elif isinstance(f.field_type, MapType):
             kind = "other"
             non_num_paths.add(cname)
+            _collect_iceberg_type_paths(f.field_type.key_type, "[k]", sub_f, sub_nn, sub_a)
             _collect_iceberg_type_paths(f.field_type.value_type, "[]", sub_f, sub_nn, sub_a)
         else:
             kind = "other"
@@ -292,6 +323,7 @@ def _collect_arrow_type_paths(
         _collect_arrow_type_paths(dtype.value_type, f"{fpath}.[]", float_paths, non_num_paths, all_paths)
     elif pa.types.is_map(dtype):
         non_num_paths.add(fpath)
+        _collect_arrow_type_paths(dtype.key_type, f"{fpath}.[k]", float_paths, non_num_paths, all_paths)
         _collect_arrow_type_paths(dtype.item_type, f"{fpath}.[]", float_paths, non_num_paths, all_paths)
     elif not (pa.types.is_integer(dtype) or pa.types.is_decimal(dtype)):
         non_num_paths.add(fpath)
@@ -1084,6 +1116,42 @@ class _FloatNaNRewriter:
                 break
         return float_subpaths, nn_subpaths, all_subpaths
 
+    def _container_key_kind(
+        self,
+        container_expr: t.Optional[exp.Expression],
+        start_scope: t.Optional[exp.Expression],
+    ) -> str:
+        if container_expr is None:
+            return "null"
+        base_u = IcebergSQLParser.unwrap_parens(container_expr)
+        while isinstance(base_u, _MODIFIER_WRAPPERS) and base_u.this is not None:
+            base_u = IcebergSQLParser.unwrap_parens(base_u.this)
+
+        if isinstance(base_u, (exp.VarMap, exp.Map)):
+            keys = base_u.args.get("keys")
+            key_exprs = keys.expressions if isinstance(keys, exp.Array) else (keys if isinstance(keys, list) else None)
+            if key_exprs is not None:
+                return _merge_all(self._expr_type_kind(e, start_scope) for e in key_exprs)
+            return "other"
+        if isinstance(base_u, (exp.Coalesce, exp.ArrayConcat)):
+            args = [base_u.this, *(base_u.expressions or [])]
+            return _merge_all(self._container_key_kind(a, start_scope) for a in args if a is not None)
+        if isinstance(base_u, exp.If):
+            branches = [base_u.args.get("true"), base_u.args.get("false")]
+            return _merge_all(self._container_key_kind(b, start_scope) for b in branches if b is not None)
+        if isinstance(base_u, exp.Case):
+            branches = [if_node.args.get("true") for if_node in (base_u.args.get("ifs") or [])]
+            if base_u.args.get("default") is not None:
+                branches.append(base_u.args.get("default"))
+            return _merge_all(self._container_key_kind(b, start_scope) for b in branches if b is not None)
+        if isinstance(base_u, exp.Nullif):
+            return self._container_key_kind(base_u.this, start_scope)
+        parts = _extract_col_parts(base_u)
+        if parts is not None:
+            sc = start_scope if start_scope is not None else base_u.find_ancestor(*_SCOPE_TYPES)
+            return self._col_kind_for_parts([*(p.lower() for p in parts), "[k]"], base_u, sc)
+        return "other"
+
     def _container_element_kind(
         self,
         container_expr: t.Optional[exp.Expression],
@@ -1128,6 +1196,10 @@ class _FloatNaNRewriter:
             return self._container_element_kind(base_u.this, start_scope)
         if isinstance(base_u, exp.Bracket) and any(isinstance(e, exp.Slice) for e in (base_u.expressions or ())):
             return self._container_element_kind(base_u.this, start_scope)
+        if _ARRAY_PASSTHROUGH_EXPRS and isinstance(base_u, _ARRAY_PASSTHROUGH_EXPRS):
+            return self._container_element_kind(base_u.this, start_scope)
+        if _MAP_KEYS_EXP is not None and isinstance(base_u, _MAP_KEYS_EXP):
+            return self._container_key_kind(base_u.this, start_scope)
         if isinstance(base_u, exp.Anonymous):
             fname = (base_u.name or "").upper()
             if fname in _LIST_CTOR_ANON_NAMES:
@@ -1145,6 +1217,10 @@ class _FloatNaNRewriter:
                 return _merge_all(self._container_element_kind(e, start_scope) for e in (base_u.expressions or ()))
             if fname in _ARRAY_PASSTHROUGH_ANON_NAMES and base_u.expressions:
                 return self._container_element_kind(base_u.expressions[0], start_scope)
+            if fname in ("MAP_EXTRACT", "MAP_VALUES") and base_u.expressions:
+                return self._container_element_kind(base_u.expressions[0], start_scope)
+            if fname == "MAP_KEYS" and base_u.expressions:
+                return self._container_key_kind(base_u.expressions[0], start_scope)
         parts = _extract_col_parts(base_u)
         if parts is not None:
             sc = start_scope if start_scope is not None else base_u.find_ancestor(*_SCOPE_TYPES)
@@ -1289,9 +1365,11 @@ class _FloatNaNRewriter:
             for extra_k in kinds[1:]:
                 k = _merge_kinds(k, extra_k)
             return k
+        if _LIST_ELEM_AGG_EXPRS and isinstance(unwrapped, _LIST_ELEM_AGG_EXPRS):
+            return self._container_element_kind(unwrapped.this, start_scope)
         if isinstance(unwrapped, exp.Anonymous):
             fname = (unwrapped.name or "").upper()
-            if fname in ("LIST_EXTRACT", "ARRAY_EXTRACT", "ELEMENT_AT"):
+            if fname in ("LIST_EXTRACT", "ARRAY_EXTRACT", "ELEMENT_AT", "MAP_EXTRACT_VALUE"):
                 if unwrapped.expressions:
                     return self._container_element_kind(unwrapped.expressions[0], start_scope)
                 return "other"
@@ -1967,7 +2045,10 @@ class _FloatNaNRewriter:
             ]
             refs = {
                 name: (
-                    exp.Dot(this=param_id.copy(), expression=exp.to_identifier(name))
+                    exp.Anonymous(
+                        this="STRUCT_EXTRACT",
+                        expressions=[param_id.copy(), exp.Literal.string(name)],
+                    )
                     if any(nk == name for nk, _ in non_trivial)
                     else expr
                 )
@@ -2028,10 +2109,34 @@ class _FloatNaNRewriter:
                     lu = IcebergSQLParser.unwrap_parens(lhs_e)
                     ru = IcebergSQLParser.unwrap_parens(rhs_e)
                     if isinstance(lu, exp.Tuple) and isinstance(ru, exp.Tuple):
-                        def _passthrough(_refs: t.Dict[str, exp.Expression], oc=op_cls, l=lhs_e, r=rhs_e) -> exp.Expression:
-                            node = oc(this=l.copy(), expression=r.copy())
+                        def _bind_tuple_tree(
+                            expr: exp.Expression, pfx: str
+                        ) -> t.Callable[[t.Dict[str, exp.Expression]], exp.Expression]:
+                            u = IcebergSQLParser.unwrap_parens(expr)
+                            if isinstance(u, exp.Tuple):
+                                child_builders = [
+                                    _bind_tuple_tree(sub, f"{pfx}_{idx}")
+                                    for idx, sub in enumerate(u.expressions)
+                                ]
+                                return lambda refs, cb=child_builders: exp.Tuple(
+                                    expressions=[b(refs) for b in cb]
+                                )
+                            key = _reg_leaf(expr, pfx)
+                            return lambda refs, k=key: refs[k].copy()
+
+                        l_builder = _bind_tuple_tree(lu, f"{prefix}_l")
+                        r_builder = _bind_tuple_tree(ru, f"{prefix}_r")
+
+                        def _passthrough(
+                            refs: t.Dict[str, exp.Expression],
+                            oc=op_cls,
+                            lb=l_builder,
+                            rb=r_builder,
+                        ) -> exp.Expression:
+                            node = oc(this=lb(refs), expression=rb(refs))
                             self._guarded_cmp_ids.add(id(node))
                             return node
+
                         return _passthrough
                     lk = _reg_leaf(lhs_e, f"{prefix}_l")
                     rk = _reg_leaf(rhs_e, f"{prefix}_r")

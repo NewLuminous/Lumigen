@@ -439,6 +439,8 @@ def _nulls_for_type(length: int, target_type: pa.DataType) -> pa.Array:
 
 
 def _normalize_arrow_type_for_iceberg(dtype: pa.DataType) -> pa.DataType:
+    if pa.types.is_uint32(dtype):
+        return pa.int64()
     if pa.types.is_timestamp(dtype):
         target_unit = "us" if dtype.unit == "ns" else dtype.unit
         target_tz = "UTC" if dtype.tz is not None else None
@@ -825,6 +827,8 @@ class SpillableArrowBuffer:
             self._ipc_writer = None
 
     def to_table(self) -> t.Optional[pa.Table]:
+        if self._closed:
+            raise RuntimeError("Cannot read from a closed SpillableArrowBuffer.")
         self.finalize()
         if self._total_rows == 0:
             return None
@@ -834,6 +838,8 @@ class SpillableArrowBuffer:
         return tables[0] if len(tables) == 1 else pa.concat_tables(tables)
 
     def _iter_raw_batches(self) -> t.Iterator[pa.RecordBatch]:
+        if self._closed:
+            raise RuntimeError("Cannot read from a closed SpillableArrowBuffer.")
         self.finalize()
         if self._total_rows == 0 or self._schema is None:
             return
@@ -851,6 +857,8 @@ class SpillableArrowBuffer:
                     yield batch
 
     def iter_tables(self, max_chunk_bytes: t.Optional[int] = None) -> t.Iterator[pa.Table]:
+        if self._closed:
+            raise RuntimeError("Cannot read from a closed SpillableArrowBuffer.")
         self.finalize()
         if self._total_rows == 0 or self._schema is None:
             return iter(())
@@ -899,6 +907,8 @@ class SpillableArrowBuffer:
         return gen
 
     def to_record_batch_reader(self, empty_schema: t.Optional[pa.Schema] = None) -> pa.RecordBatchReader:
+        if self._closed:
+            raise RuntimeError("Cannot read from a closed SpillableArrowBuffer.")
         self.finalize()
         target_schema = self._schema or empty_schema
         if target_schema is None:
@@ -940,6 +950,8 @@ class SpillableArrowBuffer:
             self._ipc_writer = None
         self._chunks.clear()
         self._ipc_path = None
+        self._total_rows = 0
+        self._total_bytes = 0
         if self._tmp_dir is not None:
             self._tmp_dir.cleanup()
             self._tmp_dir = None

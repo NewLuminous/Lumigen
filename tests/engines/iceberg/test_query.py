@@ -1832,6 +1832,99 @@ class TestDuckDBQueryEngine(IcebergTestCase):
             self.assertNotIn("*", sf)
             self.assertNotIn("unused", sf)
 
+    def test_column_pruning_preserves_outer_correlated_column_when_inner_subquery_renames_alias(self):
+        self.cursor.execute("CREATE TABLE db.corr_outer (id INT, a INT, val INT)")
+        self.cursor.execute("INSERT INTO db.corr_outer VALUES (1, 10, 100), (2, 20, 200)")
+
+        with self.subTest("exists_subquery_renamed_alias"):
+            self.cursor.execute(
+                "SELECT o.id FROM db.corr_outer o "
+                "WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS a) AS sub(z) WHERE a = 10)"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+        with self.subTest("scalar_subquery_renamed_alias"):
+            self.cursor.execute(
+                "SELECT o.id, (SELECT val FROM (SELECT 999 AS val) AS sub(z)) "
+                "FROM db.corr_outer o ORDER BY o.id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1, 100), (2, 200)])
+
+    def test_nan_rewrite_having_multi_aggregate_comparisons_do_not_crash(self):
+        self.cursor.execute("CREATE TABLE db.nan_hav (id INT, grp INT, f DOUBLE, g DOUBLE)")
+        self.cursor.execute(
+            "INSERT INTO db.nan_hav VALUES "
+            "(1, 1, 1.0, 2.0), "
+            "(2, 1, 3.0, 1.0), "
+            "(3, 2, CAST('NaN' AS DOUBLE), 1.0), "
+            "(4, 2, 1.0, CAST('NaN' AS DOUBLE)), "
+            "(5, 3, 2.0, 2.0)"
+        )
+
+        with self.subTest("binary_cmp"):
+            self.cursor.execute(
+                "SELECT grp FROM db.nan_hav GROUP BY grp HAVING SUM(f) > AVG(f) ORDER BY grp"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+        with self.subTest("between"):
+            self.cursor.execute(
+                "SELECT grp FROM db.nan_hav GROUP BY grp HAVING SUM(f) BETWEEN AVG(f) AND MAX(f) ORDER BY grp"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(3,)])
+
+        with self.subTest("tuple_cmp"):
+            self.cursor.execute(
+                "SELECT grp FROM db.nan_hav GROUP BY grp HAVING (SUM(f), AVG(g)) > (1.0, 1.0) ORDER BY grp"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1,), (3,)])
+
+    def test_nan_rewrite_guards_typed_array_and_map_functions(self):
+        self.cursor.execute(
+            "CREATE TABLE db.nan_coll (id INT, arr ARRAY<DOUBLE>, m MAP<STRING, DOUBLE>, mk MAP<DOUBLE, STRING>)"
+        )
+        self.cursor.execute(
+            "INSERT INTO db.nan_coll VALUES "
+            "(1, ARRAY(2.0, 0.5), MAP('k', 2.0), MAP(2.0, 'a')), "
+            "(2, ARRAY(CAST('NaN' AS DOUBLE)), MAP('k', CAST('NaN' AS DOUBLE)), MAP(CAST('NaN' AS DOUBLE), 'b')), "
+            "(3, ARRAY(0.2, 0.3), MAP('k', 0.2), MAP(0.2, 'c'))"
+        )
+
+        cases = (
+            ("array_max", "SELECT id FROM db.nan_coll WHERE array_max(arr) > 1.0 ORDER BY id", [(1,)]),
+            ("array_min", "SELECT id FROM db.nan_coll WHERE array_min(arr) > 1.0 ORDER BY id", []),
+            ("array_distinct", "SELECT id FROM db.nan_coll WHERE array_distinct(arr)[0] > 1.0 ORDER BY id", [(1,)]),
+            ("array_sort", "SELECT id FROM db.nan_coll WHERE array_sort(arr)[0] > 1.0 ORDER BY id", []),
+            ("array_compact", "SELECT id FROM db.nan_coll WHERE array_compact(arr)[0] > 1.0 ORDER BY id", [(1,)]),
+            ("array_remove", "SELECT id FROM db.nan_coll WHERE array_remove(arr, 0.5)[0] > 1.0 ORDER BY id", [(1,)]),
+            ("slice", "SELECT id FROM db.nan_coll WHERE slice(arr, 1, 1)[0] > 1.0 ORDER BY id", [(1,)]),
+            ("map_extract", "SELECT id FROM db.nan_coll WHERE map_extract(m, 'k')[0] > 1.0 ORDER BY id", [(1,)]),
+            ("map_extract_value", "SELECT id FROM db.nan_coll WHERE map_extract_value(m, 'k') > 1.0 ORDER BY id", [(1,)]),
+            ("map_values", "SELECT id FROM db.nan_coll WHERE map_values(m)[0] > 1.0 ORDER BY id", [(1,)]),
+            ("map_keys", "SELECT id FROM db.nan_coll WHERE map_keys(mk)[0] > 1.0 ORDER BY id", [(1,)]),
+        )
+        for name, sql, expected in cases:
+            with self.subTest(name):
+                self.cursor.execute(sql)
+                self.assertEqual(self.cursor.fetchall(), expected)
+
+    def test_mixed_float_non_float_tuple_between_single_evaluation(self):
+        self.cursor.execute("CREATE TABLE db.tb_mix (id INT, f DOUBLE, g INT)")
+        self.cursor.execute("INSERT INTO db.tb_mix VALUES (1, 1.0, 5), (2, CAST('NaN' AS DOUBLE), 5)")
+        ast = parse_one(
+            "SELECT id FROM db.tb_mix WHERE (g + 1, id + 1) BETWEEN (CAST(0.0 AS DOUBLE), 0) AND (10, 10) ORDER BY id",
+            dialect=Iceberg,
+        )
+        self.cursor._query.register_tables_for_ast(ast)
+        try:
+            rendered = ast.sql(IcebergDuckDB)
+            self.assertEqual(rendered.count("LIST_VALUE"), 1)
+            self.assertEqual(rendered.count("g + 1"), 1)
+            self.assertEqual(rendered.count("id + 1"), 1)
+            self.assertEqual(self.cursor._query.conn.execute(rendered).fetchall(), [(1,), (2,)])
+        finally:
+            self.cursor._query.clear_registered_tables()
+
 
 if __name__ == "__main__":
     unittest.main()

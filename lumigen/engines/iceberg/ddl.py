@@ -12,7 +12,7 @@ from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError, NoSuchV
 from pyiceberg.io.pyarrow import _pyarrow_to_schema_without_ids
 from pyiceberg.schema import Schema, assign_fresh_schema_ids
 from pyiceberg.table import ALWAYS_TRUE
-from pyiceberg.types import IcebergType, ListType, MapType, NestedField, StructType
+from pyiceberg.types import DecimalType, IcebergType, ListType, MapType, NestedField, StructType
 from pyiceberg.view.metadata import SQLViewRepresentation, ViewRepresentation, ViewVersion
 
 if t.TYPE_CHECKING:
@@ -806,10 +806,18 @@ class DDLExecutor:
                                 cleanup=ctas_cleanup,
                             )
                         if self._txn.is_active:
-                            self._txn.ensure_table(canonical_old_id, existing_tbl)
-                            if to_set or to_remove:
-                                self._txn.stage_property_updates(canonical_old_id, to_set, to_remove)
-                            self._txn.stage(canonical_old_id, StagedOperation(action=DMLOperation.TRUNCATE, table=canonical_old_id))
+                            savepoint = self._txn.snapshot_table_state(canonical_old_id)
+                            try:
+                                self._txn.ensure_table(canonical_old_id, existing_tbl)
+                                if to_set or to_remove:
+                                    self._txn.stage_property_updates(canonical_old_id, to_set, to_remove)
+                                self._txn.stage(
+                                    canonical_old_id,
+                                    StagedOperation(action=DMLOperation.TRUNCATE, table=canonical_old_id),
+                                )
+                            except Exception:
+                                self._txn.restore_table_state(canonical_old_id, savepoint)
+                                raise
                         else:
                             has_snap = existing_tbl.current_snapshot() is not None
                             if to_set or to_remove or has_snap:
@@ -1086,8 +1094,7 @@ class DDLExecutor:
         target_table = IcebergSQLParser.extract_table_name(drop_exp, self.dialect, lowercase=self._lowercase_identifiers)
         kind = (drop_exp.kind or "").upper()
         is_table_drop = bool(drop_exp.args.get("purge")) or kind == "TABLE"
-        if is_table_drop or kind == "VIEW":
-            target_table = self.qualify_identifier(target_table)
+        if_exists = bool(drop_exp.args.get("exists"))
 
         if drop_exp.args.get("purge"):
             drop_func = self._catalog.purge_table
@@ -1096,41 +1103,72 @@ class DDLExecutor:
         elif kind == "VIEW":
             drop_func = self._catalog.drop_view
         elif kind in ("DATABASE", "SCHEMA"):
-            target_table = self._query.strip_catalog_prefix(target_table, is_namespace=True)
             drop_func = self._catalog.drop_namespace
         else:
             raise NotImplementedError(f"DROP {kind} unsupported.")
 
-        canonical_to_pop: t.Optional[str] = None
-        if self._txn.has_any_tables() and is_table_drop:
-            if self._txn.has_table(target_table):
-                canonical_to_pop = target_table
-            elif self._txn.has_table(target_table.lower()):
-                canonical_to_pop = target_table.lower()
+        resolved_target: str
+        exists = True
+        if is_table_drop:
+            target_table = self.qualify_identifier(target_table)
+            try:
+                tbl = self._query.load_table(target_table)
+                resolved_target = self._query.canonical_table_id(tbl)
+            except NoSuchTableError:
+                resolved_target = target_table
+                exists = False
+        elif kind == "VIEW":
+            target_table = self.qualify_identifier(target_table)
+            view = self._query.try_load_view(target_table)
+            if view is not None:
+                resolved_target = self._query.strip_catalog_prefix(".".join(view.name()))
             else:
-                try:
-                    canonical_to_pop = self._query.canonical_table_id(self._query.load_table(target_table))
-                except NoSuchTableError:
-                    pass
+                resolved_target = target_table
+                exists = False
+        else:
+            ns_name = self._query.strip_catalog_prefix(target_table, is_namespace=True)
+            resolved_target = ns_name
+            exists = self._catalog.namespace_exists(ns_name)
+            if not exists:
+                for cand in iter_case_fallback_ids(ns_name, self._lowercase_identifiers):
+                    if cand != ns_name and self._catalog.namespace_exists(cand):
+                        resolved_target = cand
+                        exists = True
+                        break
+            target_table = ns_name
 
+        if not exists and if_exists:
+            return
+
+        dropped = True
         try:
-            if drop_exp.args.get("exists"):
+            if if_exists:
                 try:
-                    drop_func(target_table)
+                    drop_func(resolved_target)
                 except (NoSuchTableError, NoSuchViewError, NoSuchNamespaceError):
-                    pass
+                    dropped = False
             else:
-                drop_func(target_table)
+                drop_func(resolved_target)
         except NotImplementedError as e:
             raise NotImplementedError(f"DROP {kind} unsupported.") from e
 
-        if canonical_to_pop is not None:
-            self._txn.drop_table_state(canonical_to_pop)
+        if not dropped:
+            return
 
         if is_table_drop:
+            if self._txn.has_table(resolved_target):
+                self._txn.drop_table_state(resolved_target)
+            elif self._txn.has_table(target_table):
+                self._txn.drop_table_state(target_table)
+            elif self._txn.has_table(target_table.lower()):
+                self._txn.drop_table_state(target_table.lower())
             self._query.evict_table_cache(target_table)
+            if resolved_target != target_table:
+                self._query.evict_table_cache(resolved_target)
         elif kind == "VIEW":
             self._query.evict_view_cache(target_table)
+            if resolved_target != target_table:
+                self._query.evict_view_cache(resolved_target)
         else:
             self._query.clear_caches()
 
@@ -1219,12 +1257,17 @@ class DDLExecutor:
                             with txn.update_schema(allow_incompatible_changes=True) as st:
                                 for action in batch:
                                     if isinstance(action, AddColumnAction):
+                                        default_val = action.default_value
+                                        if default_val is not None and isinstance(action.field_type, DecimalType):
+                                            default_val = IcebergSQLParser.quantize_decimal_default(
+                                                default_val, action.field_type
+                                            )
                                         st.add_column(
                                             path=action.path,
                                             field_type=action.field_type,
                                             doc=action.doc,
                                             required=action.required,
-                                            default_value=action.default_value,
+                                            default_value=default_val,
                                         )
                                     elif isinstance(action, RenameColumnAction):
                                         st.rename_column(action.from_path, action.to_name)

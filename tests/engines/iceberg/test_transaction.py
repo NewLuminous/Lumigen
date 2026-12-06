@@ -810,6 +810,98 @@ class TestWAPTransactionManager(IcebergTestCase):
                 buf2.close()
                 shutil.rmtree(dir2, ignore_errors=True)
 
+    def test_staged_append_and_overwrite_with_data_buffer_are_not_silently_dropped(self):
+        with self.subTest("append_with_data_buffer"):
+            self.cursor.execute("CREATE TABLE db.buf_app (id INT, val STRING)")
+            buf = SpillableArrowBuffer(threshold_bytes=1)
+            tmp_dir = None
+            try:
+                buf.append(_pa_rows([1, 2, 3]))
+                if buf._tmp_dir is not None:
+                    tmp_dir = buf._tmp_dir.name
+                self.cursor.begin()
+                self.cursor._txn.ensure_table("db.buf_app", self.cursor._query.load_table("db.buf_app"))
+                self.cursor._txn.stage(
+                    "db.buf_app",
+                    StagedOperation(action=DMLOperation.APPEND, table="db.buf_app", data_buffer=buf),
+                )
+                self.cursor.commit()
+                self.cursor.execute("SELECT id, val FROM db.buf_app ORDER BY id")
+                self.assertEqual(self.cursor.fetchall(), [(1, "v1"), (2, "v2"), (3, "v3")])
+            finally:
+                if self.cursor._txn.is_active:
+                    self.cursor.rollback()
+                buf.close()
+                if tmp_dir:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        with self.subTest("overwrite_with_data_buffer"):
+            self.cursor.execute("CREATE TABLE db.buf_ow (id INT, val STRING)")
+            self.cursor.execute("INSERT INTO db.buf_ow VALUES (99, 'old')")
+            buf = SpillableArrowBuffer(threshold_bytes=1)
+            tmp_dir = None
+            try:
+                buf.append(_pa_rows([1, 2]))
+                if buf._tmp_dir is not None:
+                    tmp_dir = buf._tmp_dir.name
+                self.cursor.begin()
+                self.cursor._txn.ensure_table("db.buf_ow", self.cursor._query.load_table("db.buf_ow"))
+                self.cursor._txn.stage(
+                    "db.buf_ow",
+                    StagedOperation(action=DMLOperation.OVERWRITE, table="db.buf_ow", data_buffer=buf),
+                )
+                self.cursor.commit()
+                self.cursor.execute("SELECT id, val FROM db.buf_ow ORDER BY id")
+                self.assertEqual(self.cursor.fetchall(), [(1, "v1"), (2, "v2")])
+            finally:
+                if self.cursor._txn.is_active:
+                    self.cursor.rollback()
+                buf.close()
+                if tmp_dir:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_restore_table_state_none_savepoint_reverts_flushed_writes_and_removes_wap_branch(self):
+        with self.subTest("empty_table_flushed_to_main_reverted"):
+            self.cursor.execute("CREATE TABLE db.sp_none_empty (id INT, val STRING)")
+            cur = self.make_cursor(flush_threshold_bytes=1)
+            try:
+                cur.begin()
+                sp = cur._txn.snapshot_table_state("db.sp_none_empty")
+                self.assertIsNone(sp)
+                cur._txn.ensure_table("db.sp_none_empty", cur._query.load_table("db.sp_none_empty"))
+                cur._txn.stage(
+                    "db.sp_none_empty",
+                    StagedOperation(action=DMLOperation.APPEND, table="db.sp_none_empty", data=_pa_rows([42])),
+                )
+                cur._txn.restore_table_state("db.sp_none_empty", sp)
+                cur.rollback()
+                self.cursor.execute("SELECT id, val FROM db.sp_none_empty")
+                self.assertEqual(self.cursor.fetchall(), [])
+            finally:
+                cur.close()
+
+        with self.subTest("non_empty_table_orphaned_wap_branch_removed"):
+            self.cursor.execute("CREATE TABLE db.sp_none_nonempty (id INT, val STRING)")
+            self.cursor.execute("INSERT INTO db.sp_none_nonempty VALUES (1, 'init')")
+            cur = self.make_cursor(flush_threshold_bytes=1)
+            try:
+                cur.begin()
+                txn_id = cur._txn.txn_id
+                sp = cur._txn.snapshot_table_state("db.sp_none_nonempty")
+                self.assertIsNone(sp)
+                cur._txn.ensure_table("db.sp_none_nonempty", cur._query.load_table("db.sp_none_nonempty"))
+                cur._txn.stage(
+                    "db.sp_none_nonempty",
+                    StagedOperation(action=DMLOperation.APPEND, table="db.sp_none_nonempty", data=_pa_rows([2])),
+                )
+                cur._txn.restore_table_state("db.sp_none_nonempty", sp)
+                tbl = self.catalog.load_table("db.sp_none_nonempty")
+                self.assertIsNone(tbl.metadata.snapshot_by_name(txn_id))
+            finally:
+                if cur._txn.is_active:
+                    cur.rollback()
+                cur.close()
+
 
 if __name__ == "__main__":
     unittest.main()

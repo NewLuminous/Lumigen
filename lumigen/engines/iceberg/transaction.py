@@ -256,13 +256,56 @@ class WAPTransactionManager:
             set(state.pending_props_to_remove),
         )
 
+    def _remove_wap_branch(self, canonical_id: str, state: TableTxnState) -> None:
+        if state.wap_branch_created and self._txn_id:
+            try:
+                tbl = self._load_table(canonical_id, True)
+                if tbl.metadata.snapshot_by_name(self._txn_id) is not None:
+                    with tbl.manage_snapshots() as ms:
+                        ms.remove_branch(self._txn_id)
+            except Exception as e:
+                logger.error(
+                    f"Failed to remove WAP branch {self._txn_id} during statement rollback for {canonical_id}: {e}"
+                )
+            state.wap_branch_created = False
+
+    def _revert_empty_table_main_writes(
+        self, canonical_id: str, state: TableTxnState
+    ) -> t.Tuple[bool, t.Optional[int]]:
+        try:
+            tbl = self._load_table(canonical_id, True)
+            curr = tbl.current_snapshot()
+            curr_id = curr.snapshot_id if curr is not None else None
+            if state.last_flushed_main_snapshot_id is not None and curr_id != state.last_flushed_main_snapshot_id:
+                logger.error(
+                    f"Refusing to revert flushed writes on empty table {canonical_id} during statement rollback: "
+                    f"main moved concurrently from {state.last_flushed_main_snapshot_id} to {curr_id}."
+                )
+                return True, curr_id
+            if curr_id is not None:
+                tbl.delete(delete_filter=ALWAYS_TRUE)
+                post = tbl.current_snapshot()
+                return True, (post.snapshot_id if post is not None else None)
+        except Exception as e:
+            logger.error(
+                f"Failed to revert flushed writes on empty table {canonical_id} during statement rollback: {e}"
+            )
+            return True, state.last_flushed_main_snapshot_id
+        return False, None
+
     def restore_table_state(
         self,
         canonical_id: str,
         savepoint: t.Optional[t.Tuple[t.List[StagedOperation], int, bool, bool, t.Optional[int], t.Optional[int], t.Optional[int], t.Dict[str, str], t.Set[str]]],
     ) -> None:
         if savepoint is None:
-            self.drop_table_state(canonical_id)
+            state = self._states.get(canonical_id)
+            if state is not None:
+                state.clear_queue()
+                self._remove_wap_branch(canonical_id, state)
+                if state.flushed_to_main and state.initial_snapshot_id is None:
+                    self._revert_empty_table_main_writes(canonical_id, state)
+                self.drop_table_state(canonical_id)
             return
         state = self._states.get(canonical_id)
         if state is None:
@@ -288,16 +331,7 @@ class WAPTransactionManager:
         state.pending_props_to_set = prev_props_to_set
         state.pending_props_to_remove = prev_props_to_remove
         if state.wap_branch_created and not prev_wap_created and self._txn_id:
-            try:
-                tbl = self._load_table(canonical_id, True)
-                if tbl.metadata.snapshot_by_name(self._txn_id) is not None:
-                    with tbl.manage_snapshots() as ms:
-                        ms.remove_branch(self._txn_id)
-            except Exception as e:
-                logger.error(
-                    f"Failed to remove WAP branch {self._txn_id} during statement rollback for {canonical_id}: {e}"
-                )
-            state.wap_branch_created = False
+            self._remove_wap_branch(canonical_id, state)
         elif state.wap_branch_created and prev_wap_created and prev_wap_snap_id is not None and self._txn_id:
             try:
                 tbl = self._load_table(canonical_id, True)
@@ -314,27 +348,9 @@ class WAPTransactionManager:
         restored_last_main_id = prev_last_flushed_main_id
         if state.flushed_to_main and state.initial_snapshot_id is None:
             if not prev_flushed_to_main:
-                try:
-                    tbl = self._load_table(canonical_id, True)
-                    curr = tbl.current_snapshot()
-                    curr_id = curr.snapshot_id if curr is not None else None
-                    if state.last_flushed_main_snapshot_id is not None and curr_id != state.last_flushed_main_snapshot_id:
-                        logger.error(
-                            f"Refusing to revert flushed writes on empty table {canonical_id} during statement rollback: "
-                            f"main moved concurrently from {state.last_flushed_main_snapshot_id} to {curr_id}."
-                        )
-                        restored_flushed_to_main = True
-                        restored_last_main_id = curr_id
-                    elif curr_id is not None:
-                        tbl.delete(delete_filter=ALWAYS_TRUE)
-                        post = tbl.current_snapshot()
-                        restored_flushed_to_main = True
-                        restored_last_main_id = post.snapshot_id if post is not None else None
-                except Exception as e:
-                    logger.error(
-                        f"Failed to revert flushed writes on empty table {canonical_id} during statement rollback: {e}"
-                    )
-                    restored_flushed_to_main = True
+                restored_flushed_to_main, restored_last_main_id = self._revert_empty_table_main_writes(
+                    canonical_id, state
+                )
             elif prev_main_snap_id is not None:
                 try:
                     tbl = self._load_table(canonical_id, True)
@@ -588,10 +604,44 @@ class WAPTransactionManager:
         with iceberg_tbl.transaction() as tx:
             self.apply_pending_props_in_tx(tx, iceberg_tbl, props_to_set, props_to_remove)
             for op in coalesced_ops:
-                if op.action == DMLOperation.APPEND and op.data is not None:
-                    tx.append(op.data, **branch_kwarg)
-                elif op.action == DMLOperation.OVERWRITE and op.data is not None:
-                    tx.overwrite(op.data, overwrite_filter=op.overwrite_filter, case_sensitive=False, **branch_kwarg)
+                if op.action == DMLOperation.APPEND:
+                    if op.data is not None:
+                        tx.append(op.data, **branch_kwarg)
+                    elif op.data_buffer is not None:
+                        if not op.data_buffer.spilled:
+                            buf_tbl = op.data_buffer.to_table()
+                            if buf_tbl is not None and buf_tbl.num_rows > 0:
+                                tx.append(buf_tbl, **branch_kwarg)
+                        else:
+                            for chunk in op.data_buffer.iter_tables(max_chunk_bytes=op.data_buffer._threshold):
+                                if chunk.num_rows > 0:
+                                    tx.append(chunk, **branch_kwarg)
+                elif op.action == DMLOperation.OVERWRITE:
+                    if op.data is not None:
+                        tx.overwrite(op.data, overwrite_filter=op.overwrite_filter, case_sensitive=False, **branch_kwarg)
+                    elif op.data_buffer is not None:
+                        if not op.data_buffer.spilled:
+                            buf_tbl = op.data_buffer.to_table()
+                            if buf_tbl is not None and buf_tbl.num_rows > 0:
+                                tx.overwrite(
+                                    buf_tbl, overwrite_filter=op.overwrite_filter, case_sensitive=False, **branch_kwarg
+                                )
+                            else:
+                                tx.delete(delete_filter=op.overwrite_filter, case_sensitive=False, **branch_kwarg)
+                        else:
+                            first_chunk = True
+                            for chunk in op.data_buffer.iter_tables(max_chunk_bytes=op.data_buffer._threshold):
+                                if chunk.num_rows == 0:
+                                    continue
+                                if first_chunk:
+                                    tx.overwrite(
+                                        chunk, overwrite_filter=op.overwrite_filter, case_sensitive=False, **branch_kwarg
+                                    )
+                                    first_chunk = False
+                                else:
+                                    tx.append(chunk, **branch_kwarg)
+                            if first_chunk:
+                                tx.delete(delete_filter=op.overwrite_filter, case_sensitive=False, **branch_kwarg)
                 elif op.action == DMLOperation.DYNAMIC_OVERWRITE and (op.data is not None or op.data_buffer is not None):
                     self._apply_dynamic_partition_overwrite(tx, iceberg_tbl, op.data, branch, data_buffer=op.data_buffer)
                 elif op.action == DMLOperation.TRUNCATE:

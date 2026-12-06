@@ -659,6 +659,39 @@ class TestIcebergSQLParser(unittest.TestCase):
             ],
         )
 
+    def test_extract_literal_value_folds_concat_and_rejects_non_literal_default(self):
+        self.assertEqual(
+            IcebergSQLParser.extract_literal_value(parse_one("'hello ' 'world'", dialect=Iceberg)),
+            "hello world",
+        )
+        fields, _ = IcebergSQLParser.parse_schema(
+            parse_one("CREATE TABLE db.t (s STRING DEFAULT 'a' 'b')", dialect=Iceberg).this
+        )
+        self.assertEqual(fields[0].initial_default, "ab")
+
+        with self.assertRaises(ValueError):
+            IcebergSQLParser.parse_schema(
+                parse_one("CREATE TABLE db.t (x INT DEFAULT 1 + 2)", dialect=Iceberg).this
+            )
+        with self.assertRaises(ValueError):
+            IcebergSQLParser.parse_alter_table(
+                "ALTER TABLE db.t ADD COLUMN ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP()",
+                dialect=Iceberg,
+            )
+
+    def test_parse_schema_sets_write_default_alongside_initial_default(self):
+        fields, _ = IcebergSQLParser.parse_schema(
+            parse_one(
+                "CREATE TABLE db.t (id INT, n INT DEFAULT 42, s STRUCT<a: INT DEFAULT 7>)",
+                dialect=Iceberg,
+            ).this
+        )
+        self.assertEqual(fields[1].initial_default, 42)
+        self.assertEqual(fields[1].write_default, 42)
+        nested = fields[2].field_type.fields[0]
+        self.assertEqual(nested.initial_default, 7)
+        self.assertEqual(nested.write_default, 7)
+
 
 if __name__ == "__main__":
     unittest.main()

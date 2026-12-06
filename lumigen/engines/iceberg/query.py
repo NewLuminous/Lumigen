@@ -879,6 +879,7 @@ class DuckDBQueryEngine:
                         np_rels.append(lat)
             for rel in np_rels:
                 rel_before = len(np_col_aliases)
+                explicit_alias_cols: t.List[str] = []
                 for ta_owner in (rel, rel.this if isinstance(rel, exp.Lateral) and isinstance(rel.this, exp.Expression) else None):
                     if ta_owner is None:
                         continue
@@ -886,18 +887,22 @@ class DuckDBQueryEngine:
                     if isinstance(ta, exp.TableAlias) and ta.columns:
                         for c_id in ta.columns:
                             if c_id.name:
-                                np_col_aliases.add(c_id.name.lower())
+                                cname_l = c_id.name.lower()
+                                np_col_aliases.add(cname_l)
+                                explicit_alias_cols.append(cname_l)
                 inner_rel = rel.this if isinstance(rel, exp.Lateral) else rel
                 if isinstance(inner_rel, exp.Subquery) and isinstance(inner_rel.this, exp.Select):
-                    sub_sel = inner_rel.this
+                    sub_exprs = inner_rel.this.expressions
                     sub_has_star = any(
                         isinstance(e, exp.Star) or (isinstance(e, exp.Column) and isinstance(e.this, exp.Star))
-                        for e in sub_sel.expressions
+                        for e in sub_exprs
                     )
                     if sub_has_star:
                         has_opaque_np = True
                     else:
-                        for e in sub_sel.expressions:
+                        # Table-column aliases (AS sub(z)) overwrite the positional inner SELECT names.
+                        tail_exprs = sub_exprs[len(explicit_alias_cols):] if explicit_alias_cols else sub_exprs
+                        for e in tail_exprs:
                             if e.output_name:
                                 np_col_aliases.add(e.output_name.lower())
                 elif len(np_col_aliases) == rel_before:
