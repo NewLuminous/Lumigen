@@ -17,8 +17,9 @@ from pyiceberg.types import DoubleType, IntegerType, LongType, NestedField, Stri
 
 from engines.iceberg.arrow import align_arrow_table_to_schema
 from engines.iceberg.dialect import Iceberg, IcebergDuckDB
-from engines.iceberg.dml import _default_expr_for_col
+from engines.iceberg.dml import _CompactRidBitset, _default_expr_for_col
 import engines.iceberg.nan_rewrite as _nan_rewrite_mod
+from engines.iceberg.pushdown import deduplicate_keys
 from tests.engines.iceberg.helpers import IcebergTestCase
 
 
@@ -1824,6 +1825,170 @@ class TestIcebergDML(IcebergTestCase):
                 self.assertEqual(low_cur.fetchall(), [(20, 0, 24)])
         finally:
             low_cur.close()
+
+    def test_native_delete_sql_3vl_and_with_is_null(self):
+        with self.subTest("and_eq_is_null"):
+            self.cursor.execute("CREATE TABLE db.t3vl_eq (id INT, a INT)")
+            self.cursor.execute("INSERT INTO db.t3vl_eq VALUES (1, 1), (2, NULL), (3, 2)")
+            self.cursor.execute("DELETE FROM db.t3vl_eq WHERE a = 1 AND a IS NULL")
+            self.cursor.execute("SELECT id FROM db.t3vl_eq ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1,), (2,), (3,)])
+
+        with self.subTest("negated_or_neq_is_not_null"):
+            self.cursor.execute("CREATE TABLE db.t3vl_not (id INT, a INT)")
+            self.cursor.execute("INSERT INTO db.t3vl_not VALUES (1, 1), (2, NULL), (3, 2)")
+            self.cursor.execute("DELETE FROM db.t3vl_not WHERE NOT (a != 1 OR a IS NOT NULL)")
+            self.cursor.execute("SELECT id FROM db.t3vl_not ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1,), (2,), (3,)])
+
+        with self.subTest("like_and_is_null"):
+            self.cursor.execute("CREATE TABLE db.t3vl_like (id INT, name STRING)")
+            self.cursor.execute("INSERT INTO db.t3vl_like VALUES (1, 'alice'), (2, NULL), (3, 'bob')")
+            self.cursor.execute("DELETE FROM db.t3vl_like WHERE name LIKE 'a%' AND name IS NULL")
+            self.cursor.execute("SELECT id FROM db.t3vl_like ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1,), (2,), (3,)])
+
+        with self.subTest("float_eq_and_is_null"):
+            self.cursor.execute("CREATE TABLE db.t3vl_flt (id INT, f DOUBLE)")
+            self.cursor.execute("INSERT INTO db.t3vl_flt VALUES (1, 1.0), (2, NULL), (3, CAST('NaN' AS DOUBLE))")
+            self.cursor.execute("DELETE FROM db.t3vl_flt WHERE f = 1.0 AND f IS NULL")
+            self.cursor.execute("SELECT id FROM db.t3vl_flt ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1,), (2,), (3,)])
+
+    def test_native_update_sql_3vl_and_with_or_is_null(self):
+        self.cursor.execute("CREATE TABLE db.t3vl_u (id INT, a INT, b INT, v STRING)")
+        self.cursor.execute("INSERT INTO db.t3vl_u VALUES (1, 1, 2, 'one'), (2, NULL, 2, 'null_a'), (3, 2, 2, 'two')")
+        self.cursor.execute("UPDATE db.t3vl_u SET v = 'upd' WHERE a = 1 AND (b = 2 OR a IS NULL)")
+        self.cursor.execute("SELECT id, a, b, v FROM db.t3vl_u ORDER BY id")
+        self.assertEqual(
+            self.cursor.fetchall(),
+            [(1, 1, 2, "upd"), (2, None, 2, "null_a"), (3, 2, 2, "two")],
+        )
+
+    def test_composite_match_filter_preserves_unmatched_null_rows_in_merge(self):
+        self.cursor.execute("CREATE TABLE db.comp_m (a INT, b INT, v STRING)")
+        self.cursor.execute(
+            "INSERT INTO db.comp_m VALUES (1, 10, 'm1'), (NULL, 20, 'm2'), (NULL, 10, 'KEEP_ME'), (2, 10, 'keep2')"
+        )
+        self.cursor.execute("CREATE TABLE db.comp_ms (a INT, b INT, v STRING)")
+        self.cursor.execute("INSERT INTO db.comp_ms VALUES (1, 10, 'u1'), (NULL, 20, 'u2')")
+        self.cursor.execute(
+            "MERGE INTO db.comp_m t USING db.comp_ms s ON t.a <=> s.a AND t.b <=> s.b WHEN MATCHED THEN UPDATE SET v = s.v"
+        )
+        self.cursor.execute("SELECT a, b, v FROM db.comp_m ORDER BY a NULLS LAST, b")
+        self.assertEqual(
+            self.cursor.fetchall(),
+            [(1, 10, "u1"), (2, 10, "keep2"), (None, 10, "KEEP_ME"), (None, 20, "u2")],
+        )
+
+    def test_composite_match_filter_preserves_unmatched_null_rows_in_keyless_delete_and_update(self):
+        with self.subTest("keyless_delete"):
+            self.cursor.execute("CREATE TABLE db.kl_del (a INT, b INT)")
+            self.cursor.execute("INSERT INTO db.kl_del VALUES (1, 10), (NULL, 20), (NULL, 10), (2, 10)")
+            self.cursor.execute("DELETE FROM db.kl_del WHERE ((a = 1 AND b = 10) OR (a IS NULL AND b = 20)) AND (b + 0) > 0")
+            self.cursor.execute("SELECT a, b FROM db.kl_del ORDER BY a NULLS LAST, b")
+            self.assertEqual(self.cursor.fetchall(), [(2, 10), (None, 10)])
+
+        with self.subTest("keyless_update"):
+            self.cursor.execute("CREATE TABLE db.kl_upd (a INT, b INT, v STRING)")
+            self.cursor.execute(
+                "INSERT INTO db.kl_upd VALUES (1, 10, 'same'), (NULL, 20, 'same'), (NULL, 10, 'same'), (2, 10, 'same')"
+            )
+            self.cursor.execute(
+                "UPDATE db.kl_upd SET v = 'NEW' WHERE ((a = 1 AND b = 10) OR (a IS NULL AND b = 20)) AND length(v) > 0"
+            )
+            self.cursor.execute("SELECT a, b, v FROM db.kl_upd ORDER BY a NULLS LAST, b")
+            self.assertEqual(
+                self.cursor.fetchall(),
+                [(1, 10, "NEW"), (2, 10, "same"), (None, 10, "same"), (None, 20, "NEW")],
+            )
+
+    def test_native_delete_rejects_non_standard_timestamp_separator(self):
+        self.cursor.execute("CREATE TABLE db.ts_sep (id INT, ts TIMESTAMP_NTZ)")
+        self.cursor.execute("INSERT INTO db.ts_sep VALUES (1, TIMESTAMP_NTZ '2026-01-01 12:00:00')")
+        self.cursor.execute("DELETE FROM db.ts_sep WHERE ts = TRY_CAST('2026-01-01X12:00:00' AS TIMESTAMP_NTZ)")
+        self.cursor.execute("SELECT id FROM db.ts_sep")
+        self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+    def test_deduplicate_keys_preserves_uuid_nullability(self):
+        u1 = uuid.uuid4().bytes
+        u2 = uuid.uuid4().bytes
+        schema = pa.schema([pa.field("u", pa.uuid(), nullable=True)])
+        t1 = pa.table({"u": pa.ExtensionArray.from_storage(pa.uuid(), pa.array([u1, u1, u2], type=pa.binary(16)))}, schema=schema)
+        t2 = pa.table({"u": pa.ExtensionArray.from_storage(pa.uuid(), pa.array([None], type=pa.binary(16)))}, schema=schema)
+
+        d1 = deduplicate_keys(t1, ["u"])
+        d2 = deduplicate_keys(t2, ["u"])
+        self.assertTrue(d1.schema.field("u").nullable)
+        self.assertEqual(pa.concat_tables([d1, d2]).num_rows, 3)
+
+    def test_merge_float32_infinity_join_key_updates_without_duplication(self):
+        self.cursor.execute("CREATE TABLE db.mf (k FLOAT, v STRING)")
+        self.cursor.execute(
+            "INSERT INTO db.mf VALUES (1.0, 'one'), (CAST('Infinity' AS FLOAT), 'old'), (CAST('-Infinity' AS FLOAT), 'neg_old')"
+        )
+        self.cursor.execute("CREATE TABLE db.mfs (k FLOAT, v STRING)")
+        self.cursor.execute(
+            "INSERT INTO db.mfs VALUES (CAST('Infinity' AS FLOAT), 'new'), (CAST('-Infinity' AS FLOAT), 'neg_new')"
+        )
+        self.cursor.execute(
+            "MERGE INTO db.mf t USING db.mfs s ON t.k = s.k "
+            "WHEN MATCHED THEN UPDATE SET v = s.v "
+            "WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v)"
+        )
+        self.cursor.execute("SELECT k, v FROM db.mf ORDER BY k, v")
+        self.assertEqual(
+            self.cursor.fetchall(),
+            [(float("-inf"), "neg_new"), (1.0, "one"), (float("inf"), "new")],
+        )
+
+    def test_native_delete_sql_3vl_and_with_or_neq_and_or_eq(self):
+        self.cursor.execute("CREATE TABLE db.t3vl_more (id INT, a INT, b INT)")
+        self.cursor.execute("INSERT INTO db.t3vl_more VALUES (1, 1, 2), (2, NULL, 2), (3, 2, 2)")
+        self.cursor.execute("DELETE FROM db.t3vl_more WHERE a = 1 AND (b = 2 OR a != 2)")
+        self.cursor.execute("SELECT id FROM db.t3vl_more ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(2,), (3,)])
+
+        self.cursor.execute("DELETE FROM db.t3vl_more WHERE a = 1 AND (b = 2 OR a = 3)")
+        self.cursor.execute("SELECT id FROM db.t3vl_more ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(2,), (3,)])
+
+    def test_merge_cross_type_float32_target_with_int_source(self):
+        self.cursor.execute("CREATE TABLE db.mf_cross (k FLOAT, v STRING)")
+        self.cursor.execute("INSERT INTO db.mf_cross VALUES (1.0, 'old'), (CAST('Infinity' AS FLOAT), 'inf_old')")
+        self.cursor.execute("CREATE TABLE db.mfs_int (k INT, v STRING)")
+        self.cursor.execute("INSERT INTO db.mfs_int VALUES (1, 'new')")
+        self.cursor.execute(
+            "MERGE INTO db.mf_cross t USING db.mfs_int s ON t.k = s.k WHEN MATCHED THEN UPDATE SET v = s.v"
+        )
+        self.cursor.execute("SELECT k, v FROM db.mf_cross ORDER BY k")
+        self.assertEqual(self.cursor.fetchall(), [(1.0, "new"), (float("inf"), "inf_old")])
+
+    def test_compact_rid_bitset_and_keyless_duplicate_merge(self):
+        bs = _CompactRidBitset(20)
+        self.assertTrue(bs.check_and_mark([0, 7, 8, 15, 19]))
+        self.assertFalse(bs.check_and_mark([1, 15]))
+        self.assertFalse(bs.check_and_mark([2, 2]))
+        bs.mark_all([3, 17, 25])
+        decoded = [
+            rid
+            for batch in bs.iter_set_batches(batch_size=8)
+            for rid in batch.column(0).to_pylist()
+        ]
+        self.assertEqual(decoded, [0, 1, 2, 3, 7, 8, 15, 17, 19, 25])
+
+        # End-to-end keyless merge with duplicate target keys relies on RID bitset survivor tracking
+        self.cursor.execute("CREATE TABLE db.kl_dup (k INT, tag STRING, v STRING)")
+        self.cursor.execute("INSERT INTO db.kl_dup VALUES (1, 'a', 'old_a'), (1, 'b', 'keep_b'), (2, 'c', 'old_c')")
+        self.cursor.execute("CREATE TABLE db.kl_dup_s (k INT, tag STRING, v STRING)")
+        self.cursor.execute("INSERT INTO db.kl_dup_s VALUES (1, 'a', 'upd_a'), (2, 'c', 'del_c')")
+        self.cursor.execute(
+            "MERGE INTO db.kl_dup t USING db.kl_dup_s s ON t.k = s.k "
+            "WHEN MATCHED AND t.tag = 'a' THEN UPDATE SET v = s.v "
+            "WHEN MATCHED AND t.tag = 'c' THEN DELETE"
+        )
+        self.cursor.execute("SELECT k, tag, v FROM db.kl_dup ORDER BY k, tag")
+        self.assertEqual(self.cursor.fetchall(), [(1, "a", "upd_a"), (1, "b", "keep_b")])
 
 
 if __name__ == "__main__":

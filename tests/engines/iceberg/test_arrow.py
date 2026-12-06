@@ -1595,6 +1595,26 @@ class TestIcebergArrow(unittest.TestCase):
             with self.assertRaises((pa.ArrowInvalid, ValueError)):
                 cast_array_to_type(pa.array(["12:34:56Z"], type=pa.string()), pa.time64("us"))
 
+    def test_spillable_arrow_buffer_append_after_finalize_preserves_or_rejects(self):
+        buf = SpillableArrowBuffer(threshold_bytes=1)
+        t1 = pa.table({"id": pa.array([1, 2], type=pa.int32())})
+        t2 = pa.table({"id": pa.array([3, 4], type=pa.int32())})
+        buf.append(t1)
+        first_dir = buf._tmp_dir.name
+        try:
+            res1 = buf.to_table()
+            self.assertEqual(res1["id"].to_pylist(), [1, 2])
+            try:
+                buf.append(t2)
+            except (RuntimeError, ValueError):
+                return
+            res2 = buf.to_table()
+            self.assertEqual(res2.num_rows, buf.total_rows)
+            self.assertEqual(res2["id"].to_pylist(), [1, 2, 3, 4])
+        finally:
+            buf.close()
+            shutil.rmtree(first_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

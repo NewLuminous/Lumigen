@@ -1669,6 +1669,169 @@ class TestDuckDBQueryEngine(IcebergTestCase):
             cur1.close()
             cur2.close()
 
+    def test_nested_tuple_comparison_nan_and_null_semantics(self):
+        self.cursor.execute("CREATE TABLE db.nt (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.nt VALUES (1, CAST('NaN' AS DOUBLE)), (2, NULL), (3, 1.0)")
+
+        with self.subTest("nan_and_null_vs_nan"):
+            self.cursor.execute("SELECT id, ((f, 1), 2) < ((CAST('NaN' AS DOUBLE), 1), 3) FROM db.nt ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, False), (2, None), (3, False)])
+
+        with self.subTest("null_vs_finite"):
+            self.cursor.execute("SELECT id, ((f, 1), 2) < ((1.0::DOUBLE, 1), 3) FROM db.nt ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, False), (2, None), (3, True)])
+
+    def test_float_comparison_with_subquery_operands_parses_cleanly(self):
+        self.cursor.execute("CREATE TABLE db.nf (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.nf VALUES (1, 1.0), (2, CAST('NaN' AS DOUBLE)), (3, 5.0)")
+
+        with self.subTest("compound_scalar_subquery_lhs"):
+            self.cursor.execute(
+                "SELECT id FROM db.nf WHERE (SELECT MIN(f) FROM db.nf WHERE id IN (1, 3)) + 1.0 > f ORDER BY id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+        with self.subTest("two_nontrivial_operands_with_correlated_subquery"):
+            self.cursor.execute(
+                "SELECT a.id FROM db.nf a WHERE (a.f + 1.0) > (SELECT MIN(b.f) FROM db.nf b WHERE b.id = a.id) ORDER BY a.id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1,), (3,)])
+
+        with self.subTest("between_with_subquery_and_arithmetic"):
+            self.cursor.execute(
+                "SELECT id FROM db.nf WHERE (f + 1.0) BETWEEN 0.0 AND (SELECT MIN(f) + 2.0 FROM db.nf WHERE id IN (1, 3)) ORDER BY id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+    def test_quantified_float_comparison_with_window_function_lhs(self):
+        self.cursor.execute("CREATE TABLE db.q1 (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.q1 VALUES (1, 10.0), (2, 20.0)")
+        self.cursor.execute("CREATE TABLE db.q2 (x DOUBLE)")
+        self.cursor.execute("INSERT INTO db.q2 VALUES (5.0), (25.0)")
+        self.cursor.execute("SELECT id, AVG(f) OVER () > ANY (SELECT x FROM db.q2) FROM db.q1 ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, True), (2, True)])
+
+    def test_quantified_comparison_with_nan_string_literal(self):
+        self.cursor.execute("CREATE TABLE db.nq (f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.nq VALUES (1.0), (2.0)")
+        self.cursor.execute("SELECT 'NaN' > ANY (SELECT f FROM db.nq)")
+        self.assertEqual(self.cursor.fetchall(), [(False,)])
+
+    def test_struct_bracket_access_applies_float_nan_guard(self):
+        self.cursor.execute("CREATE TABLE db.st_flt (id INT, s STRUCT<a: DOUBLE>)")
+        self.cursor.execute(
+            "INSERT INTO db.st_flt VALUES "
+            "(1, STRUCT(1.0::DOUBLE AS a)), (2, STRUCT(CAST('NaN' AS DOUBLE) AS a)), (3, STRUCT(-1.0::DOUBLE AS a)), (4, NULL)"
+        )
+
+        with self.subTest("table_struct_column_bracket"):
+            self.cursor.execute("SELECT id, s['a'] > 0 FROM db.st_flt ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, True), (2, False), (3, False), (4, None)])
+
+        with self.subTest("named_struct_bracket"):
+            self.cursor.execute("SELECT id, named_struct('a', s.a)['a'] > 0 FROM db.st_flt ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, True), (2, False), (3, False), (4, None)])
+
+    def test_evict_table_and_view_cache_strip_catalog_prefix(self):
+        self.cursor.execute("CREATE TABLE db.ev_t (id INT)")
+        self.cursor.execute("CREATE VIEW db.ev_v AS SELECT id FROM db.ev_t")
+
+        with self.subTest("table_cache"):
+            self.cursor._query.load_table("db.ev_t")
+            self.assertTrue(self.cursor._query.has_cached_table("db.ev_t"))
+            self.cursor._query.evict_table_cache("default.db.ev_t")
+            self.assertFalse(self.cursor._query.has_cached_table("db.ev_t"))
+
+        with self.subTest("view_cache"):
+            self.assertIsNotNone(self.cursor._query.try_load_view("db.ev_v"))
+            self.assertTrue(any(k.lower() == "db.ev_v" for k in self.cursor._query._view_cache))
+            self.cursor._query.evict_view_cache("default.db.ev_v")
+            self.assertFalse(any(k.lower() == "db.ev_v" for k in self.cursor._query._view_cache))
+
+    def test_nested_non_float_tuple_inside_float_tuple_null_semantics(self):
+        self.cursor.execute("CREATE TABLE db.nt_nf (id INT, f DOUBLE, n INT)")
+        self.cursor.execute(
+            "INSERT INTO db.nt_nf VALUES "
+            "(1, 1.0, NULL), (2, 1.0, 2), (3, CAST('NaN' AS DOUBLE), 2), "
+            "(4, 4.0, 2), (5, CAST('NaN' AS DOUBLE), 1)"
+        )
+        self.cursor.execute("SELECT id, ((1, n), f) < ((1, 2), 3.0) FROM db.nt_nf ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, None), (2, True), (3, False), (4, False), (5, True)])
+
+    def test_quantified_all_and_array_edge_cases(self):
+        self.cursor.execute("CREATE TABLE db.qa_lhs (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.qa_lhs VALUES (1, 10.0), (2, 20.0), (3, CAST('NaN' AS DOUBLE)), (4, NULL)")
+        self.cursor.execute("CREATE TABLE db.qa_rhs (id INT, x DOUBLE)")
+        self.cursor.execute("INSERT INTO db.qa_rhs VALUES (1, 5.0), (1, CAST('NaN' AS DOUBLE)), (2, 5.0), (2, NULL)")
+        self.cursor.execute("CREATE TABLE db.qa_empty (x DOUBLE)")
+
+        with self.subTest("all_nan_null_empty"):
+            self.cursor.execute("SELECT id, f > ALL (SELECT x FROM db.qa_empty) FROM db.qa_lhs ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, True), (2, True), (3, True), (4, True)])
+
+            self.cursor.execute(
+                "SELECT id, f > ALL (SELECT x FROM db.qa_rhs WHERE id = 1) FROM db.qa_lhs ORDER BY id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1, False), (2, False), (3, False), (4, None)])
+
+            self.cursor.execute(
+                "SELECT id, f > ALL (SELECT x FROM db.qa_rhs WHERE id = 2) FROM db.qa_lhs ORDER BY id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1, None), (2, None), (3, False), (4, None)])
+
+        with self.subTest("correlated_rhs_with_window_lhs_and_having"):
+            self.cursor.execute(
+                "SELECT l.id, AVG(l.f) OVER () > ANY (SELECT r.x FROM db.qa_rhs r WHERE r.id = l.id) "
+                "FROM db.qa_lhs l WHERE l.id IN (1, 2) ORDER BY l.id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1, True), (2, True)])
+
+            self.cursor.execute(
+                "SELECT l.id FROM db.qa_lhs l WHERE l.id IN (1, 2) "
+                "GROUP BY l.id HAVING AVG(l.f) > ALL (SELECT r.x FROM db.qa_rhs r WHERE r.id = l.id) ORDER BY l.id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [])
+
+    def test_tuple_between_single_evaluation_wrapping(self):
+        self.cursor.execute("CREATE TABLE db.tb_eval (id INT, f DOUBLE, g INT)")
+        self.cursor.execute("INSERT INTO db.tb_eval VALUES (1, 1.0, 5), (2, CAST('NaN' AS DOUBLE), 5)")
+        ast = parse_one(
+            "SELECT id FROM db.tb_eval WHERE (f + 1.0, g) BETWEEN SYMMETRIC (10.0, 10) AND (0.0, 0) ORDER BY id",
+            dialect=Iceberg,
+        )
+        self.cursor._query.register_tables_for_ast(ast)
+        try:
+            rendered = ast.sql(IcebergDuckDB)
+            self.assertEqual(rendered.count("LIST_VALUE"), 1)
+            self.assertEqual(self.cursor._query.conn.execute(rendered).fetchall(), [(1,)])
+        finally:
+            self.cursor._query.clear_registered_tables()
+
+    def test_lateral_queries_preserve_column_pruning(self):
+        self.cursor.execute("CREATE TABLE db.lat_wide (id INT, a INT, unused STRING, arr ARRAY<INT>)")
+        self.cursor.execute("INSERT INTO db.lat_wide VALUES (1, 10, 'skip', ARRAY(100, 200))")
+
+        seen_fields = []
+        tbl = self.catalog.load_table("db.lat_wide")
+        orig_cls_scan = type(tbl).scan
+
+        def _spy_scan(tbl_self, *args, **kwargs):
+            seen_fields.append(tuple(kwargs.get("selected_fields") or ()))
+            return orig_cls_scan(tbl_self, *args, **kwargs)
+
+        with patch.object(type(tbl), "scan", _spy_scan):
+            self.cursor.execute(
+                "SELECT t.id, l.x FROM db.lat_wide t, LATERAL (SELECT t.a + 1 AS x) AS l ORDER BY t.id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1, 11)])
+            self.cursor.execute("SELECT t.id, v FROM db.lat_wide t LATERAL VIEW EXPLODE(t.arr) u AS v ORDER BY v")
+            self.assertEqual(self.cursor.fetchall(), [(1, 100), (1, 200)])
+
+        self.assertEqual(len(seen_fields), 2)
+        for sf in seen_fields:
+            self.assertNotIn("*", sf)
+            self.assertNotIn("unused", sf)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -334,6 +334,17 @@ class TablePushdownExtractor:
                 if rel_exp.alias:
                     self.non_physical_aliases_by_scope[scope_id].add(rel_exp.alias.lower())
 
+        # Track LATERAL relations (FROM/JOIN lateral subqueries & UNNEST, or Spark LATERAL VIEW)
+        for lat_exp in parsed_ast.find_all(exp.Lateral):
+            if isinstance(lat_exp.parent, (exp.From, exp.Join, exp.Select, exp.Table, exp.Subquery)):
+                scope = lat_exp.find_ancestor(*self.scope_types)
+                scope_id = id(scope) if scope else 'root'
+                self.relation_count_by_scope[scope_id] += 1
+                if lat_exp.alias:
+                    self.non_physical_aliases_by_scope[scope_id].add(lat_exp.alias.lower())
+                if isinstance(lat_exp.this, exp.Expression) and lat_exp.this.alias:
+                    self.non_physical_aliases_by_scope[scope_id].add(lat_exp.this.alias.lower())
+
     def _resolve_qualified_in_scope(
         self,
         tables_in_scope: t.Sequence[exp.Table],

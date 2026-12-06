@@ -415,6 +415,10 @@ class DDLExecutor:
                 namespace, properties=create_meta.properties
             )
 
+    def _effective_flush_threshold(self) -> int:
+        threshold = self._txn.flush_threshold_bytes
+        return threshold if threshold > 0 else DEFAULT_SPILL_THRESHOLD_BYTES
+
     def _append_reader_chunked(
         self,
         target_tbl: PyIcebergTable,
@@ -422,7 +426,7 @@ class DDLExecutor:
         prep_batch: t.Callable[[pa.RecordBatch], pa.Table],
     ) -> int:
         """Flushes reader batches in flush_threshold_bytes-bounded pa.Table chunks inside one transaction."""
-        threshold = self._txn.flush_threshold_bytes
+        threshold = self._effective_flush_threshold()
         rows_written = 0
         chunks: t.List[pa.Table] = []
         chunk_bytes = 0
@@ -584,11 +588,7 @@ class DDLExecutor:
             try:
                 if create_meta.location is not None:
                     # Explicit location cannot be shared between staging_tbl and new_tbl; buffer/spill then drop staging first
-                    threshold = (
-                        self._txn.flush_threshold_bytes
-                        if self._txn.flush_threshold_bytes > 0
-                        else DEFAULT_SPILL_THRESHOLD_BYTES
-                    )
+                    threshold = self._effective_flush_threshold()
                     with SpillableArrowBuffer(threshold, prefix="stage_spill") as spill_buf:
                         if is_ctas and staging_tbl.current_snapshot() is not None:
                             for batch in staging_tbl.scan().to_arrow_batch_reader():
@@ -658,11 +658,7 @@ class DDLExecutor:
     ) -> int:
         # Explicit identical location cannot coexist with staging table; validate & align BEFORE drop
         target_arrow_schema = create_meta.schema.as_arrow()
-        threshold = (
-            self._txn.flush_threshold_bytes
-            if self._txn.flush_threshold_bytes > 0
-            else DEFAULT_SPILL_THRESHOLD_BYTES
-        )
+        threshold = self._effective_flush_threshold()
 
         with SpillableArrowBuffer(threshold, prefix="replace") as spill_buf:
             if is_ctas:
@@ -746,11 +742,7 @@ class DDLExecutor:
                         )
                         if self._query.has_cached_table(target_name):
                             # Drain into a spillable buffer before replacing target (works even for self-referencing views)
-                            threshold = (
-                                self._txn.flush_threshold_bytes
-                                if self._txn.flush_threshold_bytes > 0
-                                else DEFAULT_SPILL_THRESHOLD_BYTES
-                            )
+                            threshold = self._effective_flush_threshold()
                             ctas_spill = SpillableArrowBuffer(threshold, prefix="ctas_replace")
                             ctas_cleanup = ctas_spill.close
                             raw_reader = rel.to_arrow_reader(self._batch_size)
@@ -1038,8 +1030,13 @@ class DDLExecutor:
         )
 
         old_view = self._query.try_load_view(view_name) if replace else None
+        canonical_old_view = (
+            self._query.strip_catalog_prefix(".".join(old_view.name()))
+            if old_view is not None
+            else None
+        )
         replaced_atomically = False
-        if replace and old_view is not None:
+        if replace and old_view is not None and canonical_old_view == view_name:
             replace_fn = getattr(self._catalog, "replace_view", None)
             if callable(replace_fn):
                 try:
@@ -1054,9 +1051,10 @@ class DDLExecutor:
                     replaced_atomically = False
 
         if not replaced_atomically:
+            drop_target = canonical_old_view or view_name
             if replace and old_view is not None:
                 try:
-                    self._catalog.drop_view(view_name)
+                    self._catalog.drop_view(drop_target)
                 except NoSuchViewError:
                     old_view = None
 
@@ -1071,16 +1069,18 @@ class DDLExecutor:
                 if old_view is not None:
                     try:
                         self._catalog.create_view(
-                            identifier=view_name,
+                            identifier=drop_target,
                             schema=old_view.schema(),
                             view_version=old_view.current_version(),
                             location=old_view.location(),
                             properties=dict(old_view.properties),
                         )
                     except Exception as restore_err:
-                        logger.error(f"CRITICAL: Failed to restore replaced view '{view_name}': {restore_err}")
+                        logger.error(f"CRITICAL: Failed to restore replaced view '{drop_target}': {restore_err}")
                 raise
         self._query.evict_view_cache(view_name)
+        if canonical_old_view and canonical_old_view != view_name:
+            self._query.evict_view_cache(canonical_old_view)
 
     def execute_drop(self, drop_exp: exp.Drop) -> None:
         target_table = IcebergSQLParser.extract_table_name(drop_exp, self.dialect, lowercase=self._lowercase_identifiers)
@@ -1137,17 +1137,6 @@ class DDLExecutor:
     def execute_alter(self, query: str) -> None:
         alter_meta = IcebergSQLParser.parse_alter_table(query, dialect=self.dialect, lowercase=self._lowercase_identifiers)
         alter_meta.target_table = self.qualify_identifier(alter_meta.target_table)
-        if alter_meta.rename_table_to is not None:
-            if "." not in alter_meta.rename_table_to:
-                ns = (
-                    alter_meta.target_table.rsplit(".", 1)[0]
-                    if "." in alter_meta.target_table
-                    else self._query.default_namespace
-                )
-                if ns:
-                    alter_meta.rename_table_to = f"{ns}.{alter_meta.rename_table_to}"
-            else:
-                alter_meta.rename_table_to = self._query.strip_catalog_prefix(alter_meta.rename_table_to)
         has_table_updates = bool(
             alter_meta.schema_actions
             or alter_meta.properties_to_set
@@ -1155,7 +1144,8 @@ class DDLExecutor:
         )
 
         iceberg_tbl = None
-        if has_table_updates or self._txn.has_any_tables():
+        canonical_id = alter_meta.target_table
+        if has_table_updates or alter_meta.rename_table_to is not None or self._txn.has_any_tables():
             try:
                 iceberg_tbl = self._query.load_table(alter_meta.target_table)
             except NoSuchTableError:
@@ -1168,6 +1158,22 @@ class DDLExecutor:
                     f"Cannot ALTER TABLE '{alter_meta.target_table}' while uncommitted writes exist "
                     f"in the current transaction. Commit or roll back first."
                 )
+
+        if alter_meta.rename_table_to is not None:
+            if "." not in alter_meta.rename_table_to:
+                ns = (
+                    canonical_id.rsplit(".", 1)[0]
+                    if "." in canonical_id
+                    else (
+                        alter_meta.target_table.rsplit(".", 1)[0]
+                        if "." in alter_meta.target_table
+                        else self._query.default_namespace
+                    )
+                )
+                if ns:
+                    alter_meta.rename_table_to = f"{ns}.{alter_meta.rename_table_to}"
+            else:
+                alter_meta.rename_table_to = self._query.strip_catalog_prefix(alter_meta.rename_table_to)
 
         if has_table_updates and iceberg_tbl is not None:
             effective_actions = _filter_conditional_alter_actions(alter_meta.schema_actions, iceberg_tbl.schema())
@@ -1255,16 +1261,20 @@ class DDLExecutor:
                     if effective_props_to_remove:
                         txn.remove_properties(*effective_props_to_remove)
 
-                self._query.evict_table_cache(alter_meta.target_table)
+                self._query.evict_table_cache(canonical_id)
+                if alter_meta.target_table != canonical_id:
+                    self._query.evict_table_cache(alter_meta.target_table)
 
         if alter_meta.rename_table_to is not None:
             try:
-                self._catalog.rename_table(alter_meta.target_table, alter_meta.rename_table_to)
+                self._catalog.rename_table(canonical_id, alter_meta.rename_table_to)
             except NoSuchTableError:
                 if alter_meta.if_exists:
                     return
                 raise
-            self._query.evict_table_cache(alter_meta.target_table)
+            self._query.evict_table_cache(canonical_id)
+            if alter_meta.target_table != canonical_id:
+                self._query.evict_table_cache(alter_meta.target_table)
             self._query.evict_table_cache(alter_meta.rename_table_to)
 
     def execute_describe(self, describe_exp: exp.Describe) -> DuckDBPyConnection:
@@ -1350,7 +1360,13 @@ class DDLExecutor:
                         db_name.lower() if self._lowercase_identifiers else db_name,
                         is_namespace=True,
                     )
-                    namespaces.add(db_name)
+                    resolved_ns = db_name
+                    if not self._catalog.namespace_exists(resolved_ns):
+                        for cand in iter_case_fallback_ids(db_name, self._lowercase_identifiers):
+                            if cand != resolved_ns and self._catalog.namespace_exists(cand):
+                                resolved_ns = cand
+                                break
+                    namespaces.add(resolved_ns)
                 elif self._query.default_namespace:
                     namespaces.add(self._query.default_namespace)
                 else:

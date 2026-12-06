@@ -113,17 +113,33 @@ class TableTxnState:
     pending_props_to_remove: t.Set[str] = field(default_factory=set)
     _queued_bytes: int = 0
 
-    def enqueue(self, op: StagedOperation) -> None:
+    def enqueue(
+        self,
+        op: StagedOperation,
+        *,
+        defer_close: bool = False,
+    ) -> t.List[SpillableArrowBuffer]:
         normalized = _normalize_staged_op(op)
         if normalized is None:
-            return
+            return []
+        displaced: t.List[SpillableArrowBuffer] = []
         if normalized.action in (DMLOperation.OVERWRITE, DMLOperation.TRUNCATE) and normalized.overwrite_filter == ALWAYS_TRUE:
-            self.clear_queue(exclude_buffer=normalized.data_buffer)
+            if defer_close:
+                displaced = [
+                    old_op.data_buffer
+                    for old_op in self.ops_queue
+                    if old_op.data_buffer is not None and old_op.data_buffer is not normalized.data_buffer
+                ]
+                self.ops_queue.clear()
+                self._queued_bytes = 0
+            else:
+                self.clear_queue(exclude_buffer=normalized.data_buffer)
         self.ops_queue.append(normalized)
         if normalized.data is not None:
             self._queued_bytes += normalized.data.nbytes
         if normalized.data_buffer is not None:
             self._queued_bytes += normalized.data_buffer.total_bytes
+        return displaced
 
     def clear_queue(self, exclude_buffer: t.Optional[SpillableArrowBuffer] = None) -> None:
         for op in self.ops_queue:
@@ -188,7 +204,9 @@ class WAPTransactionManager:
         return self._states[canonical_id]
 
     def drop_table_state(self, canonical_id: str) -> None:
-        self._states.pop(canonical_id, None)
+        state = self._states.pop(canonical_id, None)
+        if state is not None:
+            state.clear_queue()
 
     def stage_property_updates(
         self,
@@ -244,7 +262,7 @@ class WAPTransactionManager:
         savepoint: t.Optional[t.Tuple[t.List[StagedOperation], int, bool, bool, t.Optional[int], t.Optional[int], t.Optional[int], t.Dict[str, str], t.Set[str]]],
     ) -> None:
         if savepoint is None:
-            self._states.pop(canonical_id, None)
+            self.drop_table_state(canonical_id)
             return
         state = self._states.get(canonical_id)
         if state is None:
@@ -260,6 +278,11 @@ class WAPTransactionManager:
             prev_props_to_set,
             prev_props_to_remove,
         ) = savepoint
+        keep_buf_ids = {id(op.data_buffer) for op in prev_queue if op.data_buffer is not None}
+        for op in state.ops_queue:
+            if op.data_buffer is not None and id(op.data_buffer) not in keep_buf_ids:
+                op.data_buffer.close()
+                op.data_buffer = None
         state.ops_queue = prev_queue
         state._queued_bytes = prev_bytes
         state.pending_props_to_set = prev_props_to_set
@@ -350,7 +373,7 @@ class WAPTransactionManager:
         state = self._states[canonical_id]
         prev_queue = list(state.ops_queue)
         prev_bytes = state._queued_bytes
-        state.enqueue(op)
+        displaced_buffers = state.enqueue(op, defer_close=True)
         # Trigger WAP Flush if Memory Exceeds Threshold
         if state.queued_memory_bytes >= self.flush_threshold_bytes:
             try:
@@ -359,6 +382,8 @@ class WAPTransactionManager:
                 state.ops_queue = prev_queue
                 state._queued_bytes = prev_bytes
                 raise
+        for buf in displaced_buffers:
+            buf.close()
 
     @staticmethod
     def coalesce_ops(ops_queue: t.List[StagedOperation]) -> t.List[StagedOperation]:

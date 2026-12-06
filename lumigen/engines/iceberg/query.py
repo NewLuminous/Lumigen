@@ -214,13 +214,17 @@ class DuckDBQueryEngine:
 
     def has_cached_table(self, table_name: str) -> bool:
         """Checks if a physical table (even reached via an expanded Iceberg View) was loaded."""
-        target_lower = table_name.lower()
-        if "." in target_lower:
-            return any(k.lower() == target_lower for k in self._table_cache)
-        return any(
-            k.lower() == target_lower or k.lower().endswith(f".{target_lower}")
-            for k in self._table_cache
-        )
+        for cand in dict.fromkeys((table_name, self.strip_catalog_prefix(table_name))):
+            target_lower = cand.lower()
+            if "." in target_lower:
+                if any(k.lower() == target_lower for k in self._table_cache):
+                    return True
+            elif any(
+                k.lower() == target_lower or k.lower().endswith(f".{target_lower}")
+                for k in self._table_cache
+            ):
+                return True
+        return False
 
     @staticmethod
     def _evict_cache_entries(cache: t.Dict[str, t.Any], identifier: str) -> None:
@@ -237,21 +241,23 @@ class DuckDBQueryEngine:
                 cache.pop(k, None)
 
     def evict_table_cache(self, identifier: str) -> None:
-        self._evict_cache_entries(self._table_cache, identifier)
-        key_lower = identifier.lower()
-        leaf = key_lower.rsplit(".", 1)[-1]
-        for k in list(self._missing_tables):
-            kl = k.lower()
-            if (
-                kl == key_lower
-                or kl.endswith(f".{key_lower}")
-                or ("." not in kl and kl == leaf)
-                or ("." not in key_lower and kl.endswith(f".{leaf}"))
-            ):
-                self._missing_tables.discard(k)
+        for ident in dict.fromkeys((identifier, self.strip_catalog_prefix(identifier))):
+            self._evict_cache_entries(self._table_cache, ident)
+            key_lower = ident.lower()
+            leaf = key_lower.rsplit(".", 1)[-1]
+            for k in list(self._missing_tables):
+                kl = k.lower()
+                if (
+                    kl == key_lower
+                    or kl.endswith(f".{key_lower}")
+                    or ("." not in kl and kl == leaf)
+                    or ("." not in key_lower and kl.endswith(f".{leaf}"))
+                ):
+                    self._missing_tables.discard(k)
 
     def evict_view_cache(self, identifier: str) -> None:
-        self._evict_cache_entries(self._view_cache, identifier)
+        for ident in dict.fromkeys((identifier, self.strip_catalog_prefix(identifier))):
+            self._evict_cache_entries(self._view_cache, ident)
 
     def strip_catalog_prefix(self, identifier: str, *, is_namespace: bool = False) -> str:
         """Strips redundant leading catalog name when it is not a real multi-part namespace."""
@@ -836,9 +842,11 @@ class DuckDBQueryEngine:
                 else:
                     return False
 
-        # Precompute direct physical tables, table columns, and SELECT-list aliases per SELECT block
+        # Precompute direct physical tables, table columns, SELECT-list aliases, and LATERAL/non-physical column aliases per SELECT block
         direct_tids_by_sel: t.Dict[int, t.Set[int]] = {}
         aliases_by_sel: t.Dict[int, t.Set[str]] = {}
+        non_phys_col_aliases_by_sel: t.Dict[int, t.Set[str]] = {}
+        has_opaque_non_phys_by_sel: t.Dict[int, bool] = {}
         schema_fields_by_tid: t.Dict[int, t.Tuple[t.Any, ...]] = {
             tid: self.load_table(origin_table).schema().fields
             for tid, (origin_table, _, _, _) in tbl_dict.items()
@@ -860,6 +868,42 @@ class DuckDBQueryEngine:
             aliases_by_sel[sid] = {
                 e.alias.lower() for e in sel.expressions if isinstance(e, exp.Alias) and e.alias
             }
+            np_col_aliases: t.Set[str] = set()
+            has_opaque_np = False
+            np_rels: t.List[exp.Expression] = list(sel.args.get("laterals") or [])
+            for src in sources:
+                if isinstance(src, exp.Expression):
+                    if not (isinstance(src, exp.Table) and id(src) in tbl_dict):
+                        np_rels.append(src)
+                    for lat in (src.args.get("laterals") or ()):
+                        np_rels.append(lat)
+            for rel in np_rels:
+                rel_before = len(np_col_aliases)
+                for ta_owner in (rel, rel.this if isinstance(rel, exp.Lateral) and isinstance(rel.this, exp.Expression) else None):
+                    if ta_owner is None:
+                        continue
+                    ta = ta_owner.args.get("alias")
+                    if isinstance(ta, exp.TableAlias) and ta.columns:
+                        for c_id in ta.columns:
+                            if c_id.name:
+                                np_col_aliases.add(c_id.name.lower())
+                inner_rel = rel.this if isinstance(rel, exp.Lateral) else rel
+                if isinstance(inner_rel, exp.Subquery) and isinstance(inner_rel.this, exp.Select):
+                    sub_sel = inner_rel.this
+                    sub_has_star = any(
+                        isinstance(e, exp.Star) or (isinstance(e, exp.Column) and isinstance(e.this, exp.Star))
+                        for e in sub_sel.expressions
+                    )
+                    if sub_has_star:
+                        has_opaque_np = True
+                    else:
+                        for e in sub_sel.expressions:
+                            if e.output_name:
+                                np_col_aliases.add(e.output_name.lower())
+                elif len(np_col_aliases) == rel_before:
+                    has_opaque_np = True
+            non_phys_col_aliases_by_sel[sid] = np_col_aliases
+            has_opaque_non_phys_by_sel[sid] = has_opaque_np
 
         # DuckDB dynamic column selectors like COLUMNS('.*') require full schema projection
         cols_node_types = tuple(c for c in (getattr(exp, "Columns", None), exp.Anonymous) if c is not None)
@@ -921,10 +965,10 @@ class DuckDBQueryEngine:
                 if sel is None:
                     # e.g. ORDER BY col on a top-level UNION -> already projected by branch SELECTs
                     continue
-                if col_exp.name.lower() in aliases_by_sel.get(id(sel), ()):
+                col_lower = col_exp.name.lower()
+                if col_lower in aliases_by_sel.get(id(sel), ()):
                     clause = col_exp.find_ancestor(exp.Order, exp.Group, exp.Having, exp.Qualify)
                     if clause is not None and clause.parent is sel:
-                        col_lower = col_exp.name.lower()
                         if not any(col_lower in table_cols_lower_by_tid.get(tid, ()) for tid in direct_tids_by_sel.get(id(sel), ())):
                             anc_sel = sel.find_ancestor(exp.Select)
                             while anc_sel is not None:
@@ -933,6 +977,43 @@ class DuckDBQueryEngine:
                                         cols_by_tid[anc_tid].add(col_exp.name)
                                 anc_sel = anc_sel.find_ancestor(exp.Select)
                             continue
+                # Non-physical relation output columns (e.g. LATERAL/UNNEST column aliases) need no extra physical scan cols
+                is_direct_physical_col = any(
+                    col_lower in table_cols_lower_by_tid.get(tid, ())
+                    for tid in direct_tids_by_sel.get(id(sel), ())
+                )
+                if col_lower in non_phys_col_aliases_by_sel.get(id(sel), ()) and not is_direct_physical_col:
+                    continue
+                # Resolve unqualified references across clean scopes (e.g. physical column in a LATERAL join or outer scope)
+                resolved_scopes: t.List[int] = []
+                blocked_by_opaque = False
+                scan_sel: t.Optional[exp.Select] = sel
+                while scan_sel is not None:
+                    ssid = id(scan_sel)
+                    matching_tids = [
+                        tid for tid in direct_tids_by_sel.get(ssid, ())
+                        if col_lower in table_cols_lower_by_tid.get(tid, ())
+                    ]
+                    if matching_tids:
+                        if has_opaque_non_phys_by_sel.get(ssid, False):
+                            blocked_by_opaque = True
+                            break
+                        resolved_scopes.extend(matching_tids)
+                        break
+                    if (
+                        col_lower in non_phys_col_aliases_by_sel.get(ssid, ())
+                        and not has_opaque_non_phys_by_sel.get(ssid, False)
+                    ):
+                        resolved_scopes = []
+                        break
+                    if has_opaque_non_phys_by_sel.get(ssid, False):
+                        blocked_by_opaque = True
+                        break
+                    scan_sel = scan_sel.find_ancestor(exp.Select)
+                if not blocked_by_opaque and (resolved_scopes or scan_sel is not None):
+                    for tid in resolved_scopes:
+                        cols_by_tid[tid].add(col_exp.name)
+                    continue
                 # Only disable pruning for physical tables actually in scope (including correlated ancestors)
                 curr_sel: t.Optional[exp.Select] = sel
                 while curr_sel is not None:

@@ -17,6 +17,7 @@ from pyiceberg.transforms import (
     YearTransform,
 )
 from pyiceberg.types import DecimalType, DoubleType, LongType
+from sqlglot import parse_one
 
 from engines.iceberg.client import IcebergConnection, connect
 from tests.engines.iceberg.helpers import IcebergTestCase, ViewCapableSqlCatalog
@@ -1461,6 +1462,81 @@ class TestIcebergClientAndConnection(IcebergTestCase):
             self.assertEqual(low_cur.fetchall(), [(20, 10, 29)])
         finally:
             low_cur.close()
+
+    def test_create_or_replace_view_case_fallback_replaces_existing_view(self):
+        self.cursor.execute("CREATE TABLE db.vs (id INT)")
+        self.cursor.execute("INSERT INTO db.vs VALUES (1)")
+        self.cursor.execute("CREATE VIEW db.my_v AS SELECT id FROM db.vs")
+        self.cursor.execute("CREATE OR REPLACE VIEW db.MY_V AS SELECT id + 10 AS id FROM db.vs")
+        self.assertEqual(len(self.catalog.list_views("db")), 1)
+        self.cursor.execute("SELECT id FROM db.MY_V")
+        self.assertEqual(self.cursor.fetchall(), [(11,)])
+
+    def test_alter_table_rename_with_case_fallback(self):
+        self.cursor.execute("CREATE TABLE db.low_t (id INT)")
+        self.cursor.execute("ALTER TABLE db.LOW_T RENAME TO db.low_t2")
+        self.assertTrue(self.catalog.table_exists("db.low_t2"))
+        self.assertFalse(self.catalog.table_exists("db.low_t"))
+
+    def test_alter_table_multi_clause_add_and_rename_with_case_fallback(self):
+        self.cursor.execute("CREATE TABLE db.low_both (id INT)")
+        self.cursor.execute("ALTER TABLE db.LOW_BOTH ADD COLUMN x INT, RENAME TO db.low_both2")
+        self.assertTrue(self.catalog.table_exists("db.low_both2"))
+        self.assertFalse(self.catalog.table_exists("db.low_both"))
+        self.assertEqual(
+            [f.name for f in self.catalog.load_table("db.low_both2").schema().fields],
+            ["id", "x"],
+        )
+
+    def test_alter_table_rename_unqualified_target_with_case_fallback_namespace(self):
+        self.cursor.execute("CREATE TABLE db.low_ns_t (id INT)")
+        self.cursor.execute("ALTER TABLE DB.LOW_NS_T RENAME TO low_ns_t2")
+        self.assertTrue(self.catalog.table_exists("db.low_ns_t2"))
+        self.assertFalse(self.catalog.table_exists("db.low_ns_t"))
+
+    def test_show_tables_in_namespace_case_fallback(self):
+        self.cursor.execute("CREATE TABLE db.show_cf_t (id INT)")
+        self.cursor.execute("SHOW TABLES IN DB")
+        names = [row[0] for row in self.cursor.fetchall()]
+        self.assertIn("show_cf_t", names)
+
+    def test_append_reader_chunked_zero_flush_threshold_coalesces_batches(self):
+        self.cursor.execute("CREATE TABLE db.chunk_src (id INT)")
+        self.cursor.execute("INSERT INTO db.chunk_src SELECT CAST(i AS INT) FROM range(15) AS r(i)")
+        self.cursor.execute("CREATE TABLE db.chunk_dst (id INT)")
+        zero_cur = self.make_cursor(flush_threshold_bytes=0)
+        zero_cur._ddl._batch_size = 5
+        zero_cur._query.batch_size = 5
+        try:
+            append_calls = 0
+            dst_tbl = self.catalog.load_table("db.chunk_dst")
+            orig_dst_txn = dst_tbl.transaction
+
+            def _counting_dst_txn():
+                tx = orig_dst_txn()
+                orig_append = tx.append
+
+                def _wrapped_append(*args, **kwargs):
+                    nonlocal append_calls
+                    append_calls += 1
+                    return orig_append(*args, **kwargs)
+
+                tx.append = _wrapped_append
+                return tx
+
+            dst_tbl.transaction = _counting_dst_txn
+            rel = zero_cur._query.build_select_relation(parse_one("SELECT id FROM db.chunk_src"))
+            reader = rel.to_arrow_reader(5)
+            rows = zero_cur._ddl._append_reader_chunked(
+                dst_tbl,
+                reader,
+                lambda b: pa.Table.from_batches([b]),
+            )
+            self.assertEqual(rows, 15)
+            self.assertEqual(append_calls, 1)
+        finally:
+            zero_cur._query.clear_registered_tables()
+            zero_cur.close()
 
 
 if __name__ == "__main__":

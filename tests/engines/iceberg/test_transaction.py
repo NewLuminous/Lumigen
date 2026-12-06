@@ -1,3 +1,5 @@
+import os
+import shutil
 import traceback
 from types import SimpleNamespace
 import unittest
@@ -15,7 +17,7 @@ from pyiceberg.transforms import IdentityTransform, TruncateTransform
 from pyiceberg.typedef import Record
 from pyiceberg.types import DoubleType, IntegerType, NestedField, StringType, StructType
 
-from engines.iceberg.arrow import align_arrow_table_to_schema
+from engines.iceberg.arrow import SpillableArrowBuffer, align_arrow_table_to_schema
 from engines.iceberg.transaction import (
     DMLOperation,
     StagedOperation,
@@ -730,6 +732,83 @@ class TestWAPTransactionManager(IcebergTestCase):
             self.assertEqual(cur.fetchall(), [(2,), (10,)])
         finally:
             cur.close()
+
+    def test_stage_flush_failure_preserves_prior_op_data_buffer(self):
+        self.cursor.execute("CREATE TABLE db.p_stage (id INT, p STRING) PARTITIONED BY (p)")
+        self.cursor.execute("INSERT INTO db.p_stage VALUES (1, 'a')")
+
+        txn = WAPTransactionManager(
+            load_table=lambda name, refresh=False: self.catalog.load_table(name),
+            flush_threshold_bytes=1024 * 1024,
+        )
+        txn.begin()
+        tbl = self.catalog.load_table("db.p_stage")
+        txn.ensure_table("db.p_stage", tbl)
+
+        buf = SpillableArrowBuffer(threshold_bytes=1)
+        buf.append(pa.table({"id": pa.array([2], type=pa.int32()), "p": pa.array(["a"], type=pa.string())}))
+        buf.finalize()
+        try:
+            op1 = StagedOperation(action=DMLOperation.DYNAMIC_OVERWRITE, table="db.p_stage", data_buffer=buf)
+            txn.stage("db.p_stage", op1)
+            txn.flush_threshold_bytes = 0
+            with patch.object(txn, "flush_table", side_effect=RuntimeError("simulated flush failure")):
+                with self.assertRaisesRegex(RuntimeError, "simulated flush failure"):
+                    txn.stage(
+                        "db.p_stage",
+                        StagedOperation(action=DMLOperation.TRUNCATE, table="db.p_stage", overwrite_filter=ALWAYS_TRUE),
+                    )
+            state = txn.get_state("db.p_stage")
+            self.assertEqual(len(state.ops_queue), 1)
+            self.assertIsNotNone(state.ops_queue[0].data_buffer)
+            self.assertEqual(state.ops_queue[0].data_buffer.to_table().num_rows, 1)
+        finally:
+            buf.close()
+
+    def test_drop_and_restore_table_state_close_spilled_buffers(self):
+        self.cursor.execute("CREATE TABLE db.t_leak (id INT, p STRING) PARTITIONED BY (p)")
+        tbl = self.catalog.load_table("db.t_leak")
+
+        with self.subTest("drop_table_state"):
+            txn = WAPTransactionManager(
+                load_table=lambda name, refresh=False: self.catalog.load_table(name),
+                flush_threshold_bytes=1024 * 1024,
+            )
+            txn.begin()
+            txn.ensure_table("db.t_leak", tbl)
+            buf1 = SpillableArrowBuffer(threshold_bytes=1)
+            buf1.append(pa.table({"id": pa.array([1], type=pa.int32()), "p": pa.array(["a"], type=pa.string())}))
+            buf1.finalize()
+            dir1 = buf1._tmp_dir.name
+            self.assertTrue(os.path.isdir(dir1))
+            try:
+                txn.stage("db.t_leak", StagedOperation(action=DMLOperation.DYNAMIC_OVERWRITE, table="db.t_leak", data_buffer=buf1))
+                txn.drop_table_state("db.t_leak")
+                self.assertFalse(os.path.exists(dir1))
+            finally:
+                buf1.close()
+                shutil.rmtree(dir1, ignore_errors=True)
+
+        with self.subTest("restore_table_state"):
+            txn2 = WAPTransactionManager(
+                load_table=lambda name, refresh=False: self.catalog.load_table(name),
+                flush_threshold_bytes=1024 * 1024,
+            )
+            txn2.begin()
+            txn2.ensure_table("db.t_leak", tbl)
+            savepoint = txn2.snapshot_table_state("db.t_leak")
+            buf2 = SpillableArrowBuffer(threshold_bytes=1)
+            buf2.append(pa.table({"id": pa.array([2], type=pa.int32()), "p": pa.array(["b"], type=pa.string())}))
+            buf2.finalize()
+            dir2 = buf2._tmp_dir.name
+            self.assertTrue(os.path.isdir(dir2))
+            try:
+                txn2.stage("db.t_leak", StagedOperation(action=DMLOperation.DYNAMIC_OVERWRITE, table="db.t_leak", data_buffer=buf2))
+                txn2.restore_table_state("db.t_leak", savepoint)
+                self.assertFalse(os.path.exists(dir2))
+            finally:
+                buf2.close()
+                shutil.rmtree(dir2, ignore_errors=True)
 
 
 if __name__ == "__main__":

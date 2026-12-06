@@ -145,11 +145,11 @@ def deduplicate_keys(df: pa.Table, join_cols: t.List[str]) -> pa.Table:
                     seen.add(row)
                     keep_indices.append(idx)
         return key_tbl.take(keep_indices)
-    uuid_cols: t.List[str] = []
+    uuid_cols: t.List[t.Tuple[str, bool]] = []
     for idx, col_name in enumerate(join_cols):
         field = key_tbl.schema.field(idx)
         if getattr(field.type, "extension_name", None) == "arrow.uuid":
-            uuid_cols.append(col_name)
+            uuid_cols.append((col_name, field.nullable))
             col = key_tbl.column(idx)
             storage_col = (
                 pa.chunked_array([c.storage for c in col.chunks], type=pa.binary(16))
@@ -158,14 +158,16 @@ def deduplicate_keys(df: pa.Table, join_cols: t.List[str]) -> pa.Table:
             )
             key_tbl = key_tbl.set_column(idx, pa.field(col_name, pa.binary(16), nullable=field.nullable), storage_col)
     unique_keys = key_tbl.group_by(join_cols).aggregate([])
-    for col_name in uuid_cols:
+    for col_name, orig_nullable in uuid_cols:
         idx = unique_keys.schema.get_field_index(col_name)
         col = unique_keys.column(idx)
         ext_col = pa.chunked_array(
             [pa.ExtensionArray.from_storage(pa.uuid(), c) for c in col.chunks],
             type=pa.uuid(),
         )
-        unique_keys = unique_keys.set_column(idx, pa.field(col_name, pa.uuid(), nullable=col.null_count > 0), ext_col)
+        unique_keys = unique_keys.set_column(
+            idx, pa.field(col_name, pa.uuid(), nullable=orig_nullable or col.null_count > 0), ext_col
+        )
     return unique_keys
 
 
@@ -204,6 +206,7 @@ def build_null_safe_match_filter(
         return Or(*parts) if len(parts) > 1 else parts[0]
 
     float_cols = {c for c in join_cols if pa.types.is_floating(unique_keys.schema.field(c).type)}
+    null_cols = {c for c in join_cols if unique_keys.column(c).null_count > 0}
     row_preds: t.List[BooleanExpression] = []
     for row in unique_keys.to_pylist():
         col_preds: t.List[BooleanExpression] = []
@@ -212,10 +215,14 @@ def build_null_safe_match_filter(
             if v is None:
                 col_preds.append(IsNull(c))
             elif _is_nan(v):
-                col_preds.append(IsNaN(c))
+                col_preds.append(And(NotNull(c), IsNaN(c)) if c in null_cols else IsNaN(c))
             else:
                 eq_pred: BooleanExpression = EqualTo(c, v)
-                col_preds.append(And(NotNaN(c), eq_pred) if c in float_cols else eq_pred)
+                if c in float_cols:
+                    eq_pred = And(NotNaN(c), eq_pred)
+                if c in null_cols:
+                    eq_pred = And(NotNull(c), eq_pred)
+                col_preds.append(eq_pred)
         row_preds.append(And(*col_preds) if len(col_preds) > 1 else col_preds[0])
     return _balanced_or(row_preds)
 
@@ -524,6 +531,18 @@ def _coerce_int_for_col(v: int, col_type: IcebergType) -> t.Tuple[bool, t.Any]:
     return False, None
 
 
+def _parse_iso_timestamp_naive(raw: str) -> t.Optional[str]:
+    """Parses naive ISO-8601 timestamps matching DuckDB's (' ', 'T', 't') date-time separator rules."""
+    s = raw.strip()
+    if len(s) > 10 and s[10] not in (" ", "T", "t"):
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    return dt.isoformat() if dt.tzinfo is None else None
+
+
 def extract_pushdown_literal(node: exp.Expression, col_type: IcebergType) -> t.Tuple[bool, t.Any]:
     """Converts a sqlglot literal/temporal/CAST AST node into a PyIceberg-bindable Python primitive."""
     node = IcebergSQLParser.unwrap_parens(node)
@@ -565,9 +584,9 @@ def extract_pushdown_literal(node: exp.Expression, col_type: IcebergType) -> t.T
             if cast_target in ("TIMESTAMP", "TIMESTAMPNTZ", "DATETIME") and raw_s is not None:
                 if not isinstance(col_type, TimestampType):
                     return False, None
-                dt = datetime.datetime.fromisoformat(raw_s.strip())
-                # Reject timezone-aware timestamps; only naive TimestampType literals are supported.
-                return (True, dt.isoformat()) if dt.tzinfo is None else (False, None)
+                parsed = _parse_iso_timestamp_naive(raw_s)
+                # Reject timezone-aware timestamps and non-standard separators; only naive TimestampType literals are supported.
+                return (True, parsed) if parsed is not None else (False, None)
 
             if cast_target == "TIME" and raw_s is not None:
                 if not isinstance(col_type, TimeType):
@@ -696,8 +715,8 @@ def extract_pushdown_literal(node: exp.Expression, col_type: IcebergType) -> t.T
             if isinstance(col_type, DateType):
                 return True, datetime.date.fromisoformat(s.strip()).isoformat()
             if isinstance(col_type, TimestampType):
-                dt = datetime.datetime.fromisoformat(s.strip())
-                return (True, dt.isoformat()) if dt.tzinfo is None else (False, None)
+                parsed = _parse_iso_timestamp_naive(s)
+                return (True, parsed) if parsed is not None else (False, None)
             if isinstance(col_type, TimeType):
                 tm = datetime.time.fromisoformat(s.strip())
                 return (True, tm.isoformat()) if tm.tzinfo is None else (False, None)
@@ -917,36 +936,78 @@ def _ast_to_iceberg_expr(
     return None
 
 
+def _collect_null_guarded_cols(
+    expr: BooleanExpression,
+    nullable_cols: t.Set[str],
+    in_or: bool = False,
+) -> t.Set[str]:
+    """Finds nullable columns where PyIceberg omits BoundIsNull rescue or positive terms appear in OR."""
+    guarded: t.Set[str] = set()
+
+    def _walk(node: BooleanExpression, inside_or: bool) -> None:
+        if isinstance(node, And):
+            _walk(node.left, inside_or)
+            _walk(node.right, inside_or)
+        elif isinstance(node, Or):
+            _walk(node.left, True)
+            _walk(node.right, True)
+        elif isinstance(node, Not):
+            _walk(node.child, inside_or)
+        elif isinstance(getattr(node, "term", None), Reference):
+            col_lower = node.term.name.lower()
+            if col_lower in nullable_cols and (
+                inside_or or isinstance(node, (IsNull, NotNull, NotEqualTo, NotIn, NotStartsWith))
+            ):
+                guarded.add(col_lower)
+
+    _walk(expr, in_or)
+    return guarded
+
+
 def _inject_not_null_for_sql_3vl(
     expr: BooleanExpression,
     nullable_cols: t.Set[str],
     float_cols: t.Optional[t.Set[str]] = None,
     in_or: bool = False,
+    force_not_null_cols: t.Optional[t.Set[str]] = None,
 ) -> BooleanExpression:
     """Bridges SQL 3VL (NULL), IEEE 754 (NaN), and PyIceberg complementary-filter semantics."""
     if isinstance(expr, And):
-        # Preserve And(NotNull(col), NotNaN(col)) already constructed for NOT isnan(col)
+        # Preserve already-guarded And(NotNull(col), pred) on the same column without double-wrapping
         if (
             isinstance(expr.left, NotNull)
-            and isinstance(expr.right, NotNaN)
             and isinstance(expr.left.term, Reference)
-            and isinstance(expr.right.term, Reference)
+            and isinstance(getattr(expr.right, "term", None), Reference)
             and expr.left.term.name.lower() == expr.right.term.name.lower()
         ):
-            return expr
+            col_lower = expr.left.term.name.lower()
+            is_float = bool(float_cols and col_lower in float_cols)
+            if isinstance(expr.right, NotNaN) or (not is_float and isinstance(expr.right, _FLOAT_CMP_TYPES)):
+                return expr
         return And(
-            _inject_not_null_for_sql_3vl(expr.left, nullable_cols, float_cols, in_or=in_or),
-            _inject_not_null_for_sql_3vl(expr.right, nullable_cols, float_cols, in_or=in_or),
+            _inject_not_null_for_sql_3vl(
+                expr.left, nullable_cols, float_cols, in_or=in_or, force_not_null_cols=force_not_null_cols
+            ),
+            _inject_not_null_for_sql_3vl(
+                expr.right, nullable_cols, float_cols, in_or=in_or, force_not_null_cols=force_not_null_cols
+            ),
         )
     if isinstance(expr, Or):
         return Or(
-            _inject_not_null_for_sql_3vl(expr.left, nullable_cols, float_cols, in_or=True),
-            _inject_not_null_for_sql_3vl(expr.right, nullable_cols, float_cols, in_or=True),
+            _inject_not_null_for_sql_3vl(
+                expr.left, nullable_cols, float_cols, in_or=True, force_not_null_cols=force_not_null_cols
+            ),
+            _inject_not_null_for_sql_3vl(
+                expr.right, nullable_cols, float_cols, in_or=True, force_not_null_cols=force_not_null_cols
+            ),
         )
     if isinstance(expr.term if hasattr(expr, "term") else None, Reference):
         col_lower = expr.term.name.lower()
         is_float = bool(float_cols and col_lower in float_cols)
         is_nullable = col_lower in nullable_cols
+        needs_not_null = is_nullable and (
+            in_or or (force_not_null_cols is not None and col_lower in force_not_null_cols)
+        )
         if is_float and isinstance(expr, (NotEqualTo, NotIn)):
             guarded: BooleanExpression = Or(IsNaN(expr.term), expr)
             return And(NotNull(expr.term), guarded) if is_nullable else guarded
@@ -954,10 +1015,10 @@ def _inject_not_null_for_sql_3vl(
             return And(NotNull(expr.term), Or(IsNaN(expr.term), NotNaN(expr.term))) if is_nullable else AlwaysTrue()
         if is_float and isinstance(expr, _FLOAT_CMP_TYPES):
             guarded = And(NotNaN(expr.term), expr)
-            return And(NotNull(expr.term), guarded) if (in_or and is_nullable) else guarded
+            return And(NotNull(expr.term), guarded) if needs_not_null else guarded
         if isinstance(expr, (NotEqualTo, NotIn, NotStartsWith)):
             return And(NotNull(expr.term), expr) if is_nullable else expr
-        if in_or and is_nullable and not isinstance(expr, (IsNull, NotNull)):
+        if needs_not_null and not isinstance(expr, (IsNull, NotNull, IsNaN, NotNaN)):
             return And(NotNull(expr.term), expr)
     return expr
 
@@ -1063,7 +1124,10 @@ def try_native_iceberg_filter(
         rewritten = rewrite_not(raw_expr)
         float_cols = {f.name.lower() for f in schema.fields if isinstance(f.field_type, (FloatType, DoubleType))}
         nullable_cols = {f.name.lower() for f in schema.fields if not f.required}
-        sql_safe_filter = _inject_not_null_for_sql_3vl(rewritten, nullable_cols, float_cols)
+        force_not_null_cols = _collect_null_guarded_cols(rewritten, nullable_cols)
+        sql_safe_filter = _inject_not_null_for_sql_3vl(
+            rewritten, nullable_cols, float_cols, force_not_null_cols=force_not_null_cols
+        )
         # Reject OR filters touching a float column without explicit IsNaN/NotNaN guards:
         # native DML applies `Not(filter)` to keep surviving rows, where `NaN` can be mishandled.
         if float_cols and _contains_or(rewritten) and _has_unmentioned_nan_float(sql_safe_filter, float_cols):

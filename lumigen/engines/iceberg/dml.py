@@ -82,6 +82,66 @@ class _InsertClauses:
     target_tbl_node: t.Optional[exp.Expression]
 
 
+class _CompactRidBitset:
+    """Compact bytearray bitset (~0.125 B/row) replacing Python set[int] for dense MERGE row IDs."""
+
+    def __init__(self, size: int = 0) -> None:
+        self._size = max(0, size)
+        self._bits = bytearray((self._size + 7) // 8)
+
+    def _ensure_capacity(self, rid: int) -> None:
+        if rid >= self._size:
+            new_size = rid + 1
+            needed_bytes = (new_size + 7) // 8
+            if needed_bytes > len(self._bits):
+                self._bits.extend(b"\x00" * (needed_bytes - len(self._bits)))
+            self._size = new_size
+
+    def check_and_mark(self, rids: t.Iterable[int]) -> bool:
+        bits = self._bits
+        size = self._size
+        for rid in rids:
+            if rid >= size:
+                self._ensure_capacity(rid)
+                bits = self._bits
+                size = self._size
+            byte_idx = rid >> 3
+            mask = 1 << (rid & 7)
+            if bits[byte_idx] & mask:
+                return False
+            bits[byte_idx] |= mask
+        return True
+
+    def mark_all(self, rids: t.Iterable[int]) -> None:
+        bits = self._bits
+        size = self._size
+        for rid in rids:
+            if rid >= size:
+                self._ensure_capacity(rid)
+                bits = self._bits
+                size = self._size
+            bits[rid >> 3] |= 1 << (rid & 7)
+
+    def iter_set_batches(self, batch_size: int) -> t.Iterator[pa.RecordBatch]:
+        if self._size == 0:
+            return
+        chunk_bytes = max(1, (batch_size + 7) // 8)
+        view = memoryview(self._bits)
+        for bit_offset in range(0, self._size, chunk_bytes * 8):
+            byte_offset = bit_offset >> 3
+            chunk_bits = min(chunk_bytes * 8, self._size - bit_offset)
+            nbytes = (chunk_bits + 7) >> 3
+            bool_arr = pa.Array.from_buffers(
+                pa.bool_(), chunk_bits, [None, pa.py_buffer(view[byte_offset : byte_offset + nbytes])]
+            )
+            idx_arr = pc.indices_nonzero(bool_arr)
+            if len(idx_arr) > 0:
+                rids_arr = idx_arr.cast(pa.int64())
+                if bit_offset > 0:
+                    rids_arr = pc.add(rids_arr, pa.scalar(bit_offset, type=pa.int64()))
+                yield pa.RecordBatch.from_arrays([rids_arr], names=["rid"])
+
+
 @dataclass
 class _MergeContext:
     target_table: str
@@ -104,8 +164,9 @@ class _MergeContext:
     all_by_alias: t.Dict[str, t.Set[str]]
     non_num_by_alias: t.Dict[str, t.Set[str]]
     track_rids: bool
-    handled_rids: t.Set[int] = field(default_factory=set)
-    matched_mutated_rids: t.Set[int] = field(default_factory=set)
+    num_target_rows: int = 0
+    handled_rids: t.Optional[_CompactRidBitset] = None
+    matched_mutated_rids: t.Optional[_CompactRidBitset] = None
     keys_to_overwrite: t.List[pa.Table] = field(default_factory=list)
     write_buffers: t.List[SpillableArrowBuffer] = field(default_factory=list)
     mutated_rows: int = 0
@@ -1825,7 +1886,9 @@ class DMLExecutor:
             and bool(pc.any(pc.is_nan(unique_src_keys.column(c))).as_py())
             for c in resolved_target_join_cols
         )
-        if not has_nan_join_key:
+        if not has_nan_join_key and not _has_inf_float32_keys(
+            iceberg_schema, unique_src_keys, resolved_target_join_cols
+        ):
             return build_null_safe_match_filter(unique_src_keys, resolved_target_join_cols, deduplicated=True)
         return None
 
@@ -1839,7 +1902,7 @@ class DMLExecutor:
         has_matched_mutating: bool,
         overwrite_key_cols: t.List[str],
         rid_col: str,
-    ) -> bool:
+    ) -> t.Tuple[bool, int]:
         target_arrow = self._query.register_single_table(
             origin_table=target_table,
             temp_table=target_temp_table,
@@ -1858,14 +1921,16 @@ class DMLExecutor:
             )
             track_rids = bool(self._query.conn.execute(dup_check_sql).fetchone()[0])
 
+        num_target_rows = 0
         if track_rids or has_matched_mutating:
             if target_arrow is None:
                 target_arrow = self._query.conn.sql(
                     exp.select(exp.Star()).from_(_qtable(target_temp_table)).sql(IcebergDuckDB)
                 ).to_arrow_table()
-            target_with_rid = target_arrow.append_column(rid_col, pa.array(range(len(target_arrow)), type=pa.int64()))
+            num_target_rows = len(target_arrow)
+            target_with_rid = target_arrow.append_column(rid_col, pa.array(range(num_target_rows), type=pa.int64()))
             self._query.replace_temp_table(target_temp_table, target_with_rid)
-        return track_rids
+        return track_rids, num_target_rows
 
     def _register_merge_branch_tables(self, ctx: _MergeContext, branch_select: exp.Select) -> None:
         target_in_select = t.cast("exp.From", branch_select.args.get("from_") or branch_select.args["from"]).this
@@ -1897,16 +1962,19 @@ class DMLExecutor:
             )
 
     @staticmethod
-    def _record_merge_rids(ctx: _MergeContext, rids: t.List[int], check_matched_cardinality: bool) -> None:
+    def _record_merge_rids(ctx: _MergeContext, rids: t.Sequence[int], check_matched_cardinality: bool) -> None:
         if check_matched_cardinality:
-            if len(rids) != len(set(rids)) or not ctx.matched_mutated_rids.isdisjoint(rids):
+            if ctx.matched_mutated_rids is None:
+                ctx.matched_mutated_rids = _CompactRidBitset(ctx.num_target_rows)
+            if not ctx.matched_mutated_rids.check_and_mark(rids):
                 raise ValueError(
                     f"MERGE INTO '{ctx.target_table}' failed: multiple source rows matched and attempted to modify "
                     f"the same target row (cardinality violation)."
                 )
-            ctx.matched_mutated_rids.update(rids)
         if ctx.track_rids:
-            ctx.handled_rids.update(rids)
+            if ctx.handled_rids is None:
+                ctx.handled_rids = _CompactRidBitset(ctx.num_target_rows)
+            ctx.handled_rids.mark_all(rids)
 
     @staticmethod
     def _compact_merge_keys(ctx: _MergeContext, force: bool = False) -> None:
@@ -2338,7 +2406,7 @@ class DMLExecutor:
         group_buf = SpillableArrowBuffer(self._spill_threshold(), prefix="merge_fused")
         transferred = False
         group_keys: t.List[pa.Table] = []
-        group_rids: t.List[int] = []
+        group_rids_buf = SpillableArrowBuffer(self._spill_threshold(), prefix="merge_rids") if include_rid else None
         group_deleted = 0
         group_mutated = 0
         del_id_arr = pa.array(delete_ids, type=pa.int64()) if delete_ids else None
@@ -2349,8 +2417,8 @@ class DMLExecutor:
                 if batch.num_rows == 0:
                     continue
                 fused_df = pa.Table.from_batches([batch])
-                if include_rid:
-                    group_rids.extend(fused_df[ctx.rid_col].to_pylist())
+                if group_rids_buf is not None:
+                    group_rids_buf.append(fused_df.select([ctx.rid_col]))
                 branch_arr = fused_df.column(branch_col)
                 if del_id_arr is not None:
                     del_df = fused_df.filter(pc.is_in(branch_arr, value_set=del_id_arr))
@@ -2372,11 +2440,14 @@ class DMLExecutor:
                             group_mutated += aligned_upd.num_rows
         except (duckdb.ConversionException, duckdb.BinderException):
             group_buf.close()
+            if group_rids_buf is not None:
+                group_rids_buf.close()
             self._execute_merge_group_per_branch(ctx, reachable, include_rid, check_matched_cardinality)
             return
         else:
-            if include_rid and group_rids:
-                self._record_merge_rids(ctx, group_rids, check_matched_cardinality)
+            if group_rids_buf is not None and group_rids_buf.total_rows > 0:
+                for rid_tbl in group_rids_buf.iter_tables():
+                    self._record_merge_rids(ctx, rid_tbl.column(0).to_pylist(), check_matched_cardinality)
             ctx.deleted_rows += group_deleted
             ctx.mutated_rows += group_mutated
             if group_keys:
@@ -2386,6 +2457,8 @@ class DMLExecutor:
                 ctx.write_buffers.append(group_buf)
                 transferred = True
         finally:
+            if group_rids_buf is not None:
+                group_rids_buf.close()
             if not transferred:
                 group_buf.close()
 
@@ -2398,7 +2471,9 @@ class DMLExecutor:
         keys_tmp = f"__mkeys_{uuid.uuid4().hex}"
         rids_tmp = f"__mrids_{uuid.uuid4().hex}"
         self._query.register_temp_table(keys_tmp, all_keys_tbl)
-        self._query.register_temp_table(rids_tmp, pa.Table.from_arrays([pa.array(list(ctx.handled_rids), type=pa.int64())], names=["rid"]))
+        rids_schema = pa.schema([("rid", pa.int64())])
+        rids_iter = ctx.handled_rids.iter_set_batches(self.batch_size) if ctx.handled_rids is not None else iter(())
+        self._query.register_batch_stream(rids_tmp, rids_schema, rids_iter)
         key_join = exp.and_(*[
             exp.NullSafeEQ(this=_qcol(c, table="t"), expression=_qcol(c, table="k"))
             for c in ctx.overwrite_key_cols
@@ -2583,7 +2658,7 @@ class DMLExecutor:
             )
 
             target_temp_table = f"temp_{uuid.uuid4().hex}"
-            track_rids = self._prepare_merge_target_temp(
+            track_rids, num_target_rows = self._prepare_merge_target_temp(
                 target_table,
                 target_temp_table,
                 target_row_filter,
@@ -2621,6 +2696,9 @@ class DMLExecutor:
                 all_by_alias={target_alias.lower(): tgt_all_cols, source_alias.lower(): src_all_cols},
                 non_num_by_alias={target_alias.lower(): tgt_non_num_cols, source_alias.lower(): src_non_num_cols},
                 track_rids=track_rids,
+                num_target_rows=num_target_rows,
+                handled_rids=_CompactRidBitset(num_target_rows) if track_rids else None,
+                matched_mutated_rids=_CompactRidBitset(num_target_rows) if has_matched_mutating else None,
             )
 
             grouped_branches: t.Dict[t.Tuple[bool, bool], t.List[_ParsedMergeBranch]] = {}
@@ -2902,12 +2980,14 @@ def _build_static_partition_filters(
             if not ok:
                 val = IcebergSQLParser.extract_literal_value(p_val_expr)
                 if isinstance(field.field_type, TimestamptzType) and isinstance(val, str):
-                    try:
-                        dt = datetime.datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
-                        if dt.tzinfo is not None:
-                            val = dt.isoformat()
-                    except ValueError:
-                        pass
+                    s_val = val.strip()
+                    if not (len(s_val) > 10 and s_val[10] not in (" ", "T", "t")):
+                        try:
+                            dt = datetime.datetime.fromisoformat(s_val.replace("Z", "+00:00"))
+                            if dt.tzinfo is not None:
+                                val = dt.isoformat()
+                        except ValueError:
+                            pass
                 elif isinstance(field.field_type, (FloatType, DoubleType)) and isinstance(val, str):
                     try:
                         val = float(val.strip())
@@ -2974,6 +3054,7 @@ def _has_inf_float32_keys(schema: t.Any, tbl: pa.Table, cols: t.Sequence[str]) -
     """PyIceberg 0.12 folds DoubleLiteral(±inf).to(FloatType()) to AlwaysFalse; route to full CoW."""
     return any(
         isinstance(schema.find_field(c, case_sensitive=False).field_type, FloatType)
+        and pa.types.is_floating(tbl.schema.field(c).type)
         and bool(pc.any(pc.is_inf(tbl.column(c))).as_py())
         for c in cols
     )

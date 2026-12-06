@@ -765,6 +765,8 @@ class SpillableArrowBuffer:
         self._tmp_dir: t.Optional[tempfile.TemporaryDirectory] = None
         self._ipc_path: t.Optional[str] = None
         self._ipc_writer: t.Any = None
+        self._finalized: bool = False
+        self._closed: bool = False
         self._active_iters: t.Set[t.Iterator[t.Any]] = set()
 
     @property
@@ -795,6 +797,10 @@ class SpillableArrowBuffer:
         self._chunks.clear()
 
     def append(self, chunk: pa.Table) -> None:
+        if self._closed:
+            raise RuntimeError("Cannot append to a closed SpillableArrowBuffer.")
+        if self._finalized:
+            raise RuntimeError("Cannot append to a finalized SpillableArrowBuffer.")
         if chunk.num_rows == 0:
             return
         if self._schema is None:
@@ -813,6 +819,7 @@ class SpillableArrowBuffer:
             self._spill_to_disk()
 
     def finalize(self) -> None:
+        self._finalized = True
         if self._ipc_writer is not None:
             self._ipc_writer.close()
             self._ipc_writer = None
@@ -915,6 +922,8 @@ class SpillableArrowBuffer:
         return pa.RecordBatchReader.from_batches(target_schema, outer)
 
     def close(self) -> None:
+        self._finalized = True
+        self._closed = True
         for it in list(self._active_iters):
             try:
                 close_fn = getattr(it, "close", None)
