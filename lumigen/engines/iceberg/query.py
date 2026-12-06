@@ -8,7 +8,7 @@ import duckdb
 import pyarrow as pa
 from sqlglot import exp, parse_one
 from sqlglot.dialects.dialect import Dialects
-from pyiceberg.exceptions import NoSuchTableError, NoSuchViewError
+from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError, NoSuchViewError
 from pyiceberg.expressions.visitors import bind as bind_iceberg_expr
 from pyiceberg.table import (
     ALWAYS_TRUE,
@@ -34,7 +34,12 @@ if t.TYPE_CHECKING:
     from pyiceberg.view import View as PyIcebergView
     from pyiceberg.expressions import BooleanExpression
 
-from engines.iceberg.arrow import DEFAULT_SPILL_THRESHOLD_BYTES, empty_arrow_table, make_temp_dir_prefix
+from engines.iceberg.arrow import (
+    DEFAULT_SPILL_THRESHOLD_BYTES,
+    SpillableArrowBuffer,
+    empty_arrow_table,
+    make_temp_dir_prefix,
+)
 from engines.iceberg.dialect import IcebergDuckDB
 from engines.iceberg.nan_rewrite import (
     collect_schema_path_info,
@@ -386,7 +391,7 @@ class DuckDBQueryEngine:
                 self._view_cache[identifier] = None
                 self._view_cache[lookup_id] = None
                 return None
-            except NoSuchViewError:
+            except (NoSuchViewError, NoSuchNamespaceError):
                 self._view_cache[candidate] = None
                 continue
 
@@ -847,6 +852,9 @@ class DuckDBQueryEngine:
         aliases_by_sel: t.Dict[int, t.Set[str]] = {}
         non_phys_col_aliases_by_sel: t.Dict[int, t.Set[str]] = {}
         has_opaque_non_phys_by_sel: t.Dict[int, bool] = {}
+        table_node_by_tid: t.Dict[int, exp.Table] = {
+            id(tbl): tbl for tbl in parsed_ast.find_all(exp.Table) if id(tbl) in tbl_dict
+        }
         schema_fields_by_tid: t.Dict[int, t.Tuple[t.Any, ...]] = {
             tid: self.load_table(origin_table).schema().fields
             for tid, (origin_table, _, _, _) in tbl_dict.items()
@@ -945,7 +953,44 @@ class DuckDBQueryEngine:
                     continue
                 cols_by_tid[tid].add(col_exp.name)
             elif col_exp.table:
-                if not col_exp.db and not col_exp.catalog:
+                if col_exp.db:
+                    db_lower = col_exp.db.lower()
+                    cat_lower = col_exp.catalog.lower() if col_exp.catalog else None
+                    tbl_lower = col_exp.table.lower()
+                    matched_struct_tids: t.List[int] = []
+                    matched_non_phys = False
+                    scan_sel = col_exp.find_ancestor(exp.Select)
+                    while scan_sel is not None:
+                        for tid in direct_tids_by_sel.get(id(scan_sel), ()):
+                            if tid in exclude_ids:
+                                continue
+                            tnode = table_node_by_tid.get(tid)
+                            if tnode is None:
+                                continue
+                            name_match = (
+                                tnode.alias_or_name.lower() == db_lower
+                                or (tnode.name and tnode.name.lower() == db_lower)
+                            )
+                            cat_match = cat_lower is None or (tnode.db and tnode.db.lower() == cat_lower)
+                            if name_match and cat_match and tbl_lower in struct_cols_lower_by_tid.get(tid, ()):
+                                matched_struct_tids.append(tid)
+                        if matched_struct_tids:
+                            break
+                        sc_id = id(scan_sel)
+                        if cat_lower is None and (
+                            db_lower in excluded_aliases_by_scope.get(sc_id, ())
+                            or db_lower in extractor.non_physical_aliases_by_scope.get(sc_id, ())
+                        ):
+                            matched_non_phys = True
+                            break
+                        scan_sel = scan_sel.parent.find_ancestor(exp.Select) if scan_sel.parent else None
+                    if matched_struct_tids:
+                        for tid in matched_struct_tids:
+                            cols_by_tid[tid].add(col_exp.table)
+                        continue
+                    if matched_non_phys:
+                        continue
+                elif not col_exp.catalog:
                     sel = col_exp.find_ancestor(exp.Select)
                     sc_id = id(sel) if sel else "root"
                     tbl_lower = col_exp.table.lower()
@@ -963,7 +1008,12 @@ class DuckDBQueryEngine:
                                 cols_by_tid[tid].add(col_exp.table)
                             continue
                 if not _is_visible_non_physical_alias(col_exp):
-                    return {tid: ("*",) for tid in tbl_dict}
+                    scan_sel = col_exp.find_ancestor(exp.Select)
+                    if scan_sel is None:
+                        return {tid: ("*",) for tid in tbl_dict}
+                    while scan_sel is not None:
+                        star_table_ids.update(direct_tids_by_sel.get(id(scan_sel), ()))
+                        scan_sel = scan_sel.parent.find_ancestor(exp.Select) if scan_sel.parent else None
             else:
                 # Unqualified column not directly resolved to a physical table
                 sel = col_exp.find_ancestor(exp.Select)
@@ -1105,15 +1155,24 @@ class DuckDBQueryEngine:
 
         state = self._txn.get_state(canonical_id) if self._txn is not None else None
         is_overwritten = False
-        uncommitted_pa_tables = []
+        uncommitted_sources: t.List[t.Union[pa.Table, SpillableArrowBuffer]] = []
         if state:
             for op in state.ops_queue:
                 if op.action in (DMLOperation.OVERWRITE, DMLOperation.TRUNCATE):
                     is_overwritten = True
-                    uncommitted_pa_tables.clear()
-                if op.action in (DMLOperation.OVERWRITE, DMLOperation.APPEND) and op.data is not None:
-                    tbl_data = op.data.select(projected_col_names) if projected_col_names else op.data
-                    uncommitted_pa_tables.append(tbl_data)
+                    uncommitted_sources.clear()
+                if op.action in (DMLOperation.OVERWRITE, DMLOperation.APPEND):
+                    if op.data is not None:
+                        tbl_data = op.data.select(projected_col_names) if projected_col_names else op.data
+                        uncommitted_sources.append(tbl_data)
+                    elif op.data_buffer is not None and op.data_buffer.total_rows > 0:
+                        if materialize or not op.data_buffer.spilled:
+                            buf_tbl = op.data_buffer.to_table()
+                            if buf_tbl is not None and buf_tbl.num_rows > 0:
+                                tbl_data = buf_tbl.select(projected_col_names) if projected_col_names else buf_tbl
+                                uncommitted_sources.append(tbl_data)
+                        else:
+                            uncommitted_sources.append(op.data_buffer)
 
         base_reader = None
         started_empty = bool(
@@ -1123,7 +1182,7 @@ class DuckDBQueryEngine:
             # Scan the WAP branch if it exists, otherwise main
             branch_target = self._txn.txn_id if (self._txn is not None and state and state.wap_branch_created) else "main"
             scan_kwargs: t.Dict[str, t.Any] = {"selected_fields": selected_fields, "case_sensitive": False}
-            if scan_limit is not None and not uncommitted_pa_tables:
+            if scan_limit is not None and not uncommitted_sources:
                 scan_kwargs["limit"] = scan_limit
             curr_snap = iceberg_tbl.current_snapshot()
             curr_snap_id = curr_snap.snapshot_id if curr_snap is not None else None
@@ -1160,16 +1219,18 @@ class DuckDBQueryEngine:
             # Materialize prevents stream exhaustion when evaluating MERGE conditions sequentially
             base_reader = self._execute_data_scan(data_scan, projected_schema, materialize)
 
-        if materialize and not uncommitted_pa_tables and base_reader is not None:
+        if materialize and not uncommitted_sources and base_reader is not None:
             self.register_temp_table(temp_table, base_reader)
             return base_reader
 
+        has_spilled_buf = any(isinstance(src, SpillableArrowBuffer) for src in uncommitted_sources)
         # Always read Iceberg batches on the caller thread so DuckDB never drives PyIceberg's
         # RecordBatchReader on PyArrow's global IO thread pool (which deadlocks under concurrency).
-        if not materialize and base_reader is None:
+        if not materialize and base_reader is None and not has_spilled_buf:
+            pa_sources = [t.cast(pa.Table, src) for src in uncommitted_sources]
             combined_tbl = (
-                pa.concat_tables([tbl.cast(arrow_schema) for tbl in uncommitted_pa_tables])
-                if uncommitted_pa_tables
+                pa.concat_tables([tbl.cast(arrow_schema) for tbl in pa_sources])
+                if pa_sources
                 else empty_arrow_table(arrow_schema)
             )
             self.register_temp_table(temp_table, combined_tbl)
@@ -1180,7 +1241,7 @@ class DuckDBQueryEngine:
             tables_to_concat = []
             if base_reader is not None:
                 tables_to_concat.append(base_reader)
-            tables_to_concat.extend(tbl.cast(target_schema) for tbl in uncommitted_pa_tables)
+            tables_to_concat.extend(t.cast(pa.Table, src).cast(target_schema) for src in uncommitted_sources)
             combined = (
                 pa.concat_tables(tables_to_concat)
                 if tables_to_concat
@@ -1193,9 +1254,15 @@ class DuckDBQueryEngine:
             if base_reader is not None:
                 for batch in base_reader:
                     yield batch
-            for tbl in uncommitted_pa_tables:
-                for batch in tbl.to_batches(max_chunksize=self.batch_size):
-                    yield batch if batch.schema == target_schema else batch.cast(target_schema)
+            for src in uncommitted_sources:
+                if isinstance(src, SpillableArrowBuffer):
+                    for chunk in src.iter_tables():
+                        proj_chunk = chunk.select(projected_col_names) if projected_col_names else chunk
+                        for batch in proj_chunk.to_batches(max_chunksize=self.batch_size):
+                            yield batch if batch.schema == target_schema else batch.cast(target_schema)
+                else:
+                    for batch in src.to_batches(max_chunksize=self.batch_size):
+                        yield batch if batch.schema == target_schema else batch.cast(target_schema)
 
         self.register_batch_stream(temp_table, target_schema, combined_batches())
         return None
@@ -1411,11 +1478,15 @@ class DuckDBQueryEngine:
                     start_idx = idx
                     break
             for op in state.ops_queue[start_idx:]:
-                if op.action == DMLOperation.APPEND and op.data is not None:
-                    extra_rows += op.data.num_rows
-                elif op.action == DMLOperation.OVERWRITE and op.overwrite_filter == ALWAYS_TRUE and op.data is not None:
+                if op.action == DMLOperation.APPEND and (op.data is not None or op.data_buffer is not None):
+                    extra_rows += op.data.num_rows if op.data is not None else op.data_buffer.total_rows
+                elif (
+                    op.action == DMLOperation.OVERWRITE
+                    and op.overwrite_filter == ALWAYS_TRUE
+                    and (op.data is not None or op.data_buffer is not None)
+                ):
                     skip_base_scan = True
-                    extra_rows = op.data.num_rows
+                    extra_rows = op.data.num_rows if op.data is not None else op.data_buffer.total_rows
                 elif op.action == DMLOperation.TRUNCATE and op.overwrite_filter == ALWAYS_TRUE:
                     skip_base_scan = True
                     extra_rows = 0

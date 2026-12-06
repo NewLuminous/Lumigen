@@ -2,12 +2,14 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass, field
 import logging
+import math
 import re
 import typing as t
 import uuid
 import pyarrow as pa
 from sqlglot import exp, parse_one
 from sqlglot.dialects.dialect import Dialects
+from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError, NoSuchViewError
 from pyiceberg.io.pyarrow import _pyarrow_to_schema_without_ids
 from pyiceberg.schema import Schema, assign_fresh_schema_ids
@@ -18,7 +20,6 @@ from pyiceberg.view.metadata import SQLViewRepresentation, ViewRepresentation, V
 if t.TYPE_CHECKING:
     from duckdb import DuckDBPyConnection
     from pandas import DataFrame
-    from pyiceberg.catalog import Catalog
     from pyiceberg.partitioning import PartitionSpec
     from pyiceberg.table import Table as PyIcebergTable
     from sqlglot import DialectType
@@ -88,13 +89,19 @@ def _iceberg_types_match(t1: IcebergType, t2: IcebergType) -> bool:
     return t1 == t2
 
 
+def _default_values_equal(v1: t.Any, v2: t.Any) -> bool:
+    if isinstance(v1, float) and isinstance(v2, float) and math.isnan(v1) and math.isnan(v2):
+        return True
+    return v1 == v2
+
+
 def _nested_fields_match(f1: NestedField, f2: NestedField) -> bool:
     return (
         f1.name == f2.name
         and f1.required == f2.required
         and (f1.doc or None) == (f2.doc or None)
-        and f1.initial_default == f2.initial_default
-        and f1.write_default == f2.write_default
+        and _default_values_equal(f1.initial_default, f2.initial_default)
+        and _default_values_equal(f1.write_default, f2.write_default)
         and _iceberg_types_match(f1.field_type, f2.field_type)
     )
 
@@ -385,6 +392,7 @@ class DDLExecutor:
         self.dialect = dialect
         self._lowercase_identifiers = lowercase_identifiers
         self._batch_size = batch_size
+        self._rename_table_supported: t.Optional[bool] = None
 
     def qualify_identifier(self, name: str) -> str:
         name = self._query.strip_catalog_prefix(name)
@@ -557,6 +565,21 @@ class DDLExecutor:
         reader: t.Optional[pa.RecordBatchReader],
         pa_table: t.Optional[pa.Table],
     ) -> int:
+        if (
+            create_meta.location is not None
+            and (
+                self._rename_table_supported is False
+                or getattr(type(self._catalog), "rename_table", None) is Catalog.rename_table
+            )
+        ):
+            return self._replace_table_same_location(
+                create_meta,
+                old_table_name,
+                is_ctas=is_ctas,
+                is_positional=is_positional,
+                reader=reader,
+                pa_table=pa_table,
+            )
         ns_prefix = f"{self._catalog.namespace_to_string(namespace_tuple)}." if namespace_tuple else ""
         staging_name = f"{ns_prefix}__iceberg_stage_{uuid.uuid4().hex}"
         staging_tbl = self._catalog.create_table(
@@ -583,7 +606,9 @@ class DDLExecutor:
         backup_name = f"{ns_prefix}__iceberg_backup_{uuid.uuid4().hex}"
         try:
             self._catalog.rename_table(old_table_name, backup_name)
+            self._rename_table_supported = True
         except NotImplementedError:
+            self._rename_table_supported = False
             staging_dropped = False
             try:
                 if create_meta.location is not None:
@@ -1090,11 +1115,57 @@ class DDLExecutor:
         if canonical_old_view and canonical_old_view != view_name:
             self._query.evict_view_cache(canonical_old_view)
 
+    def _drop_namespace_cascade(self, ns_name: str) -> None:
+        try:
+            child_namespaces = self._catalog.list_namespaces(ns_name)
+        except (NotImplementedError, AttributeError, NoSuchNamespaceError):
+            child_namespaces = ()
+        for child_ns in child_namespaces:
+            child_str = (
+                self._catalog.namespace_to_string(child_ns)
+                if hasattr(self._catalog, "namespace_to_string")
+                else ".".join(child_ns)
+            )
+            if child_str and child_str != ns_name:
+                self._drop_namespace_cascade(child_str)
+
+        try:
+            views = self._catalog.list_views(ns_name)
+        except (NotImplementedError, AttributeError, NoSuchNamespaceError):
+            views = ()
+        for view_ident in views:
+            try:
+                self._catalog.drop_view(view_ident)
+            except (NoSuchViewError, NotImplementedError, AttributeError):
+                pass
+            view_str = ".".join(view_ident) if isinstance(view_ident, tuple) else str(view_ident)
+            self._query.evict_view_cache(view_str)
+
+        try:
+            tables = self._catalog.list_tables(ns_name)
+        except NoSuchNamespaceError:
+            tables = ()
+        for tbl_ident in tables:
+            try:
+                self._catalog.drop_table(tbl_ident)
+            except NoSuchTableError:
+                pass
+            tbl_str = ".".join(tbl_ident) if isinstance(tbl_ident, tuple) else str(tbl_ident)
+            canon_tbl = self._query.strip_catalog_prefix(tbl_str)
+            if self._txn.has_table(canon_tbl):
+                self._txn.drop_table_state(canon_tbl)
+            elif self._txn.has_table(canon_tbl.lower()):
+                self._txn.drop_table_state(canon_tbl.lower())
+            self._query.evict_table_cache(tbl_str)
+
+        self._catalog.drop_namespace(ns_name)
+
     def execute_drop(self, drop_exp: exp.Drop) -> None:
         target_table = IcebergSQLParser.extract_table_name(drop_exp, self.dialect, lowercase=self._lowercase_identifiers)
         kind = (drop_exp.kind or "").upper()
         is_table_drop = bool(drop_exp.args.get("purge")) or kind == "TABLE"
         if_exists = bool(drop_exp.args.get("exists"))
+        cascade = bool(drop_exp.args.get("cascade"))
 
         if drop_exp.args.get("purge"):
             drop_func = self._catalog.purge_table
@@ -1103,7 +1174,7 @@ class DDLExecutor:
         elif kind == "VIEW":
             drop_func = self._catalog.drop_view
         elif kind in ("DATABASE", "SCHEMA"):
-            drop_func = self._catalog.drop_namespace
+            drop_func = self._drop_namespace_cascade if cascade else self._catalog.drop_namespace
         else:
             raise NotImplementedError(f"DROP {kind} unsupported.")
 

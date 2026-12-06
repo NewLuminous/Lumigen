@@ -1668,6 +1668,90 @@ class TestIcebergArrow(unittest.TestCase):
                     if tmp_dir:
                         shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    def test_normalize_arrow_schema_handles_dictionary_encoded_unsupported_value_types(self):
+        with self.subTest("schema_normalization"):
+            sch = pa.schema([
+                pa.field("ts", pa.dictionary(pa.int8(), pa.timestamp("ns"))),
+                pa.field("tm", pa.dictionary(pa.int8(), pa.time32("ms"))),
+                pa.field("dt", pa.dictionary(pa.int8(), pa.date64())),
+                pa.field("u32", pa.dictionary(pa.int8(), pa.uint32())),
+            ])
+            norm = normalize_arrow_schema_for_iceberg(sch)
+            iceberg_schema = _pyarrow_to_schema_without_ids(norm)
+            self.assertEqual(len(iceberg_schema.fields), 4)
+
+        with self.subTest("pandas_categorical_timestamp_ns_ctas"):
+            cur = IcebergCursor(catalog=self.catalog, flush_threshold_bytes=128 * 1024 * 1024)
+            try:
+                df = pd.DataFrame({
+                    "id": [1, 2],
+                    "ts": pd.Categorical(pd.to_datetime(["2025-01-01", "2025-01-02"])),
+                })
+                cur.execute("CREATE TABLE db.dict_ts_ctas", df=df)
+                cur.execute("SELECT id, ts FROM db.dict_ts_ctas ORDER BY id")
+                self.assertEqual(
+                    cur.fetchall(),
+                    [
+                        (1, datetime.datetime(2025, 1, 1, 0, 0)),
+                        (2, datetime.datetime(2025, 1, 2, 0, 0)),
+                    ],
+                )
+            finally:
+                cur.close()
+
+    def test_extract_pushdown_literal_rejects_duckdb_invalid_short_time_and_urn_uuid(self):
+        self.assertEqual(
+            extract_pushdown_literal(parse_one("TRY_CAST('12' AS TIME)", dialect=Iceberg), TimeType()),
+            (False, None),
+        )
+        self.assertEqual(
+            extract_pushdown_literal(parse_one("'12'", dialect=Iceberg), TimeType()),
+            (False, None),
+        )
+        self.assertEqual(
+            extract_pushdown_literal(
+                parse_one("TRY_CAST('urn:uuid:550e8400-e29b-41d4-a716-446655440000' AS UUID)", dialect=Iceberg),
+                UUIDType(),
+            ),
+            (False, None),
+        )
+
+    def test_cast_array_to_type_masked_struct_and_fixed_size_list_scalar_paths(self):
+        src_struct = pa.StructArray.from_arrays(
+            [
+                pa.array([10, 20], type=pa.int32()),
+                pa.array(["a", "b"], type=pa.string()),
+                pa.array([datetime.date(2025, 1, 1), datetime.date(2025, 1, 2)], type=pa.date32()),
+                pa.array([Decimal("1.25"), Decimal("2.50")], type=pa.decimal128(10, 2)),
+            ],
+            names=["i", "s", "d", "dec"],
+            mask=pa.array([True, False], type=pa.bool_()),
+        )
+        target_struct = pa.struct([
+            pa.field("i", pa.int64(), nullable=False),
+            pa.field("s", pa.string(), nullable=False),
+            pa.field("d", pa.date32(), nullable=False),
+            pa.field("dec", pa.decimal128(12, 2), nullable=False),
+        ])
+        out_struct = cast_array_to_type(src_struct, target_struct)
+        self.assertEqual(out_struct.type, target_struct)
+        self.assertTrue(out_struct.is_null()[0].as_py())
+        self.assertEqual(out_struct[1].as_py(), {"i": 20, "s": "b", "d": datetime.date(2025, 1, 2), "dec": Decimal("2.50")})
+        for idx in range(target_struct.num_fields):
+            self.assertEqual(out_struct.field(idx).null_count, 0)
+
+        src_fsl = pa.FixedSizeListArray.from_arrays(
+            pa.array([1, 2, 3, 4], type=pa.int32()),
+            list_size=2,
+            mask=pa.array([True, False], type=pa.bool_()),
+        )
+        target_fsl = pa.list_(pa.field("item", pa.int64(), nullable=False), 2)
+        out_fsl = cast_array_to_type(src_fsl, target_fsl)
+        self.assertEqual(out_fsl.type, target_fsl)
+        self.assertIsNone(out_fsl.to_pylist()[0])
+        self.assertEqual(out_fsl.to_pylist()[1], [3, 4])
+        self.assertEqual(out_fsl.values.null_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

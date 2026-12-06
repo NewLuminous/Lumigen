@@ -207,11 +207,11 @@ def build_null_safe_match_filter(
 
     float_cols = {c for c in join_cols if pa.types.is_floating(unique_keys.schema.field(c).type)}
     null_cols = {c for c in join_cols if unique_keys.column(c).null_count > 0}
+    col_lists = [unique_keys.column(c).to_pylist() for c in join_cols]
     row_preds: t.List[BooleanExpression] = []
-    for row in unique_keys.to_pylist():
+    for vals in zip(*col_lists):
         col_preds: t.List[BooleanExpression] = []
-        for c in join_cols:
-            v = row[c]
+        for c, v in zip(join_cols, vals):
             if v is None:
                 col_preds.append(IsNull(c))
             elif _is_nan(v):
@@ -543,6 +543,29 @@ def _parse_iso_timestamp_naive(raw: str) -> t.Optional[str]:
     return dt.isoformat() if dt.tzinfo is None else None
 
 
+def _parse_iso_time_duckdb(raw: str) -> t.Optional[str]:
+    """Parses naive HH:MM[:SS[.ffffff]] times matching DuckDB rules (rejects '12', '120000', 'T12:00:00')."""
+    s = raw.strip()
+    if ":" not in s or not s[0].isdigit():
+        return None
+    try:
+        tm = datetime.time.fromisoformat(s)
+    except ValueError:
+        return None
+    return tm.isoformat() if tm.tzinfo is None else None
+
+
+def _parse_uuid_duckdb(raw: str) -> t.Optional[UUID]:
+    """Parses UUID strings matching DuckDB rules (rejects URN 'urn:uuid:...' forms)."""
+    s = raw.strip()
+    if s.lower().startswith("urn:"):
+        return None
+    try:
+        return UUID(s)
+    except ValueError:
+        return None
+
+
 def extract_pushdown_literal(node: exp.Expression, col_type: IcebergType) -> t.Tuple[bool, t.Any]:
     """Converts a sqlglot literal/temporal/CAST AST node into a PyIceberg-bindable Python primitive."""
     node = IcebergSQLParser.unwrap_parens(node)
@@ -591,9 +614,9 @@ def extract_pushdown_literal(node: exp.Expression, col_type: IcebergType) -> t.T
             if cast_target == "TIME" and raw_s is not None:
                 if not isinstance(col_type, TimeType):
                     return False, None
-                tm = datetime.time.fromisoformat(raw_s.strip())
-                # Reject timezone-aware time strings.
-                return (True, tm.isoformat()) if tm.tzinfo is None else (False, None)
+                parsed_tm = _parse_iso_time_duckdb(raw_s)
+                # Reject timezone-aware or short hour-only time strings that DuckDB evaluates to NULL.
+                return (True, parsed_tm) if parsed_tm is not None else (False, None)
 
             if cast_target in ("DECIMAL", "NUMERIC") and isinstance(col_type, DecimalType):
                 if raw_s is not None:
@@ -671,7 +694,8 @@ def extract_pushdown_literal(node: exp.Expression, col_type: IcebergType) -> t.T
                 return _coerce_float_for_col(fval, col_type, strict_double=(cast_target == "DOUBLE"))
 
             if cast_target == "UUID" and isinstance(col_type, UUIDType) and raw_s is not None:
-                return True, UUID(raw_s.strip())
+                parsed_uid = _parse_uuid_duckdb(raw_s)
+                return (True, parsed_uid) if parsed_uid is not None else (False, None)
 
             if cast_target in ("VARCHAR", "TEXT", "STRING", "CHAR") and isinstance(col_type, StringType) and raw_s is not None:
                 return True, raw_s
@@ -718,10 +742,11 @@ def extract_pushdown_literal(node: exp.Expression, col_type: IcebergType) -> t.T
                 parsed = _parse_iso_timestamp_naive(s)
                 return (True, parsed) if parsed is not None else (False, None)
             if isinstance(col_type, TimeType):
-                tm = datetime.time.fromisoformat(s.strip())
-                return (True, tm.isoformat()) if tm.tzinfo is None else (False, None)
+                parsed_tm = _parse_iso_time_duckdb(s)
+                return (True, parsed_tm) if parsed_tm is not None else (False, None)
             if isinstance(col_type, UUIDType):
-                return True, UUID(s.strip())
+                parsed_uid = _parse_uuid_duckdb(s)
+                return (True, parsed_uid) if parsed_uid is not None else (False, None)
         except ValueError:
             return False, None
         # Reject string literals against numeric/boolean/binary/timestamptz columns.

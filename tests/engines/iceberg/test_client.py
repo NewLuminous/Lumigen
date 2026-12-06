@@ -17,10 +17,11 @@ from pyiceberg.transforms import (
     TruncateTransform,
     YearTransform,
 )
-from pyiceberg.types import DecimalType, DoubleType, LongType
+from pyiceberg.types import DecimalType, DoubleType, LongType, NestedField
 from sqlglot import parse_one
 
-from engines.iceberg.client import IcebergConnection, connect
+from engines.iceberg.client import IcebergConnection, IcebergCursor, connect
+from engines.iceberg.ddl import _nested_fields_match
 from tests.engines.iceberg.helpers import IcebergTestCase, ViewCapableSqlCatalog
 
 
@@ -1611,6 +1612,58 @@ class TestIcebergClientAndConnection(IcebergTestCase):
             self.cursor.fetchall(),
             [(1, *expected_vals), (2, *expected_vals)],
         )
+
+    def test_drop_database_cascade_drops_non_empty_namespace(self):
+        self.cursor.execute("CREATE DATABASE db_casc")
+        self.cursor.execute("CREATE TABLE db_casc.t (id INT)")
+        self.cursor.execute("DROP DATABASE db_casc CASCADE")
+        self.assertFalse(self.catalog.namespace_exists("db_casc"))
+
+    def test_nested_fields_match_treats_identical_nan_defaults_as_equal(self):
+        f1 = NestedField(1, "f", DoubleType(), initial_default=float("nan"), write_default=float("nan"))
+        f2 = NestedField(1, "f", DoubleType(), initial_default=float("nan"), write_default=float("nan"))
+        self.assertTrue(_nested_fields_match(f1, f2))
+
+    def test_replace_table_explicit_location_without_rename_table_avoids_double_write(self):
+        class _NoRenameCatalog(SqlCatalog):
+            def rename_table(self, from_identifier, to_identifier):
+                raise NotImplementedError("rename_table unsupported")
+
+        cat = _NoRenameCatalog(
+            "noren",
+            **{
+                "uri": f"sqlite:///{self.tmpdir}/noren.db",
+                "warehouse": f"file://{self.tmpdir}/noren_wh",
+            },
+        )
+        cat.create_namespace("db")
+        cur = IcebergCursor(catalog=cat, flush_threshold_bytes=128 * 1024 * 1024)
+        try:
+            loc1 = f"{self.tmpdir}/explicit_noren_loc1"
+            loc2 = f"{self.tmpdir}/explicit_noren_loc2"
+            cur.execute("CREATE TABLE db.src_nr (id INT) AS SELECT 1 AS id")
+            cur.execute("CREATE TABLE db.rep_nr1 (id INT)")
+            cur.execute("CREATE TABLE db.rep_nr2 (id INT)")
+            # First replacement with explicit new location & schema detects NotImplementedError and caches it.
+            cur.execute(
+                f"CREATE OR REPLACE TABLE db.rep_nr1 (id INT, tag STRING) LOCATION '{loc1}' "
+                f"AS SELECT id + 1 AS id, 'a' AS tag FROM db.src_nr"
+            )
+            # Subsequent replacement with explicit new location routes straight to single-write path.
+            with patch.object(
+                cur._ddl, "_replace_table_same_location", wraps=cur._ddl._replace_table_same_location
+            ) as spy_same:
+                cur.execute(
+                    f"CREATE OR REPLACE TABLE db.rep_nr2 (id INT, tag STRING) LOCATION '{loc2}' "
+                    f"AS SELECT id + 10 AS id, 'b' AS tag FROM db.src_nr"
+                )
+                self.assertEqual(spy_same.call_count, 1)
+            cur.execute("SELECT id, tag FROM db.rep_nr1")
+            self.assertEqual(cur.fetchall(), [(2, "a")])
+            cur.execute("SELECT id, tag FROM db.rep_nr2")
+            self.assertEqual(cur.fetchall(), [(11, "b")])
+        finally:
+            cur.close()
 
 
 if __name__ == "__main__":

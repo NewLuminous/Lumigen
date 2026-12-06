@@ -305,8 +305,14 @@ def _if_else_extension_safe(mask: pa.Array, true_arr: pa.Array, false_arr: pa.Ar
 
 def _apply_null_mask(child: pa.Array, mask: pa.Array) -> pa.Array:
     if _contains_extension_type(child.type):
-        null_storage = pa.nulls(len(child), type=_storage_type_for_extension(child.type))
+        null_storage = (
+            pa.scalar(None, type=child.type.storage_type)
+            if isinstance(child.type, pa.BaseExtensionType) and not pa.types.is_nested(child.type.storage_type)
+            else pa.nulls(len(child), type=_storage_type_for_extension(child.type))
+        )
         return _rewrap_extension_type(pc.if_else(mask, null_storage, _unwrap_extension_storage(child)), child.type)
+    if not pa.types.is_nested(child.type) and not pa.types.is_dictionary(child.type):
+        return pc.if_else(mask, pa.scalar(None, type=child.type), child)
     return pc.if_else(mask, pa.nulls(len(child), type=child.type), child)
 
 
@@ -357,30 +363,37 @@ def _strip_validity_bitmap(arr: pa.Array) -> pa.Array:
     )
 
 
+def _placeholder_scalar(dtype: pa.DataType) -> t.Optional[pa.Scalar]:
+    if pa.types.is_boolean(dtype):
+        return pa.scalar(False, type=dtype)
+    if pa.types.is_integer(dtype) or pa.types.is_floating(dtype):
+        return pa.scalar(0, type=dtype)
+    if pa.types.is_decimal(dtype):
+        return pa.scalar(Decimal(0).quantize(Decimal(1).scaleb(-dtype.scale)), type=dtype)
+    if pa.types.is_string(dtype) or pa.types.is_large_string(dtype) or pa.types.is_string_view(dtype):
+        return pa.scalar("", type=dtype)
+    if pa.types.is_binary(dtype) or pa.types.is_large_binary(dtype) or pa.types.is_binary_view(dtype):
+        return pa.scalar(b"", type=dtype)
+    if pa.types.is_fixed_size_binary(dtype):
+        return pa.scalar(b"\x00" * dtype.byte_width, type=dtype)
+    if pa.types.is_date(dtype):
+        base_t = pa.int64() if pa.types.is_date64(dtype) else pa.int32()
+        return pa.scalar(0, type=base_t).cast(dtype)
+    if pa.types.is_time(dtype) or pa.types.is_timestamp(dtype):
+        base_t = pa.int32() if pa.types.is_time32(dtype) else pa.int64()
+        return pa.scalar(0, type=base_t).cast(dtype)
+    return None
+
+
 def _placeholder_array(dtype: pa.DataType, length: int) -> pa.Array:
     if _is_uuid_type(dtype):
         return pa.ExtensionArray.from_storage(
             dtype,
             pa.repeat(pa.scalar(b"\x00" * 16, type=pa.binary(16)), length),
         )
-    if pa.types.is_boolean(dtype):
-        return pa.repeat(pa.scalar(False, type=dtype), length)
-    if pa.types.is_integer(dtype) or pa.types.is_floating(dtype):
-        return pa.repeat(pa.scalar(0, type=dtype), length)
-    if pa.types.is_decimal(dtype):
-        return pa.repeat(pa.scalar(Decimal(0).quantize(Decimal(1).scaleb(-dtype.scale)), type=dtype), length)
-    if pa.types.is_string(dtype) or pa.types.is_large_string(dtype) or pa.types.is_string_view(dtype):
-        return pa.repeat(pa.scalar("", type=dtype), length)
-    if pa.types.is_binary(dtype) or pa.types.is_large_binary(dtype) or pa.types.is_binary_view(dtype):
-        return pa.repeat(pa.scalar(b"", type=dtype), length)
-    if pa.types.is_fixed_size_binary(dtype):
-        return pa.repeat(pa.scalar(b"\x00" * dtype.byte_width, type=dtype), length)
-    if pa.types.is_date(dtype):
-        base_t = pa.int64() if pa.types.is_date64(dtype) else pa.int32()
-        return pa.repeat(pa.array([0], type=base_t).cast(dtype)[0], length)
-    if pa.types.is_time(dtype) or pa.types.is_timestamp(dtype):
-        base_t = pa.int32() if pa.types.is_time32(dtype) else pa.int64()
-        return pa.repeat(pa.array([0], type=base_t).cast(dtype)[0], length)
+    scalar_val = _placeholder_scalar(dtype)
+    if scalar_val is not None:
+        return pa.repeat(scalar_val, length)
     if pa.types.is_list(dtype):
         return pa.ListArray.from_arrays(
             pa.array([0] * (length + 1), type=pa.int32()),
@@ -439,6 +452,9 @@ def _nulls_for_type(length: int, target_type: pa.DataType) -> pa.Array:
 
 
 def _normalize_arrow_type_for_iceberg(dtype: pa.DataType) -> pa.DataType:
+    if pa.types.is_dictionary(dtype):
+        nt = _normalize_arrow_type_for_iceberg(dtype.value_type)
+        return pa.dictionary(dtype.index_type, nt, ordered=dtype.ordered) if nt != dtype.value_type else dtype
     if pa.types.is_uint32(dtype):
         return pa.int64()
     if pa.types.is_timestamp(dtype):
@@ -655,8 +671,13 @@ def cast_array_to_type(
                 if not target_field.nullable and mask is not None and cast_child.null_count > 0:
                     unmasked_null = bool(pc.any(pc.and_(pc.invert(mask), cast_child.is_null())).as_py())
                     if not unmasked_null:
-                        placeholder = _placeholder_array(target_field.type, len(arr))
-                        cast_child = _if_else_extension_safe(mask, placeholder, cast_child)
+                        if not _contains_extension_type(target_field.type) and (
+                            ps := _placeholder_scalar(target_field.type)
+                        ) is not None:
+                            cast_child = pc.if_else(mask, ps, cast_child)
+                        else:
+                            placeholder = _placeholder_array(target_field.type, len(arr))
+                            cast_child = _if_else_extension_safe(mask, placeholder, cast_child)
                         cast_child = _strip_validity_bitmap(cast_child)
                 child_arrays.append(cast_child)
             else:
@@ -677,8 +698,13 @@ def cast_array_to_type(
             if not target_type.value_field.nullable and child_mask is not None and cast_values.null_count > 0:
                 unmasked_null = bool(pc.any(pc.and_(pc.invert(child_mask), cast_values.is_null())).as_py())
                 if not unmasked_null:
-                    placeholder = _placeholder_array(target_type.value_type, len(cast_values))
-                    cast_values = _if_else_extension_safe(child_mask, placeholder, cast_values)
+                    if not _contains_extension_type(target_type.value_type) and (
+                        ps := _placeholder_scalar(target_type.value_type)
+                    ) is not None:
+                        cast_values = pc.if_else(child_mask, ps, cast_values)
+                    else:
+                        placeholder = _placeholder_array(target_type.value_type, len(cast_values))
+                        cast_values = _if_else_extension_safe(child_mask, placeholder, cast_values)
                     cast_values = _strip_validity_bitmap(cast_values)
             return pa.FixedSizeListArray.from_arrays(cast_values, type=target_type, mask=mask)
     if pa.types.is_fixed_size_list(arr.type) and (

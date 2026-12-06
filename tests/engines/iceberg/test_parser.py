@@ -692,6 +692,23 @@ class TestIcebergSQLParser(unittest.TestCase):
         self.assertEqual(nested.initial_default, 7)
         self.assertEqual(nested.write_default, 7)
 
+    def test_extract_literal_value_failed_try_cast_returns_none(self):
+        for expr in (
+            "TRY_CAST('abc' AS INT)",
+            "TRY_CAST('notabool' AS BOOLEAN)",
+            "TRY_CAST('notanum' AS DOUBLE)",
+            "TRY_CAST('notadec' AS DECIMAL(10, 2))",
+        ):
+            with self.subTest(expr=expr):
+                self.assertIsNone(IcebergSQLParser.extract_literal_value(parse_one(expr, dialect=Iceberg)))
+
+        with self.subTest("schema_default_try_cast_is_null"):
+            fields, _ = IcebergSQLParser.parse_schema(
+                parse_one("CREATE TABLE db.t (s STRING DEFAULT TRY_CAST('abc' AS INT))", dialect=Iceberg).this
+            )
+            self.assertIsNone(fields[0].initial_default)
+            self.assertIsNone(fields[0].write_default)
+
 
 if __name__ == "__main__":
     unittest.main()

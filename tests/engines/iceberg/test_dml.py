@@ -19,7 +19,7 @@ from engines.iceberg.arrow import align_arrow_table_to_schema
 from engines.iceberg.dialect import Iceberg, IcebergDuckDB
 from engines.iceberg.dml import _CompactRidBitset, _default_expr_for_col
 import engines.iceberg.nan_rewrite as _nan_rewrite_mod
-from engines.iceberg.pushdown import deduplicate_keys
+from engines.iceberg.pushdown import build_null_safe_match_filter, deduplicate_keys
 from tests.engines.iceberg.helpers import IcebergTestCase
 
 
@@ -2013,6 +2013,180 @@ class TestIcebergDML(IcebergTestCase):
         self.assertEqual(self.cursor.rowcount, 1)
         self.cursor.execute("SELECT id FROM db.cow_del")
         self.assertEqual(self.cursor.fetchall(), [])
+
+    def test_short_time_try_cast_pushdown_does_not_delete_or_corrupt_rows(self):
+        with self.subTest("delete"):
+            self.cursor.execute("CREATE TABLE db.tm_del (id INT, tm TIME)")
+            self.cursor.execute("INSERT INTO db.tm_del VALUES (1, TIME '12:00:00'), (2, TIME '13:00:00')")
+            self.cursor.execute("DELETE FROM db.tm_del WHERE tm = TRY_CAST('12' AS TIME)")
+            self.cursor.execute("SELECT id FROM db.tm_del ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+
+        with self.subTest("update_or_disjunct"):
+            self.cursor.execute("CREATE TABLE db.tm_upd (id INT, tm TIME, tag STRING)")
+            self.cursor.execute(
+                "INSERT INTO db.tm_upd VALUES (1, TIME '12:00:00', 'keep'), (2, TIME '13:00:00', 'upd')"
+            )
+            self.cursor.execute("UPDATE db.tm_upd SET tag = 'changed' WHERE tm = TRY_CAST('12' AS TIME) OR id = 2")
+            self.cursor.execute("SELECT id, tag FROM db.tm_upd ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, "keep"), (2, "changed")])
+
+        with self.subTest("replace_where"):
+            self.cursor.execute("CREATE TABLE db.tm_rw (id INT, tm TIME)")
+            self.cursor.execute("INSERT INTO db.tm_rw VALUES (1, TIME '12:00:00'), (2, TIME '13:00:00')")
+            self.cursor.execute(
+                "INSERT OVERWRITE db.tm_rw REPLACE WHERE tm = TRY_CAST('12' AS TIME) VALUES (99, TIME '14:00:00')"
+            )
+            self.cursor.execute("SELECT id FROM db.tm_rw ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1,), (2,), (99,)])
+
+    def test_merge_cross_type_float32_join_key_pushdown_matches_int_and_decimal(self):
+        with self.subTest("float32_vs_int32_update"):
+            self.cursor.execute("CREATE TABLE db.mf_i (f FLOAT, val STRING)")
+            self.cursor.execute("INSERT INTO db.mf_i VALUES (CAST(16777216.0 AS FLOAT), 'old')")
+            self.cursor.execute("CREATE TABLE db.sf_i (f INT, val STRING)")
+            self.cursor.execute("INSERT INTO db.sf_i VALUES (16777217, 'new')")
+            self.cursor.execute(
+                "MERGE INTO db.mf_i t USING db.sf_i s ON t.f = s.f WHEN MATCHED THEN UPDATE SET val = s.val"
+            )
+            self.cursor.execute("SELECT f, val FROM db.mf_i")
+            self.assertEqual(self.cursor.fetchall(), [(16777216.0, "new")])
+
+        with self.subTest("float32_vs_decimal_upsert_no_duplicate"):
+            self.cursor.execute("CREATE TABLE db.mf_d (f FLOAT, val STRING)")
+            self.cursor.execute("INSERT INTO db.mf_d VALUES (CAST(1.0 AS FLOAT), 'old')")
+            self.cursor.execute("CREATE TABLE db.sf_d (f DECIMAL(10, 8), val STRING)")
+            self.cursor.execute("INSERT INTO db.sf_d VALUES (1.00000001, 'new')")
+            self.cursor.execute(
+                "MERGE INTO db.mf_d t USING db.sf_d s ON t.f = s.f "
+                "WHEN MATCHED THEN UPDATE SET val = s.val "
+                "WHEN NOT MATCHED THEN INSERT (f, val) VALUES (CAST(s.f AS FLOAT), s.val)"
+            )
+            self.cursor.execute("SELECT f, val FROM db.mf_d ORDER BY val")
+            self.assertEqual(self.cursor.fetchall(), [(1.0, "new")])
+
+    def test_full_cow_update_three_part_target_with_two_part_correlated_subquery_ref(self):
+        self.cursor.execute("CREATE TABLE db.t3_upd (id INT, val INT, arr ARRAY<INT>)")
+        self.cursor.execute("CREATE TABLE db.t3_other (id INT, x INT)")
+        self.cursor.execute("INSERT INTO db.t3_upd VALUES (1, 10, ARRAY(1)), (2, 20, ARRAY(2))")
+        self.cursor.execute("INSERT INTO db.t3_other VALUES (1, 99)")
+        self.cursor.execute(
+            "UPDATE default.db.t3_upd "
+            "SET val = (SELECT MAX(x) FROM db.t3_other WHERE db.t3_other.id = db.t3_upd.id) "
+            "WHERE id + 0 = 1"
+        )
+        self.cursor.execute("SELECT id, val FROM db.t3_upd ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 99), (2, 20)])
+
+    def test_merge_insert_rejects_duplicate_target_columns(self):
+        self.cursor.execute("CREATE TABLE db.m_dup (id INT, val INT)")
+        self.cursor.execute("CREATE TABLE db.m_dup_s (id INT, val INT)")
+        self.cursor.execute("INSERT INTO db.m_dup_s VALUES (1, 10)")
+        with self.assertRaises(ValueError):
+            self.cursor.execute(
+                "MERGE INTO db.m_dup t USING db.m_dup_s s ON t.id = s.id "
+                "WHEN NOT MATCHED THEN INSERT (id, id) VALUES (s.id, s.val)"
+            )
+
+    def test_full_cow_conditional_update_and_delete_single_scan(self):
+        self.cursor.execute("CREATE TABLE db.cow_once (id INT, val STRING, tags ARRAY<INT>)")
+        self.cursor.execute("INSERT INTO db.cow_once VALUES (1, 'a', ARRAY(1)), (2, 'b', ARRAY(2))")
+
+        self.cursor._dml.batch_size = 1
+        real_conn = self.cursor._query._duckdb_conn
+        probe_sqls = []
+
+        class _ConnSpy:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, q, *args, **kwargs):
+                if "__cow_matched" in q and "LIMIT 1" in q:
+                    probe_sqls.append(q)
+                return self._inner.execute(q, *args, **kwargs)
+
+            def __getattr__(self, item):
+                return getattr(self._inner, item)
+
+        snap_before = self.catalog.load_table("db.cow_once").current_snapshot().snapshot_id
+        self.cursor._query._duckdb_conn = _ConnSpy(real_conn)
+        try:
+            # 0-row match skips rewrite in a single scan (no separate probe_query)
+            self.cursor.execute("UPDATE db.cow_once SET val = 'z' WHERE id + 0 = 999")
+            self.assertEqual(self.cursor.rowcount, 0)
+            self.assertEqual(self.catalog.load_table("db.cow_once").current_snapshot().snapshot_id, snap_before)
+            self.assertEqual(probe_sqls, [])
+
+            # Multi-batch DELETE where first batch has 0 matches (buffered) and last batch matches completely
+            self.cursor.execute("DELETE FROM db.cow_once WHERE id + 0 = 2")
+            self.assertEqual(self.cursor.rowcount, 1)
+            self.assertEqual(probe_sqls, [])
+        finally:
+            self.cursor._query._duckdb_conn = real_conn
+
+        self.cursor.execute("SELECT id, val FROM db.cow_once ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, "a")])
+
+    def test_compact_rid_bitset_arrow_vectorized_and_composite_match_filter(self):
+        bs = _CompactRidBitset(8)
+        self.assertTrue(bs.check_and_mark(pa.array([0, 7, 15], type=pa.int64())))
+        self.assertFalse(bs.check_and_mark(pa.array([2, 15], type=pa.int64())))
+        self.assertFalse(bs.check_and_mark(pa.array([3, 3], type=pa.int64())))
+        bs.mark_all(pa.chunked_array([pa.array([4], type=pa.int64()), pa.array([19, 25], type=pa.int64())]))
+        decoded = [
+            rid
+            for batch in bs.iter_set_batches(batch_size=8)
+            for rid in batch.column(0).to_pylist()
+        ]
+        self.assertEqual(decoded, [0, 4, 7, 15, 19, 25])
+
+        keys = pa.table({
+            "k1": pa.array([1, None, 2], type=pa.int64()),
+            "f2": pa.array([1.5, 2.5, float("nan")], type=pa.float64()),
+        })
+        filt = build_null_safe_match_filter(keys, ["k1", "f2"], deduplicated=True)
+        self.assertIsNotNone(filt)
+
+    def test_merge_fused_group_binder_exception_fast_fallback(self):
+        self.cursor.execute("CREATE TABLE db.mf_bind (id INT, val STRING)")
+        self.cursor.execute("INSERT INTO db.mf_bind VALUES (1, 'old'), (2, 'keep')")
+        self.cursor.execute("CREATE TABLE db.mf_bind_s (id INT, x INT, flag INT)")
+        self.cursor.execute("INSERT INTO db.mf_bind_s VALUES (1, 10, 1)")
+
+        real_conn = self.cursor._query._duckdb_conn
+        limit_zero_checks = []
+        fused_stream_calls = []
+
+        class _ConnSpy:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, q, *args, **kwargs):
+                if "LIMIT 0" in q and "__merge_branch" in q:
+                    limit_zero_checks.append(q)
+                return self._inner.execute(q, *args, **kwargs)
+
+            def sql(self, q, *args, **kwargs):
+                if "__merge_branch" in q and "LIMIT 0" not in q:
+                    fused_stream_calls.append(q)
+                return self._inner.sql(q, *args, **kwargs)
+
+            def __getattr__(self, item):
+                return getattr(self._inner, item)
+
+        self.cursor._query._duckdb_conn = _ConnSpy(real_conn)
+        try:
+            self.cursor.execute(
+                "MERGE INTO db.mf_bind t USING db.mf_bind_s s ON t.id = s.id "
+                "WHEN MATCHED AND s.flag = 1 THEN UPDATE SET val = 10 "
+                "WHEN MATCHED THEN UPDATE SET val = DATE '2025-01-01'"
+            )
+            self.cursor.execute("SELECT id, val FROM db.mf_bind ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, "10"), (2, "keep")])
+            self.assertGreaterEqual(len(limit_zero_checks), 1)
+            self.assertEqual(fused_stream_calls, [])
+        finally:
+            self.cursor._query._duckdb_conn = real_conn
 
 
 if __name__ == "__main__":

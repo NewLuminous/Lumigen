@@ -1,4 +1,5 @@
 from __future__ import annotations
+from bisect import bisect_left
 import itertools
 import logging
 import math
@@ -111,6 +112,7 @@ class TableTxnState:
     last_flushed_main_snapshot_id: t.Optional[int] = None
     pending_props_to_set: t.Dict[str, str] = field(default_factory=dict)
     pending_props_to_remove: t.Set[str] = field(default_factory=set)
+    deferred_close_buffers: t.List[SpillableArrowBuffer] = field(default_factory=list)
     _queued_bytes: int = 0
 
     def enqueue(
@@ -142,10 +144,24 @@ class TableTxnState:
         return displaced
 
     def clear_queue(self, exclude_buffer: t.Optional[SpillableArrowBuffer] = None) -> None:
+        closed_ids: t.Set[int] = set()
         for op in self.ops_queue:
             if op.data_buffer is not None and op.data_buffer is not exclude_buffer:
-                op.data_buffer.close()
+                bid = id(op.data_buffer)
+                if bid not in closed_ids:
+                    op.data_buffer.close()
+                    closed_ids.add(bid)
                 op.data_buffer = None
+        remaining_deferred: t.List[SpillableArrowBuffer] = []
+        for buf in self.deferred_close_buffers:
+            if buf is exclude_buffer:
+                remaining_deferred.append(buf)
+            else:
+                bid = id(buf)
+                if bid not in closed_ids:
+                    buf.close()
+                    closed_ids.add(bid)
+        self.deferred_close_buffers = remaining_deferred
         self.ops_queue.clear()
         self._queued_bytes = 0
 
@@ -326,6 +342,10 @@ class WAPTransactionManager:
             if op.data_buffer is not None and id(op.data_buffer) not in keep_buf_ids:
                 op.data_buffer.close()
                 op.data_buffer = None
+        if state.deferred_close_buffers:
+            state.deferred_close_buffers = [
+                buf for buf in state.deferred_close_buffers if id(buf) not in keep_buf_ids
+            ]
         state.ops_queue = prev_queue
         state._queued_bytes = prev_bytes
         state.pending_props_to_set = prev_props_to_set
@@ -390,6 +410,12 @@ class WAPTransactionManager:
         prev_queue = list(state.ops_queue)
         prev_bytes = state._queued_bytes
         displaced_buffers = state.enqueue(op, defer_close=True)
+        if displaced_buffers:
+            seen_ids = {id(b) for b in state.deferred_close_buffers}
+            for buf in displaced_buffers:
+                if id(buf) not in seen_ids:
+                    state.deferred_close_buffers.append(buf)
+                    seen_ids.add(id(buf))
         # Trigger WAP Flush if Memory Exceeds Threshold
         if state.queued_memory_bytes >= self.flush_threshold_bytes:
             try:
@@ -398,8 +424,6 @@ class WAPTransactionManager:
                 state.ops_queue = prev_queue
                 state._queued_bytes = prev_bytes
                 raise
-        for buf in displaced_buffers:
-            buf.close()
 
     @staticmethod
     def coalesce_ops(ops_queue: t.List[StagedOperation]) -> t.List[StagedOperation]:
@@ -451,6 +475,7 @@ class WAPTransactionManager:
         part_type: t.Any,
         touched_tuples: t.List[t.Tuple[t.Any, ...]],
         latest_spec_id: int,
+        _single_col_index: t.Optional[t.Tuple[bool, bool, t.List[t.Any]]] = None,
     ) -> bool:
         if getattr(manifest, "partition_spec_id", latest_spec_id) != latest_spec_id:
             return False
@@ -465,6 +490,37 @@ class WAPTransactionManager:
             except Exception:
                 return True
             decoded.append((bool(psum.contains_null), getattr(psum, "contains_nan", None), lo, hi))
+        if len(decoded) == 1:
+            has_null, has_nan, lo, hi = decoded[0]
+            if _single_col_index is not None:
+                has_none, has_nan_val, sorted_vals = _single_col_index
+            else:
+                has_none = any(pt[0] is None for pt in touched_tuples)
+                has_nan_val = any(isinstance(pt[0], float) and math.isnan(pt[0]) for pt in touched_tuples)
+                regular_vals = [
+                    pt[0]
+                    for pt in touched_tuples
+                    if pt[0] is not None and not (isinstance(pt[0], float) and math.isnan(pt[0]))
+                ]
+                try:
+                    sorted_vals = sorted(regular_vals)
+                except TypeError:
+                    sorted_vals = regular_vals
+            if has_none and has_null:
+                return True
+            if has_nan_val and has_nan is not False:
+                return True
+            if not sorted_vals:
+                return False
+            if lo is None and hi is None:
+                return not (has_null or has_nan)
+            try:
+                if lo is None:
+                    return bool(sorted_vals[0] <= hi)
+                idx = bisect_left(sorted_vals, lo)
+                return idx < len(sorted_vals) and (hi is None or bool(sorted_vals[idx] <= hi))
+            except TypeError:
+                pass
         for pt in touched_tuples:
             matched_all = True
             for val, (has_null, has_nan, lo, hi) in zip(pt, decoded):
@@ -477,7 +533,11 @@ class WAPTransactionManager:
                         matched_all = False
                         break
                 else:
-                    if (lo is not None and val < lo) or (hi is not None and val > hi):
+                    if lo is None and hi is None:
+                        if has_null or has_nan:
+                            matched_all = False
+                            break
+                    elif (lo is not None and val < lo) or (hi is not None and val > hi):
                         matched_all = False
                         break
             if matched_all:
@@ -549,13 +609,28 @@ class WAPTransactionManager:
         target_branch = branch or "main"
         snap = tx.table_metadata.snapshot_by_name(target_branch)
 
+        single_col_index: t.Optional[t.Tuple[bool, bool, t.List[t.Any]]] = None
+        if num_part_fields == 1 and touched_tuples:
+            sc_has_none = any(pt[0] is None for pt in touched_tuples)
+            sc_has_nan = any(isinstance(pt[0], float) and math.isnan(pt[0]) for pt in touched_tuples)
+            sc_regular = [
+                pt[0]
+                for pt in touched_tuples
+                if pt[0] is not None and not (isinstance(pt[0], float) and math.isnan(pt[0]))
+            ]
+            try:
+                sc_sorted = sorted(sc_regular)
+            except TypeError:
+                sc_sorted = sc_regular
+            single_col_index = (sc_has_none, sc_has_nan, sc_sorted)
+
         existing_to_delete = []
         if snap is not None:
             for manifest in snap.manifests(iceberg_tbl.io):
                 if manifest.content != ManifestContent.DATA:
                     continue
                 if not WAPTransactionManager._manifest_may_match_partitions(
-                    manifest, part_type, touched_tuples, latest_spec_id
+                    manifest, part_type, touched_tuples, latest_spec_id, _single_col_index=single_col_index
                 ):
                     continue
                 for entry in manifest.fetch_manifest_entry(iceberg_tbl.io, discard_deleted=True):

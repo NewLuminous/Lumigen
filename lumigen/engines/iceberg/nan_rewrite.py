@@ -510,6 +510,8 @@ def _extract_col_parts(
         if prefix is not None and isinstance(rhs, (exp.Identifier, exp.Var, exp.Literal)):
             return [*prefix, rhs.name]
         return None
+    if isinstance(node, exp.Identifier) and not isinstance(node.parent, (exp.DataType, exp.Table)):
+        return [node.name]
     if isinstance(node, exp.Column) and not isinstance(node.this, exp.Star):
         parts = [
             p.name if isinstance(p, exp.Expression) else str(p)
@@ -588,6 +590,70 @@ def _pos_to_col_sets(
     return out_f, out_nn, out_a
 
 
+def _iter_struct_field_exprs(node: exp.Expression) -> t.Optional[t.List[t.Tuple[str, exp.Expression]]]:
+    """Extracts `(field_name_lower, value_expr)` pairs from Struct / NAMED_STRUCT / STRUCT_PACK nodes."""
+    is_struct_lit = isinstance(node, exp.Struct) or (
+        isinstance(node, exp.Anonymous) and (node.name or "").upper() in ("NAMED_STRUCT", "STRUCT_PACK", "STRUCT")
+    )
+    if not is_struct_lit:
+        return None
+    fields: t.List[t.Tuple[str, exp.Expression]] = []
+    idx = 0
+    exprs = list(node.expressions or ())
+    kw_types = tuple(c for c in (exp.PropertyEQ, exp.EQ, getattr(exp, "Kwarg", None)) if c is not None)
+    while idx < len(exprs):
+        item = exprs[idx]
+        if isinstance(item, kw_types):
+            k_node = item.this
+            k_name = (
+                k_node.name.lower()
+                if isinstance(k_node, (exp.Identifier, exp.Column))
+                else (str(k_node.this).lower() if isinstance(k_node, exp.Literal) and k_node.is_string else None)
+            )
+            if k_name is not None and item.expression is not None:
+                fields.append((k_name, item.expression))
+            idx += 1
+        elif isinstance(item, exp.Alias) and item.alias:
+            fields.append((item.alias.lower(), item.this))
+            idx += 1
+        elif isinstance(item, exp.Literal) and item.is_string and idx + 1 < len(exprs):
+            fields.append((str(item.this).lower(), exprs[idx + 1]))
+            idx += 2
+        else:
+            idx += 1
+    return fields
+
+
+def _merge_subpath_maps(
+    acc_f: t.Set[str],
+    acc_nn: t.Set[str],
+    acc_a: t.Set[str],
+    new_f: t.Set[str],
+    new_nn: t.Set[str],
+    new_a: t.Set[str],
+    initialized: bool,
+) -> t.Tuple[t.Set[str], t.Set[str], t.Set[str]]:
+    if not initialized:
+        return set(new_f), set(new_nn), set(new_a)
+    merged_nn = acc_nn | new_nn
+    merged_f = (acc_f | new_f) - merged_nn
+    return merged_f, merged_nn, acc_a | new_a
+
+
+def _next_nan_bind_depth(operands: t.Sequence[t.Tuple[str, exp.Expression]]) -> int:
+    """Returns deterministic lambda param depth strictly deeper than any nested `__nan_*` wrapper."""
+    max_depth = 0
+    for _, op_expr in operands:
+        for lam in op_expr.find_all(exp.Lambda):
+            for param in (lam.expressions or ()):
+                pname = param.name if isinstance(param, exp.Expression) else str(param)
+                if pname.startswith(("__nan_v", "__nan_p")):
+                    suffix = pname[7:]
+                    if suffix.isdigit():
+                        max_depth = max(max_depth, int(suffix))
+    return max_depth + 1
+
+
 def _resolve_struct_expr_field(node: t.Union[exp.Dot, exp.Bracket]) -> t.Optional[exp.Expression]:
     """Resolves field access chains (e.g. `named_struct('a', f).a` or `named_struct('a', f)['a']`) to the value expression."""
     field_names: t.List[str] = []
@@ -609,61 +675,14 @@ def _resolve_struct_expr_field(node: t.Union[exp.Dot, exp.Bracket]) -> t.Optiona
 
     for target_name in field_names:
         curr = IcebergSQLParser.unwrap_parens(curr)
-        matched: t.Optional[exp.Expression] = None
-        if isinstance(curr, exp.Struct):
-            idx = 0
-            exprs = list(curr.expressions or ())
-            while idx < len(exprs):
-                item = exprs[idx]
-                if isinstance(item, (exp.PropertyEQ, exp.EQ)):
-                    k_node = item.this
-                    k_name = (
-                        k_node.name.lower()
-                        if isinstance(k_node, (exp.Identifier, exp.Column))
-                        else (str(k_node.this).lower() if isinstance(k_node, exp.Literal) and k_node.is_string else None)
-                    )
-                    if k_name == target_name:
-                        matched = item.expression
-                        break
-                    idx += 1
-                elif isinstance(item, exp.Alias):
-                    if item.alias.lower() == target_name:
-                        matched = item.this
-                        break
-                    idx += 1
-                elif isinstance(item, exp.Literal) and item.is_string and idx + 1 < len(exprs):
-                    if str(item.this).lower() == target_name:
-                        matched = exprs[idx + 1]
-                        break
-                    idx += 2
-                else:
-                    idx += 1
-        elif isinstance(curr, exp.Anonymous) and (curr.name or "").upper() in ("NAMED_STRUCT", "STRUCT_PACK", "STRUCT"):
-            idx = 0
-            exprs = list(curr.expressions or ())
-            while idx < len(exprs):
-                item = exprs[idx]
-                if isinstance(item, (exp.PropertyEQ, exp.EQ)):
-                    k_node = item.this
-                    k_name = (
-                        k_node.name.lower()
-                        if isinstance(k_node, (exp.Identifier, exp.Column))
-                        else (str(k_node.this).lower() if isinstance(k_node, exp.Literal) and k_node.is_string else None)
-                    )
-                    if k_name == target_name:
-                        matched = item.expression
-                        break
-                    idx += 1
-                elif isinstance(item, exp.Literal) and item.is_string and idx + 1 < len(exprs):
-                    if str(item.this).lower() == target_name:
-                        matched = exprs[idx + 1]
-                        break
-                    idx += 2
-                else:
-                    idx += 1
-        else:
+        field_pairs = _iter_struct_field_exprs(curr)
+        if field_pairs is None:
             return None
-
+        matched: t.Optional[exp.Expression] = None
+        for k_name, val_expr in field_pairs:
+            if k_name == target_name:
+                matched = val_expr
+                break
         if matched is None:
             return None
         curr = matched
@@ -715,10 +734,10 @@ class _FloatNaNRewriter:
         self.subq_all_by_scope: t.Dict[t.Any, t.Dict[str, t.Set[str]]] = {}
         self.resolved_nodes: t.Set[int] = set()
         self._expr_kind_cache: t.Dict[t.Tuple[int, t.Optional[int]], str] = {}
+        self._cte_map_cache: t.Dict[int, t.Dict[str, exp.CTE]] = {}
         self._resolving_unnests: t.Set[int] = set()
         self._resolving_laterals: t.Set[int] = set()
         self._guarded_cmp_ids: t.Set[int] = set()
-        self._bind_counter = 0
 
     def rewrite(self) -> None:
         has_ord = False
@@ -859,7 +878,11 @@ class _FloatNaNRewriter:
                         None,
                     ))
                 elif not src.db and not src.catalog and src.name:
-                    cte_node = visible_cte_map(src).get(src.name.lower())
+                    cmap = self._cte_map_cache.get(id(sel))
+                    if cmap is None:
+                        cmap = visible_cte_map(src)
+                        self._cte_map_cache[id(sel)] = cmap
+                    cte_node = cmap.get(src.name.lower())
                     if cte_node is not None:
                         matched.append((
                             src,
@@ -869,7 +892,109 @@ class _FloatNaNRewriter:
                             self.cte_all_cols.get(id(cte_node), set()),
                             self.cte_pos_cols.get(id(cte_node)),
                         ))
-        return matched
+        # Apply UNPIVOT transformations attached to sources or to a single-source SELECT.
+        transformed: t.List[
+            t.Tuple[
+                t.Optional[exp.Table],
+                t.Optional[str],
+                t.Set[str],
+                t.Set[str],
+                t.Set[str],
+                t.Optional[t.List[OrderedColInfo]],
+            ]
+        ] = []
+        sel_pivots = (sel.args.get("pivots") or ()) if len(matched) == 1 else ()
+        for tbl_node, rel_alias, fset, nnset, aset, pos in matched:
+            pivots = list(tbl_node.args.get("pivots") or ()) if tbl_node is not None else []
+            if not pivots and sel_pivots:
+                pivots = list(sel_pivots)
+            unpivots = [p for p in pivots if isinstance(p, exp.Pivot) and p.args.get("unpivot")]
+            if not unpivots:
+                transformed.append((tbl_node, rel_alias, fset, nnset, aset, pos))
+                continue
+            cur_f, cur_nn, cur_a = set(fset), set(nnset), set(aset)
+            cur_pos = list(pos) if pos is not None else None
+            cur_alias = rel_alias
+            for piv in unpivots:
+                piv_alias = piv.args.get("alias")
+                if isinstance(piv_alias, exp.TableAlias) and piv_alias.name:
+                    cur_alias = piv_alias.name.lower()
+                val_names = [
+                    (e.alias or e.name).lower()
+                    for e in (piv.expressions or ())
+                    if (isinstance(e, exp.Alias) and e.alias) or getattr(e, "name", None)
+                ]
+                in_nodes = [f for f in (piv.args.get("fields") or ()) if isinstance(f, exp.In)]
+                consumed_cols: t.Set[str] = set()
+                for_names: t.List[str] = []
+                val_kinds: t.List[str] = ["null"] * len(val_names)
+                val_sub_f: t.List[t.Set[str]] = [set() for _ in val_names]
+                val_sub_nn: t.List[t.Set[str]] = [set() for _ in val_names]
+                val_sub_a: t.List[t.Set[str]] = [set() for _ in val_names]
+                val_inits: t.List[bool] = [False] * len(val_names)
+
+                def _col_meta(cname_l: str) -> t.Tuple[str, t.Set[str], t.Set[str], t.Set[str]]:
+                    ckind = (
+                        "float" if cname_l in cur_f else ("other" if cname_l in cur_nn else ("numeric" if cname_l in cur_a else "other"))
+                    )
+                    pfx = f"{cname_l}."
+                    return (
+                        ckind,
+                        {p[len(pfx):] for p in cur_f if p.startswith(pfx)},
+                        {p[len(pfx):] for p in cur_nn if p.startswith(pfx)},
+                        {p[len(pfx):] for p in cur_a if p.startswith(pfx)},
+                    )
+
+                for in_node in in_nodes:
+                    if getattr(in_node.this, "name", None):
+                        for_names.append(in_node.this.name.lower())
+                    for opt in (in_node.expressions or ()):
+                        opt_u = IcebergSQLParser.unwrap_parens(opt)
+                        items = list(opt_u.expressions) if isinstance(opt_u, exp.Tuple) else [opt_u]
+                        for idx, item in enumerate(items):
+                            if idx >= len(val_names):
+                                break
+                            parts = _extract_col_parts(item)
+                            if parts:
+                                cname_l = parts[-1].lower()
+                                consumed_cols.add(cname_l)
+                                ek, sf, snn, sa = _col_meta(cname_l)
+                                val_kinds[idx] = _merge_kinds(val_kinds[idx], ek)
+                                val_sub_f[idx], val_sub_nn[idx], val_sub_a[idx] = _merge_subpath_maps(
+                                    val_sub_f[idx], val_sub_nn[idx], val_sub_a[idx],
+                                    sf, snn, sa, val_inits[idx],
+                                )
+                                val_inits[idx] = True
+
+                for cname_l in consumed_cols:
+                    pfx = f"{cname_l}."
+                    cur_f = {p for p in cur_f if p != cname_l and not p.startswith(pfx)}
+                    cur_nn = {p for p in cur_nn if p != cname_l and not p.startswith(pfx)}
+                    cur_a = {p for p in cur_a if p != cname_l and not p.startswith(pfx)}
+                if cur_pos is not None:
+                    cur_pos = [entry for entry in cur_pos if entry[0] not in consumed_cols]
+                for fn in for_names:
+                    cur_nn.add(fn)
+                    cur_a.add(fn)
+                    if cur_pos is not None:
+                        cur_pos.append((fn, "other", set(), set(), set()))
+                for idx, vn in enumerate(val_names):
+                    vk = val_kinds[idx] if val_inits[idx] else "other"
+                    cur_a.add(vn)
+                    if vk == "float":
+                        cur_f.add(vn)
+                    elif vk == "other":
+                        cur_nn.add(vn)
+                    for sp in val_sub_f[idx]:
+                        cur_f.add(f"{vn}.{sp}")
+                    for sp in val_sub_nn[idx]:
+                        cur_nn.add(f"{vn}.{sp}")
+                    for sp in val_sub_a[idx]:
+                        cur_a.add(f"{vn}.{sp}")
+                    if cur_pos is not None:
+                        cur_pos.append((vn, vk, val_sub_f[idx], val_sub_nn[idx], val_sub_a[idx]))
+            transformed.append((tbl_node, cur_alias, cur_f, cur_nn, cur_a, cur_pos))
+        return transformed
 
     def _is_having_select_alias_ref(self, node: exp.Expression, sel: exp.Select, name_lower: str) -> bool:
         if name_lower not in self.select_alias_all.get(id(sel), ()):
@@ -896,12 +1021,74 @@ class _FloatNaNRewriter:
             return "other"
         return self._col_kind_for_parts([p.lower() for p in parts], node, start_scope)
 
+    def _resolve_lambda_param(
+        self,
+        name_lower: str,
+        ref_node: t.Optional[exp.Expression],
+        start_scope: t.Optional[exp.Expression],
+    ) -> t.Optional[t.Tuple[str, t.Set[str], t.Set[str], t.Set[str]]]:
+        if name_lower.startswith(("__nan_v", "__nan_p")):
+            return None
+        curr = ref_node.parent if ref_node is not None else None
+        while curr is not None:
+            if isinstance(curr, exp.Lambda):
+                param_names = [
+                    p.name.lower()
+                    for p in (curr.expressions or ())
+                    if isinstance(p, exp.Expression) and getattr(p, "name", None)
+                ]
+                if name_lower in param_names:
+                    parent = curr.parent
+                    arr_arg: t.Optional[exp.Expression] = None
+                    hof_types = tuple(
+                        c for c in (
+                            getattr(exp, "ArrayFilter", None),
+                            getattr(exp, "Transform", None),
+                            getattr(exp, "Reduce", None),
+                            exp.Filter,
+                        )
+                        if c is not None
+                    )
+                    is_reduce = False
+                    if hof_types and isinstance(parent, hof_types):
+                        arr_arg = parent.this
+                        is_reduce = getattr(exp, "Reduce", None) is not None and isinstance(parent, exp.Reduce)
+                    elif isinstance(parent, exp.Anonymous):
+                        fname = (parent.name or "").upper()
+                        if fname in (
+                            "FILTER", "TRANSFORM", "LIST_FILTER", "LIST_TRANSFORM",
+                            "ARRAY_FILTER", "ARRAY_TRANSFORM", "LIST_REDUCE", "REDUCE",
+                        ) and parent.expressions:
+                            arr_arg = parent.expressions[0]
+                            is_reduce = fname in ("LIST_REDUCE", "REDUCE")
+                    if arr_arg is not None and not (is_reduce and param_names.index(name_lower) == 0 and len(param_names) > 1):
+                        outer_scope = parent.find_ancestor(*_SCOPE_TYPES) if parent is not None else start_scope
+                        return self._unnest_elem_info(arr_arg, outer_scope)
+                    return None
+            curr = curr.parent
+        return None
+
     def _col_kind_for_parts(
         self,
         parts_lower: t.List[str],
         node: t.Optional[exp.Expression],
         start_scope: t.Optional[exp.Expression],
     ) -> str:
+        if not parts_lower:
+            return "other"
+        lam_info = self._resolve_lambda_param(parts_lower[0], node, start_scope)
+        if lam_info is not None:
+            ekind, sf, snn, sa = lam_info
+            if len(parts_lower) == 1:
+                return ekind
+            sub_path = ".".join(parts_lower[1:])
+            if sub_path in sf:
+                return "float"
+            if sub_path in snn:
+                return "other"
+            if sub_path in sa:
+                return "numeric"
+            return "other"
         if (
             len(parts_lower) == 1
             and node is not None
@@ -1060,6 +1247,146 @@ class _FloatNaNRewriter:
         if isinstance(unwrapped, exp.Unnest) and unwrapped.expressions:
             _, sub_f, sub_nn, sub_a = self._unnest_elem_info(unwrapped.expressions[0], start_scope)
             return sub_f, sub_nn, sub_a
+        field_pairs = _iter_struct_field_exprs(unwrapped)
+        if field_pairs is not None:
+            out_f: t.Set[str] = set()
+            out_nn: t.Set[str] = set()
+            out_a: t.Set[str] = set()
+            for fname, val_expr in field_pairs:
+                fk = self._expr_type_kind(val_expr, start_scope)
+                out_a.add(fname)
+                if fk == "float":
+                    out_f.add(fname)
+                elif fk == "other":
+                    out_nn.add(fname)
+                sf, snn, sa = self._expr_struct_subpaths(val_expr, start_scope)
+                for sp in sf:
+                    out_f.add(f"{fname}.{sp}")
+                for sp in snn:
+                    out_nn.add(f"{fname}.{sp}")
+                for sp in sa:
+                    out_a.add(f"{fname}.{sp}")
+            return out_f, out_nn, out_a
+
+        elem_exprs: t.Optional[t.List[exp.Expression]] = None
+        if isinstance(unwrapped, (exp.Array, exp.List)):
+            elem_exprs = list(unwrapped.expressions or ())
+        elif isinstance(unwrapped, exp.ArrayAgg):
+            inner = unwrapped.this
+            while isinstance(inner, _MODIFIER_WRAPPERS):
+                if inner.this is not None:
+                    inner = inner.this
+                elif inner.expressions:
+                    elem_exprs = list(inner.expressions)
+                    break
+                else:
+                    elem_exprs = []
+                    break
+            if elem_exprs is None and inner is not None:
+                elem_exprs = [inner]
+        elif isinstance(unwrapped, exp.Anonymous):
+            fname = (unwrapped.name or "").upper()
+            if fname in _LIST_CTOR_ANON_NAMES:
+                elem_exprs = []
+                for arg in (unwrapped.expressions or ()):
+                    inner = arg
+                    while isinstance(inner, _MODIFIER_WRAPPERS) and inner.this is not None:
+                        inner = inner.this
+                    if isinstance(inner, _MODIFIER_WRAPPERS) and not inner.this and inner.expressions:
+                        elem_exprs.extend(inner.expressions)
+                    else:
+                        elem_exprs.append(inner)
+            elif fname in ("LIST_CONCAT", "ARRAY_CONCAT"):
+                acc_f, acc_nn, acc_a, inited = set(), set(), set(), False
+                for arg in (unwrapped.expressions or ()):
+                    sf, snn, sa = self._expr_struct_subpaths(arg, start_scope)
+                    acc_f, acc_nn, acc_a = _merge_subpath_maps(acc_f, acc_nn, acc_a, sf, snn, sa, inited)
+                    inited = True
+                return acc_f, acc_nn, acc_a
+            elif fname in _ARRAY_PASSTHROUGH_ANON_NAMES and unwrapped.expressions:
+                return self._expr_struct_subpaths(unwrapped.expressions[0], start_scope)
+
+        if elem_exprs is not None:
+            ek = _merge_all(self._expr_type_kind(e, start_scope) for e in elem_exprs) if elem_exprs else "other"
+            out_f, out_nn, out_a = set(), set(), {"[]"}
+            if ek == "float":
+                out_f.add("[]")
+            elif ek == "other":
+                out_nn.add("[]")
+            ef, enn, ea, inited = set(), set(), set(), False
+            for elem in elem_exprs:
+                sf, snn, sa = self._expr_struct_subpaths(elem, start_scope)
+                ef, enn, ea = _merge_subpath_maps(ef, enn, ea, sf, snn, sa, inited)
+                inited = True
+            for sp in ef:
+                out_f.add(f"[].{sp}")
+            for sp in enn:
+                out_nn.add(f"[].{sp}")
+            for sp in ea:
+                out_a.add(f"[].{sp}")
+            return out_f, out_nn, out_a
+
+        if isinstance(unwrapped, (exp.VarMap, exp.Map)):
+            keys = unwrapped.args.get("keys")
+            vals = unwrapped.args.get("values")
+            key_exprs = keys.expressions if isinstance(keys, exp.Array) else (keys if isinstance(keys, list) else [])
+            val_exprs = vals.expressions if isinstance(vals, exp.Array) else (vals if isinstance(vals, list) else [])
+            kk = _merge_all(self._expr_type_kind(e, start_scope) for e in key_exprs) if key_exprs else "other"
+            vk = _merge_all(self._expr_type_kind(e, start_scope) for e in val_exprs) if val_exprs else "other"
+            out_f, out_nn, out_a = set(), set(), {"[k]", "[]"}
+            if kk == "float":
+                out_f.add("[k]")
+            elif kk == "other":
+                out_nn.add("[k]")
+            if vk == "float":
+                out_f.add("[]")
+            elif vk == "other":
+                out_nn.add("[]")
+            vf, vnn, va, inited = set(), set(), set(), False
+            for ve in val_exprs:
+                sf, snn, sa = self._expr_struct_subpaths(ve, start_scope)
+                vf, vnn, va = _merge_subpath_maps(vf, vnn, va, sf, snn, sa, inited)
+                inited = True
+            for sp in vf:
+                out_f.add(f"[].{sp}")
+            for sp in vnn:
+                out_nn.add(f"[].{sp}")
+            for sp in va:
+                out_a.add(f"[].{sp}")
+            return out_f, out_nn, out_a
+
+        if isinstance(unwrapped, (exp.Coalesce, exp.ArrayConcat)):
+            acc_f, acc_nn, acc_a, inited = set(), set(), set(), False
+            for a in (unwrapped.this, *(unwrapped.expressions or [])):
+                if a is not None:
+                    sf, snn, sa = self._expr_struct_subpaths(a, start_scope)
+                    acc_f, acc_nn, acc_a = _merge_subpath_maps(acc_f, acc_nn, acc_a, sf, snn, sa, inited)
+                    inited = True
+            return acc_f, acc_nn, acc_a
+        if isinstance(unwrapped, exp.If):
+            acc_f, acc_nn, acc_a, inited = set(), set(), set(), False
+            for b in (unwrapped.args.get("true"), unwrapped.args.get("false")):
+                if b is not None:
+                    sf, snn, sa = self._expr_struct_subpaths(b, start_scope)
+                    acc_f, acc_nn, acc_a = _merge_subpath_maps(acc_f, acc_nn, acc_a, sf, snn, sa, inited)
+                    inited = True
+            return acc_f, acc_nn, acc_a
+        if isinstance(unwrapped, exp.Case):
+            acc_f, acc_nn, acc_a, inited = set(), set(), set(), False
+            branches = [if_node.args.get("true") for if_node in (unwrapped.args.get("ifs") or [])]
+            if unwrapped.args.get("default") is not None:
+                branches.append(unwrapped.args.get("default"))
+            for b in branches:
+                if b is not None:
+                    sf, snn, sa = self._expr_struct_subpaths(b, start_scope)
+                    acc_f, acc_nn, acc_a = _merge_subpath_maps(acc_f, acc_nn, acc_a, sf, snn, sa, inited)
+                    inited = True
+            return acc_f, acc_nn, acc_a
+        if isinstance(unwrapped, exp.Nullif) and unwrapped.this is not None:
+            return self._expr_struct_subpaths(unwrapped.this, start_scope)
+        if _ARRAY_PASSTHROUGH_EXPRS and isinstance(unwrapped, _ARRAY_PASSTHROUGH_EXPRS) and unwrapped.this is not None:
+            return self._expr_struct_subpaths(unwrapped.this, start_scope)
+
         parts = _extract_col_parts(unwrapped)
         if not parts:
             return set(), set(), set()
@@ -1071,6 +1398,19 @@ class _FloatNaNRewriter:
         ref_node: exp.Expression,
         start_scope: t.Optional[exp.Expression],
     ) -> t.Tuple[t.Set[str], t.Set[str], t.Set[str]]:
+        if not parts_lower:
+            return set(), set(), set()
+        lam_info = self._resolve_lambda_param(parts_lower[0], ref_node, start_scope)
+        if lam_info is not None:
+            _, sf, snn, sa = lam_info
+            if len(parts_lower) == 1:
+                return sf, snn, sa
+            prefix = ".".join(parts_lower[1:]) + "."
+            return (
+                {p[len(prefix):] for p in sf if p.startswith(prefix)},
+                {p[len(prefix):] for p in snn if p.startswith(prefix)},
+                {p[len(prefix):] for p in sa if p.startswith(prefix)},
+            )
         float_subpaths: t.Set[str] = set()
         nn_subpaths: t.Set[str] = set()
         all_subpaths: t.Set[str] = set()
@@ -1237,7 +1577,10 @@ class _FloatNaNRewriter:
         if parts is not None:
             sub_f, sub_nn, sub_a = self._subpaths_for_parts([*(p.lower() for p in parts), "[]"], arg_expr, scope)
         else:
-            sub_f, sub_nn, sub_a = set(), set(), set()
+            raw_f, raw_nn, raw_a = self._expr_struct_subpaths(arg_expr, scope)
+            sub_f = {p[3:] for p in raw_f if p.startswith("[].")}
+            sub_nn = {p[3:] for p in raw_nn if p.startswith("[].")}
+            sub_a = {p[3:] for p in raw_a if p.startswith("[].")}
         return ekind, sub_f, sub_nn, sub_a
 
     def _expr_type_kind(
@@ -1280,6 +1623,12 @@ class _FloatNaNRewriter:
         if isinstance(unwrapped, exp.Neg) and isinstance(IcebergSQLParser.unwrap_parens(unwrapped.this), exp.Literal):
             lit = IcebergSQLParser.unwrap_parens(unwrapped.this)
             return "other" if lit.is_string else "numeric"
+        if isinstance(unwrapped, exp.Identifier):
+            sc = start_scope if start_scope is not None else unwrapped.find_ancestor(*_SCOPE_TYPES)
+            lam_info = self._resolve_lambda_param(unwrapped.name.lower(), unwrapped, sc)
+            if lam_info is not None:
+                return lam_info[0]
+            return "other"
         if isinstance(unwrapped, (exp.Column, exp.Dot)):
             if isinstance(unwrapped, exp.Dot):
                 resolved_struct_field = _resolve_struct_expr_field(unwrapped)
@@ -1455,24 +1804,34 @@ class _FloatNaNRewriter:
 
     def _resolve_values(self, node: exp.Values) -> None:
         col_kinds: t.List[str] = []
+        col_sub_f: t.List[t.Set[str]] = []
+        col_sub_nn: t.List[t.Set[str]] = []
+        col_sub_a: t.List[t.Set[str]] = []
         val_scope = node.find_ancestor(*_SCOPE_TYPES)
         for row_expr in node.expressions:
             elems = row_expr.expressions if isinstance(row_expr, exp.Tuple) else [row_expr]
             for idx, elem in enumerate(elems):
                 ek = self._expr_type_kind(elem, val_scope)
+                sf, snn, sa = self._expr_struct_subpaths(elem, val_scope)
                 if idx < len(col_kinds):
                     col_kinds[idx] = _merge_kinds(col_kinds[idx], ek)
+                    col_sub_f[idx], col_sub_nn[idx], col_sub_a[idx] = _merge_subpath_maps(
+                        col_sub_f[idx], col_sub_nn[idx], col_sub_a[idx], sf, snn, sa, True
+                    )
                 else:
                     col_kinds.append(ek)
+                    col_sub_f.append(sf)
+                    col_sub_nn.append(snn)
+                    col_sub_a.append(sa)
         alias_node = node.args.get("alias")
         alias_cols = alias_node.columns if isinstance(alias_node, exp.TableAlias) and alias_node.columns else []
         pos_list: t.List[OrderedColInfo] = [
             (
                 alias_cols[i].name.lower() if i < len(alias_cols) and alias_cols[i].name else f"col{i}",
                 k,
-                set(),
-                set(),
-                set(),
+                col_sub_f[i],
+                col_sub_nn[i],
+                col_sub_a[i],
             )
             for i, k in enumerate(col_kinds)
         ]
@@ -2026,10 +2385,10 @@ class _FloatNaNRewriter:
             refs = {name: expr for name, expr in operands}
             return exp.Paren(this=body_builder(refs))
 
-        self._bind_counter += 1
+        depth = _next_nan_bind_depth(non_trivial)
         if len(non_trivial) == 1:
             bind_key, bind_expr = non_trivial[0]
-            param_name = f"__nan_v{self._bind_counter}"
+            param_name = f"__nan_v{depth}"
             param_id = exp.to_identifier(param_name)
             refs = {
                 name: (param_id.copy() if name == bind_key else expr)
@@ -2037,7 +2396,7 @@ class _FloatNaNRewriter:
             }
             array_arg: exp.Expression = bind_expr.copy()
         else:
-            param_name = f"__nan_p{self._bind_counter}"
+            param_name = f"__nan_p{depth}"
             param_id = exp.to_identifier(param_name)
             pack_kwargs = [
                 exp.Kwarg(this=exp.to_identifier(name), expression=expr.copy())

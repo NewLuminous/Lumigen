@@ -8,7 +8,7 @@ import pyarrow as pa
 from sqlglot import parse_one
 from sqlglot.dialects.dialect import Dialects
 
-from pyiceberg.exceptions import NoSuchTableError
+from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
 from pyiceberg.expressions import EqualTo
 from pyiceberg.schema import Schema
 from pyiceberg.table import DataScan
@@ -1924,6 +1924,163 @@ class TestDuckDBQueryEngine(IcebergTestCase):
             self.assertEqual(self.cursor._query.conn.execute(rendered).fetchall(), [(1,), (2,)])
         finally:
             self.cursor._query.clear_registered_tables()
+
+    def test_fast_count_does_not_miscount_invalid_short_time_try_cast(self):
+        self.cursor.execute("CREATE TABLE db.fc_tm (id INT, tm TIME) PARTITIONED BY (tm)")
+        self.cursor.execute("INSERT INTO db.fc_tm VALUES (1, TIME '12:00:00')")
+        self.cursor.execute("INSERT INTO db.fc_tm VALUES (2, TIME '13:00:00')")
+
+        self.cursor.execute("SELECT id FROM db.fc_tm WHERE tm = TRY_CAST('12' AS TIME)")
+        self.assertEqual(self.cursor.fetchall(), [])
+        self.cursor.execute("SELECT COUNT(*) FROM db.fc_tm WHERE tm = TRY_CAST('12' AS TIME)")
+        self.assertEqual(self.cursor.fetchall(), [(0,)])
+
+    def test_nan_rewrite_group_by_and_having_with_non_trivial_float_comparisons(self):
+        self.cursor.execute("CREATE TABLE db.nan_gb (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.nan_gb VALUES (1, 1.0), (2, CAST('NaN' AS DOUBLE)), (3, 10.0)")
+
+        with self.subTest("binary_cmp_group_by"):
+            self.cursor.execute(
+                "SELECT (f + 1.0) < 5.0 AS flag, COUNT(*) FROM db.nan_gb GROUP BY (f + 1.0) < 5.0 ORDER BY flag"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(False, 2), (True, 1)])
+
+        with self.subTest("between_group_by"):
+            self.cursor.execute(
+                "SELECT (f + 1.0) BETWEEN 1.0 AND 5.0 AS flag, COUNT(*) "
+                "FROM db.nan_gb GROUP BY (f + 1.0) BETWEEN 1.0 AND 5.0 ORDER BY flag"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(False, 2), (True, 1)])
+
+        with self.subTest("group_by_and_having"):
+            self.cursor.execute(
+                "SELECT (f + 1.0) > 5.0 AS flag, COUNT(*) "
+                "FROM db.nan_gb GROUP BY (f + 1.0) > 5.0 HAVING (f + 1.0) > 5.0"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(True, 1)])
+
+    def test_nan_rewrite_tracks_float_elements_in_constructed_containers_across_ctes_and_values(self):
+        self.cursor.execute("CREATE TABLE db.nan_ctr (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.nan_ctr VALUES (1, 1.0), (2, CAST('NaN' AS DOUBLE)), (3, 20.0)")
+
+        cases = (
+            (
+                "cte_struct",
+                "WITH c AS (SELECT id, named_struct('a', f) AS s FROM db.nan_ctr) "
+                "SELECT id FROM c WHERE s.a > 10.0 ORDER BY id",
+                [(3,)],
+            ),
+            (
+                "cte_array",
+                "WITH c AS (SELECT id, ARRAY(f) AS arr FROM db.nan_ctr) "
+                "SELECT id FROM c WHERE arr[0] > 10.0 ORDER BY id",
+                [(3,)],
+            ),
+            (
+                "cte_array_agg",
+                "WITH c AS (SELECT id, ARRAY_AGG(f) AS arr FROM db.nan_ctr GROUP BY id) "
+                "SELECT id FROM c WHERE arr[0] > 10.0 ORDER BY id",
+                [(3,)],
+            ),
+            (
+                "cte_map",
+                "WITH c AS (SELECT id, MAP('k', f) AS m FROM db.nan_ctr) "
+                "SELECT id FROM c WHERE m['k'] > 10.0 ORDER BY id",
+                [(3,)],
+            ),
+            (
+                "subq_unnest",
+                "SELECT id FROM (SELECT id, ARRAY(f) AS arr FROM db.nan_ctr) sub "
+                "CROSS JOIN UNNEST(sub.arr) AS u(v) WHERE u.v > 10.0 ORDER BY id",
+                [(3,)],
+            ),
+            (
+                "values_struct",
+                "SELECT id FROM (VALUES (1, named_struct('a', CAST('NaN' AS DOUBLE))), "
+                "(2, named_struct('a', 20.0))) AS t(id, s) WHERE s.a > 10.0 ORDER BY id",
+                [(2,)],
+            ),
+            (
+                "values_array",
+                "SELECT id FROM (VALUES (1, ARRAY(CAST('NaN' AS DOUBLE))), "
+                "(2, ARRAY(20.0))) AS t(id, arr) WHERE arr[0] > 10.0 ORDER BY id",
+                [(2,)],
+            ),
+        )
+        for name, sql, expected in cases:
+            with self.subTest(name):
+                self.cursor.execute(sql)
+                self.assertEqual(self.cursor.fetchall(), expected)
+
+    def test_nan_rewrite_guards_array_lambda_parameters_and_unpivot_value_columns(self):
+        self.cursor.execute("CREATE TABLE db.nan_lmb (id INT, f DOUBLE, f2 DOUBLE, arr ARRAY<DOUBLE>)")
+        self.cursor.execute(
+            "INSERT INTO db.nan_lmb VALUES "
+            "(1, 1.0, 2.0, ARRAY(1.0, CAST('NaN' AS DOUBLE), 20.0)), "
+            "(2, CAST('NaN' AS DOUBLE), 20.0, ARRAY(CAST('NaN' AS DOUBLE)))"
+        )
+
+        with self.subTest("filter_lambda"):
+            self.cursor.execute("SELECT id, FILTER(arr, x -> x > 10.0) FROM db.nan_lmb ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, [20.0]), (2, [])])
+
+        with self.subTest("transform_lambda"):
+            self.cursor.execute("SELECT id, TRANSFORM(arr, x -> x > 10.0) FROM db.nan_lmb ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1, [False, False, True]), (2, [False])])
+
+        with self.subTest("unpivot"):
+            self.cursor.execute(
+                "SELECT id, col, val FROM db.nan_lmb UNPIVOT (val FOR col IN (f, f2)) "
+                "WHERE val > 10.0 ORDER BY id, col"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(2, "f2", 20.0)])
+
+    def test_try_load_view_handles_no_such_namespace_error(self):
+        orig_load_view = self.catalog.load_view
+
+        def raising_load_view(ident):
+            ns = self.catalog.namespace_from(ident)
+            if not self.catalog.namespace_exists(ns):
+                raise NoSuchNamespaceError(f"Namespace does not exist: {ns}")
+            return orig_load_view(ident)
+
+        with patch.object(self.catalog, "load_view", side_effect=raising_load_view):
+            self.assertIsNone(self.cursor._query.try_load_view("missing_ns.v"))
+            self.cursor.execute("DROP VIEW IF EXISTS missing_ns.v")
+
+    def test_struct_three_part_ref_preserves_column_pruning_on_joined_table(self):
+        self.cursor.execute("CREATE TABLE db.st_left (id INT, meta STRUCT<k INT>, pad STRING)")
+        self.cursor.execute("INSERT INTO db.st_left VALUES (1, STRUCT_PACK(k := 42), 'x')")
+        self.cursor.execute("CREATE TABLE db.st_right (id INT, keep_col STRING, unused STRING)")
+        self.cursor.execute("INSERT INTO db.st_right VALUES (1, 'ok', 'big_unused')")
+
+        seen_by_table = {}
+        tbl_left = self.catalog.load_table("db.st_left")
+        orig_scan = type(tbl_left).scan
+
+        def _spy_scan(tbl_self, *args, **kwargs):
+            seen_by_table[".".join(tbl_self.name()[-2:])] = tuple(kwargs.get("selected_fields") or ())
+            return orig_scan(tbl_self, *args, **kwargs)
+
+        with patch.object(type(tbl_left), "scan", _spy_scan):
+            self.cursor.execute(
+                "SELECT st_left.meta.k, st_right.keep_col "
+                "FROM db.st_left JOIN db.st_right ON st_left.id = st_right.id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(42, "ok")])
+
+        self.assertEqual(set(seen_by_table.get("db.st_left", ())), {"id", "meta"})
+        self.assertEqual(set(seen_by_table.get("db.st_right", ())), {"id", "keep_col"})
+
+    def test_nan_rewrite_nested_single_eval_lambdas_do_not_shadow(self):
+        self.cursor.execute("CREATE TABLE db.nan_nest (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.nan_nest VALUES (1, 1.0), (2, CAST('NaN' AS DOUBLE)), (3, 10.0)")
+        self.cursor.execute(
+            "SELECT id FROM db.nan_nest "
+            "WHERE (CASE WHEN (f + 1.0) > 5.0 THEN f + 2.0 ELSE f + 0.0 END) > 5.0 "
+            "ORDER BY id"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(3,)])
 
 
 if __name__ == "__main__":

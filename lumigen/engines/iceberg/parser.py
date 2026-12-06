@@ -466,11 +466,19 @@ class IcebergSQLParser:
         if isinstance(expr, exp.Null):
             return None
         if isinstance(expr, (exp.Cast, exp.TryCast)):
+            is_try_cast = isinstance(expr, exp.TryCast)
             inner_val = IcebergSQLParser.extract_literal_value(expr.this) if expr.this is not None else None
             if inner_val is None:
                 return None
             if isinstance(expr.to, exp.DataType) and expr.to.this is not None:
                 tname = expr.to.this.name.upper()
+                handled = tname in (
+                    "INT", "INTEGER", "BIGINT", "LONG", "SMALLINT", "SHORT", "TINYINT", "BYTE",
+                    "FLOAT", "DOUBLE", "REAL",
+                    "DECIMAL", "NUMERIC",
+                    "BOOLEAN", "BOOL",
+                    "VARCHAR", "STRING", "CHAR", "TEXT",
+                )
                 try:
                     if tname in ("INT", "INTEGER", "BIGINT", "LONG", "SMALLINT", "SHORT", "TINYINT", "BYTE"):
                         if isinstance(inner_val, (int, float, Decimal)) and not isinstance(inner_val, bool):
@@ -506,7 +514,11 @@ class IcebergSQLParser:
                             return "true" if inner_val else "false"
                         return str(inner_val)
                 except (ValueError, InvalidOperation):
+                    if is_try_cast:
+                        return None
                     pass
+                if is_try_cast and handled:
+                    return None
             return inner_val
         if isinstance(expr, (exp.Date, exp.DateStrToDate, exp.TsOrDsToDate, exp.Timestamp, exp.TsOrDsToTimestamp, exp.Time)):
             if expr.this is not None:

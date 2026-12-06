@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pandas as pd
 import pyarrow as pa
+from pyiceberg.conversions import to_bytes
 from pyiceberg.exceptions import NoSuchTableError
 from pyiceberg.expressions import AlwaysFalse, EqualTo
 from pyiceberg.manifest import DataFileContent, ManifestContent, ManifestFile
@@ -901,6 +902,124 @@ class TestWAPTransactionManager(IcebergTestCase):
                 if cur._txn.is_active:
                     cur.rollback()
                 cur.close()
+
+    def test_ryow_reads_uncommitted_append_and_overwrite_staged_in_data_buffer(self):
+        with self.subTest("append_data_buffer_ryow"):
+            self.cursor.execute("CREATE TABLE db.ryow_buf_app (id INT, val STRING)")
+            self.cursor.execute("INSERT INTO db.ryow_buf_app VALUES (1, 'v1')")
+            buf = SpillableArrowBuffer(threshold_bytes=1024 * 1024)
+            try:
+                buf.append(_pa_rows([2, 3]))
+                buf.finalize()
+                self.cursor.begin()
+                tbl = self.cursor._query.load_table("db.ryow_buf_app")
+                self.cursor._txn.ensure_table("db.ryow_buf_app", tbl)
+                self.cursor._txn.stage(
+                    "db.ryow_buf_app",
+                    StagedOperation(action=DMLOperation.APPEND, table="db.ryow_buf_app", data_buffer=buf),
+                )
+                self.cursor.execute("SELECT id FROM db.ryow_buf_app ORDER BY id")
+                self.assertEqual(self.cursor.fetchall(), [(1,), (2,), (3,)])
+                self.cursor.execute("SELECT COUNT(*) FROM db.ryow_buf_app")
+                self.assertEqual(self.cursor.fetchall(), [(3,)])
+            finally:
+                if self.cursor._txn.is_active:
+                    self.cursor.rollback()
+                buf.close()
+
+        with self.subTest("overwrite_data_buffer_ryow"):
+            self.cursor.execute("CREATE TABLE db.ryow_buf_ow (id INT, val STRING)")
+            self.cursor.execute("INSERT INTO db.ryow_buf_ow VALUES (99, 'old')")
+            buf = SpillableArrowBuffer(threshold_bytes=1024 * 1024)
+            try:
+                buf.append(_pa_rows([1, 2]))
+                buf.finalize()
+                self.cursor.begin()
+                tbl = self.cursor._query.load_table("db.ryow_buf_ow")
+                self.cursor._txn.ensure_table("db.ryow_buf_ow", tbl)
+                self.cursor._txn.stage(
+                    "db.ryow_buf_ow",
+                    StagedOperation(action=DMLOperation.OVERWRITE, table="db.ryow_buf_ow", data_buffer=buf),
+                )
+                self.cursor.execute("SELECT id FROM db.ryow_buf_ow ORDER BY id")
+                self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+            finally:
+                if self.cursor._txn.is_active:
+                    self.cursor.rollback()
+                buf.close()
+
+    def test_restore_table_state_preserves_displaced_data_buffer_from_savepoint(self):
+        self.cursor.execute("CREATE TABLE db.sp_disp (id INT, p STRING) PARTITIONED BY (p)")
+        tbl = self.catalog.load_table("db.sp_disp")
+
+        txn = WAPTransactionManager(
+            load_table=lambda name, refresh=False: self.catalog.load_table(name),
+            flush_threshold_bytes=1024 * 1024,
+        )
+        txn.begin()
+        txn.ensure_table("db.sp_disp", tbl)
+
+        buf = SpillableArrowBuffer(threshold_bytes=1)
+        tmp_dir = None
+        try:
+            buf.append(pa.table({"id": pa.array([1], type=pa.int32()), "p": pa.array(["a"], type=pa.string())}))
+            buf.finalize()
+            if buf._tmp_dir is not None:
+                tmp_dir = buf._tmp_dir.name
+            txn.stage(
+                "db.sp_disp",
+                StagedOperation(action=DMLOperation.DYNAMIC_OVERWRITE, table="db.sp_disp", data_buffer=buf),
+            )
+            sp = txn.snapshot_table_state("db.sp_disp")
+            txn.stage(
+                "db.sp_disp",
+                StagedOperation(action=DMLOperation.TRUNCATE, table="db.sp_disp", overwrite_filter=ALWAYS_TRUE),
+            )
+            txn.restore_table_state("db.sp_disp", sp)
+            restored_state = txn.get_state("db.sp_disp")
+            self.assertEqual(restored_state.ops_queue[0].data_buffer.to_table().num_rows, 1)
+        finally:
+            buf.close()
+            if tmp_dir:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_manifest_may_match_partitions_prunes_all_null_and_uses_sorted_single_col_bounds(self):
+        part_type = StructType(NestedField(1000, "p_id", IntegerType(), required=False))
+        all_null_manifest = SimpleNamespace(
+            partition_spec_id=0,
+            partitions=[
+                SimpleNamespace(
+                    contains_null=True,
+                    contains_nan=False,
+                    lower_bound=None,
+                    upper_bound=None,
+                )
+            ],
+        )
+        self.assertFalse(
+            WAPTransactionManager._manifest_may_match_partitions(all_null_manifest, part_type, [(5,)], 0)
+        )
+        self.assertTrue(
+            WAPTransactionManager._manifest_may_match_partitions(all_null_manifest, part_type, [(None,)], 0)
+        )
+
+        ranged_manifest = SimpleNamespace(
+            partition_spec_id=0,
+            partitions=[
+                SimpleNamespace(
+                    contains_null=False,
+                    contains_nan=False,
+                    lower_bound=to_bytes(IntegerType(), 10),
+                    upper_bound=to_bytes(IntegerType(), 20),
+                )
+            ],
+        )
+        self.assertFalse(
+            WAPTransactionManager._manifest_may_match_partitions(ranged_manifest, part_type, [(1,), (9,), (21,)], 0)
+        )
+        self.assertTrue(
+            WAPTransactionManager._manifest_may_match_partitions(ranged_manifest, part_type, [(1,), (15,), (99,)], 0)
+        )
 
 
 if __name__ == "__main__":

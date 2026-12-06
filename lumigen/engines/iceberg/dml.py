@@ -5,6 +5,7 @@ import math
 import typing as t
 import uuid
 import duckdb
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 from sqlglot import exp
@@ -13,9 +14,12 @@ from pyiceberg.expressions.visitors import bind as bind_iceberg_expr
 from pyiceberg.table import ALWAYS_TRUE
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.types import (
+    DecimalType,
     DoubleType,
     FloatType,
+    IntegerType,
     ListType,
+    LongType,
     MapType,
     StructType,
     TimestamptzType,
@@ -97,7 +101,40 @@ class _CompactRidBitset:
                 self._bits.extend(b"\x00" * (needed_bytes - len(self._bits)))
             self._size = new_size
 
-    def check_and_mark(self, rids: t.Iterable[int]) -> bool:
+    def _check_and_mark_arrow_chunk(self, chunk: pa.Array) -> bool:
+        if len(chunk) == 0:
+            return True
+        np_rids = chunk.to_numpy(zero_copy_only=False)
+        if np.unique(np_rids).size != np_rids.size:
+            return False
+        max_rid = int(np_rids.max())
+        if max_rid >= self._size:
+            self._ensure_capacity(max_rid)
+        buf = np.frombuffer(self._bits, dtype=np.uint8)
+        byte_idx = np_rids >> 3
+        masks = (np.uint8(1) << (np_rids & 7)).astype(np.uint8)
+        conflict = bool(np.any(buf[byte_idx] & masks))
+        if not conflict:
+            np.bitwise_or.at(buf, byte_idx, masks)
+        del buf
+        return not conflict
+
+    def _mark_all_arrow_chunk(self, chunk: pa.Array) -> None:
+        if len(chunk) == 0:
+            return
+        np_rids = chunk.to_numpy(zero_copy_only=False)
+        max_rid = int(np_rids.max())
+        if max_rid >= self._size:
+            self._ensure_capacity(max_rid)
+        buf = np.frombuffer(self._bits, dtype=np.uint8)
+        np.bitwise_or.at(buf, np_rids >> 3, (np.uint8(1) << (np_rids & 7)).astype(np.uint8))
+        del buf
+
+    def check_and_mark(self, rids: t.Union[t.Iterable[int], pa.Array, pa.ChunkedArray]) -> bool:
+        if isinstance(rids, pa.ChunkedArray):
+            return all(self._check_and_mark_arrow_chunk(chunk) for chunk in rids.chunks)
+        if isinstance(rids, pa.Array):
+            return self._check_and_mark_arrow_chunk(rids)
         bits = self._bits
         size = self._size
         for rid in rids:
@@ -112,7 +149,14 @@ class _CompactRidBitset:
             bits[byte_idx] |= mask
         return True
 
-    def mark_all(self, rids: t.Iterable[int]) -> None:
+    def mark_all(self, rids: t.Union[t.Iterable[int], pa.Array, pa.ChunkedArray]) -> None:
+        if isinstance(rids, pa.ChunkedArray):
+            for chunk in rids.chunks:
+                self._mark_all_arrow_chunk(chunk)
+            return
+        if isinstance(rids, pa.Array):
+            self._mark_all_arrow_chunk(rids)
+            return
         bits = self._bits
         size = self._size
         for rid in rids:
@@ -1228,22 +1272,11 @@ class DMLExecutor:
         full_query = _attach_with(full_query, with_exp)
 
         savepoint = self._txn.snapshot_table_state(target_table)
+        defer_buf: t.Optional[SpillableArrowBuffer] = None
         try:
             if match_col is not None:
                 full_copy = full_query.copy()
                 self._query.register_tables_for_ast(full_copy)
-                probe_from = full_copy.args["from_"].this.copy()
-                probe_alias = probe_from.alias_or_name
-                probe_query = (
-                    exp.select(exp.Literal.number(1))
-                    .from_(probe_from)
-                    .where(_qcol(match_col, table=probe_alias))
-                    .limit(1)
-                )
-                if full_copy.args.get("with_") is not None:
-                    probe_query.set("with_", full_copy.args["with_"].copy())
-                if self._query.conn.execute(probe_query.sql(IcebergDuckDB)).fetchone() is None:
-                    return 0
                 reader = self._query.conn.sql(full_copy.sql(IcebergDuckDB)).to_arrow_reader(self.batch_size)
             else:
                 reader = self._query.build_select_relation(full_query).to_arrow_reader(self.batch_size)
@@ -1252,6 +1285,37 @@ class DMLExecutor:
             written_rows = 0
             matched_rows = 0
             is_delete = isinstance(parsed_exp, exp.Delete)
+
+            def _flush_deferred() -> None:
+                nonlocal defer_buf, first_chunk
+                if defer_buf is None:
+                    return
+                defer_buf.finalize()
+                if defer_buf.total_rows > 0:
+                    if defer_buf.spilled:
+                        self._txn.stage(target_table, StagedOperation(
+                            action=DMLOperation.OVERWRITE,
+                            table=target_table,
+                            data_buffer=defer_buf,
+                            overwrite_filter=ALWAYS_TRUE,
+                        ))
+                        defer_buf = None
+                    else:
+                        buf_tbl = defer_buf.to_table()
+                        defer_buf.close()
+                        defer_buf = None
+                        if buf_tbl is not None and buf_tbl.num_rows > 0:
+                            self._txn.stage(target_table, StagedOperation(
+                                action=DMLOperation.OVERWRITE,
+                                table=target_table,
+                                data=buf_tbl,
+                                overwrite_filter=ALWAYS_TRUE,
+                            ))
+                    first_chunk = False
+                else:
+                    defer_buf.close()
+                    defer_buf = None
+
             for batch in reader:
                 if batch.num_rows == 0:
                     continue
@@ -1270,6 +1334,14 @@ class DMLExecutor:
                     batch_tbl, iceberg_tbl, arrow_schema=arrow_schema, iceberg_schema=iceberg_schema
                 )
                 written_rows += aligned_chunk.num_rows
+                if match_col is not None and matched_rows == 0:
+                    if defer_buf is None:
+                        defer_buf = SpillableArrowBuffer(self._spill_threshold(), prefix="cow_defer")
+                    if aligned_chunk.num_rows > 0:
+                        defer_buf.append(aligned_chunk)
+                    continue
+                if defer_buf is not None:
+                    _flush_deferred()
                 self._txn.stage(target_table, StagedOperation(
                     action=DMLOperation.OVERWRITE if first_chunk else DMLOperation.APPEND,
                     table=target_table,
@@ -1277,6 +1349,10 @@ class DMLExecutor:
                     overwrite_filter=ALWAYS_TRUE,
                 ))
                 first_chunk = False
+            if match_col is not None and matched_rows == 0:
+                return 0
+            if defer_buf is not None:
+                _flush_deferred()
             if not has_data:
                 self._txn.stage(target_table, StagedOperation(
                     action=DMLOperation.TRUNCATE,
@@ -1293,6 +1369,8 @@ class DMLExecutor:
             self._txn.restore_table_state(target_table, savepoint)
             raise
         finally:
+            if defer_buf is not None:
+                defer_buf.close()
             self._query.clear_registered_tables()
 
     def execute_update(
@@ -1882,7 +1960,21 @@ class DMLExecutor:
             return None
         num_cols = len(resolved_target_join_cols)
         cap = self.max_single_key_rows if num_cols == 1 else self.max_composite_rows
-        sel_cols = [_qalias(_qcol(sc), tc) for sc, tc in zip(resolved_source_join_cols, resolved_target_join_cols)]
+        sel_cols: t.List[exp.Expression] = []
+        for tc, sc in zip(resolved_target_join_cols, resolved_source_join_cols):
+            tgt_type = iceberg_schema.find_field(tc, case_sensitive=False).field_type
+            src_dt = source_schema.field(sc).type
+            if isinstance(tgt_type, (IntegerType, LongType, FloatType, DoubleType, DecimalType)) and not (
+                pa.types.is_integer(src_dt) or pa.types.is_floating(src_dt) or pa.types.is_decimal(src_dt)
+            ):
+                return None
+            if isinstance(tgt_type, FloatType) and (pa.types.is_integer(src_dt) or pa.types.is_decimal(src_dt)):
+                src_expr: exp.Expression = exp.Cast(this=_qcol(sc), to=exp.DataType.build("FLOAT"))
+            elif isinstance(tgt_type, DoubleType) and (pa.types.is_integer(src_dt) or pa.types.is_decimal(src_dt)):
+                src_expr = exp.Cast(this=_qcol(sc), to=exp.DataType.build("DOUBLE"))
+            else:
+                src_expr = _qcol(sc)
+            sel_cols.append(_qalias(src_expr, tc))
         # SQL '=' never matches NULLs; drop rows with any NULL on non-null-safe join keys before pushdown
         ns_cols = null_safe_target_cols or set()
         non_null_preds = [
@@ -1899,12 +1991,15 @@ class DMLExecutor:
             return AlwaysFalse()
         if self._exceeds_key_filter_cap(len(unique_src_keys), num_cols):
             return None
-        has_nan_join_key = any(
+        has_non_finite_join_key = any(
             pa.types.is_floating(unique_src_keys.schema.field(c).type)
-            and bool(pc.any(pc.is_nan(unique_src_keys.column(c))).as_py())
+            and (
+                bool(pc.any(pc.is_nan(unique_src_keys.column(c))).as_py())
+                or bool(pc.any(pc.is_inf(unique_src_keys.column(c))).as_py())
+            )
             for c in resolved_target_join_cols
         )
-        if not has_nan_join_key and not _has_inf_float32_keys(
+        if not has_non_finite_join_key and not _has_inf_float32_keys(
             iceberg_schema, unique_src_keys, resolved_target_join_cols
         ):
             return build_null_safe_match_filter(unique_src_keys, resolved_target_join_cols, deduplicated=True)
@@ -1980,7 +2075,11 @@ class DMLExecutor:
             )
 
     @staticmethod
-    def _record_merge_rids(ctx: _MergeContext, rids: t.Sequence[int], check_matched_cardinality: bool) -> None:
+    def _record_merge_rids(
+        ctx: _MergeContext,
+        rids: t.Union[t.Sequence[int], pa.Array, pa.ChunkedArray],
+        check_matched_cardinality: bool,
+    ) -> None:
         if check_matched_cardinality:
             if ctx.matched_mutated_rids is None:
                 ctx.matched_mutated_rids = _CompactRidBitset(ctx.num_target_rows)
@@ -2032,7 +2131,7 @@ class DMLExecutor:
                 continue
             deleted_df = pa.Table.from_batches([batch])
             if include_rid:
-                self._record_merge_rids(ctx, deleted_df[ctx.rid_col].to_pylist(), check_matched_cardinality)
+                self._record_merge_rids(ctx, deleted_df[ctx.rid_col], check_matched_cardinality)
             ctx.deleted_rows += len(deleted_df)
             ctx.keys_to_overwrite.append(deleted_df.select(ctx.overwrite_key_cols))
             self._compact_merge_keys(ctx)
@@ -2119,7 +2218,7 @@ class DMLExecutor:
                     continue
                 result_df = pa.Table.from_batches([batch])
                 if include_rid:
-                    self._record_merge_rids(ctx, result_df[ctx.rid_col].to_pylist(), check_matched_cardinality)
+                    self._record_merge_rids(ctx, result_df[ctx.rid_col], check_matched_cardinality)
                 ctx.keys_to_overwrite.append(result_df.select(old_key_aliases).rename_columns(ctx.overwrite_key_cols))
                 self._compact_merge_keys(ctx)
                 aligned_upd = align_arrow_table_to_schema(
@@ -2146,11 +2245,21 @@ class DMLExecutor:
         if isinstance(then_node.this, (exp.Tuple, exp.Schema)):
             # INSERT (column1 [, ...] ) VALUES ( expr | DEFAULT )
             insert_cols = []
+            seen_insert_cols: t.Set[str] = set()
+            dup_insert_cols: t.List[str] = []
             for c in t.cast("t.List[exp.Column]", then_node.this.expressions):
                 resolved = ctx.target_col_set.get(c.name)
                 if resolved is None:
                     raise ValueError(f"Column '{c.name}' does not exist in table '{ctx.target_table}'.")
+                res_lower = resolved.lower()
+                if res_lower in seen_insert_cols:
+                    dup_insert_cols.append(resolved)
+                seen_insert_cols.add(res_lower)
                 insert_cols.append(resolved)
+            if dup_insert_cols:
+                raise ValueError(
+                    f"Duplicate column(s) in MERGE INSERT into '{ctx.target_table}': {', '.join(dup_insert_cols)}."
+                )
         elif isinstance(then_node.this, exp.Star):
             # INSERT * [ EXCEPT ( column [, ...] ) ]
             except_nodes = then_node.this.args.get("except_") or then_node.this.args.get("except") or []
@@ -2346,6 +2455,11 @@ class DMLExecutor:
                 .where(branch_filter)
             )
             self._register_merge_branch_tables(ctx, fused_sel)
+            try:
+                self._query.conn.execute(fused_sel.copy().limit(0).sql(IcebergDuckDB))
+            except duckdb.BinderException:
+                self._execute_merge_group_per_branch(ctx, reachable, include_rid, check_matched_cardinality)
+                return
 
             group_buf = SpillableArrowBuffer(self._spill_threshold(), prefix="merge_fused")
             transferred = False
@@ -2420,6 +2534,11 @@ class DMLExecutor:
             .where(branch_filter)
         )
         self._register_merge_branch_tables(ctx, fused_sel)
+        try:
+            self._query.conn.execute(fused_sel.copy().limit(0).sql(IcebergDuckDB))
+        except duckdb.BinderException:
+            self._execute_merge_group_per_branch(ctx, reachable, include_rid, check_matched_cardinality)
+            return
 
         group_buf = SpillableArrowBuffer(self._spill_threshold(), prefix="merge_fused")
         transferred = False
@@ -2465,7 +2584,7 @@ class DMLExecutor:
         else:
             if group_rids_buf is not None and group_rids_buf.total_rows > 0:
                 for rid_tbl in group_rids_buf.iter_tables():
-                    self._record_merge_rids(ctx, rid_tbl.column(0).to_pylist(), check_matched_cardinality)
+                    self._record_merge_rids(ctx, rid_tbl.column(0), check_matched_cardinality)
             ctx.deleted_rows += group_deleted
             ctx.mutated_rows += group_mutated
             if group_keys:
@@ -2856,10 +2975,16 @@ def _strip_target_qualifiers(
 ) -> None:
     for col_ref in expr.find_all(exp.Column):
         if col_ref.table and col_ref.table.lower() == alias_lower:
-            matches = (not col_ref.db and not col_ref.catalog) or (
-                not has_explicit_alias
-                and (col_ref.db or "").lower() == orig_db_lower
-                and (col_ref.catalog or "").lower() == orig_cat_lower
+            matches = (
+                (not col_ref.db and not col_ref.catalog)
+                or (
+                    not has_explicit_alias
+                    and (col_ref.db or "").lower() == orig_db_lower
+                    and (
+                        (col_ref.catalog or "").lower() == orig_cat_lower
+                        or (not col_ref.catalog and bool(orig_cat_lower))
+                    )
+                )
             )
             if matches and not _is_column_shadowed_in_subquery(col_ref, alias_lower, expr, qual_slot="table", include_root=True):
                 col_ref.args["db"] = None
