@@ -12,6 +12,92 @@ class Iceberg(Databricks):
             "FIXED": TokenType.BINARY,
         }
 
+    class Parser(Databricks.Parser):
+        def _parse_types(
+            self,
+            check_func: bool = False,
+            schema: bool = False,
+            allow_identifiers: bool = True,
+            with_collation: bool = False,
+        ) -> exp.Expression | None:
+            start_idx = self._index
+            parsed = super()._parse_types(
+                check_func=check_func,
+                schema=schema,
+                allow_identifiers=allow_identifiers,
+                with_collation=with_collation,
+            )
+            if (
+                isinstance(parsed, exp.DataType)
+                and parsed.this == exp.DataType.Type.TIMESTAMPTZ
+                and self._index - start_idx >= 3
+                and [tk.text.upper() for tk in self._tokens[self._index - 3 : self._index]]
+                == ["WITHOUT", "TIME", "ZONE"]
+            ):
+                parsed.set("this", exp.DataType.Type.TIMESTAMPNTZ)
+            return parsed
+
+        def _parse_table_parts(
+            self,
+            schema: bool = False,
+            is_db_reference: bool = False,
+            wildcard: bool = False,
+            fast: bool = False,
+        ) -> exp.Table | exp.Dot | None:
+            if not is_db_reference or fast:
+                return super()._parse_table_parts(
+                    schema=schema,
+                    is_db_reference=is_db_reference,
+                    wildcard=wildcard,
+                    fast=fast,
+                )
+
+            catalog: exp.Expression | str | None = None
+            db: exp.Expression | str | None = None
+            table: exp.Expression | str | None = self._parse_table_part(schema=schema)
+
+            while self._match(TokenType.DOT):
+                if catalog:
+                    table = self.expression(
+                        exp.Dot(this=table, expression=self._parse_table_part(schema=schema))
+                    )
+                else:
+                    catalog = db
+                    db = table
+                    table = self._parse_table_part(schema=schema) or ""
+
+            # Only shift when <= 2 dot segments were supplied; preserve 3+ level hierarchical Iceberg namespaces.
+            if catalog is None:
+                catalog = db
+                db = table
+                table = None
+
+            if not db:
+                self.raise_error(f"Expected database name but got {self._curr}")
+
+            table_node = self.expression(exp.Table(this=table, db=db, catalog=catalog))
+
+            comments = []
+            for part in table_node.parts:
+                if part_comments := part.pop_comments():
+                    comments.extend(part_comments)
+            if comments:
+                table_node.add_comments(comments)
+
+            changes = self._parse_changes()
+            if changes:
+                table_node.set("changes", changes)
+
+            at_before = self._parse_historical_data()
+            if at_before:
+                table_node.set("when", at_before)
+
+            pivots = self._parse_pivots()
+            if pivots:
+                table_node.set("pivots", pivots)
+
+            return table_node
+
     # Reference: https://github.com/apache/iceberg-python/blob/main/pyiceberg/types.py
     ICEBERG_TYPE_MAPPING = {
         exp.DataType.Type.BIGINT: "long",
@@ -80,6 +166,7 @@ class Iceberg(Databricks):
             **Databricks.Generator.TYPE_MAPPING,
             exp.DataType.Type.TIME: "TIME",
             exp.DataType.Type.UUID: "UUID",
+            exp.DataType.Type.TIMESTAMP: "TIMESTAMP_NTZ",
             exp.DataType.Type.DATETIME: "TIMESTAMP_NTZ",
             exp.DataType.Type.VARBINARY: "VARBINARY",
         }

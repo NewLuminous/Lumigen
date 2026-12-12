@@ -14,7 +14,7 @@ from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError, NoSuchV
 from pyiceberg.io.pyarrow import _pyarrow_to_schema_without_ids
 from pyiceberg.schema import Schema, assign_fresh_schema_ids
 from pyiceberg.table import ALWAYS_TRUE
-from pyiceberg.types import DecimalType, IcebergType, ListType, MapType, NestedField, StructType
+from pyiceberg.types import IcebergType, ListType, MapType, NestedField, StructType
 from pyiceberg.view.metadata import SQLViewRepresentation, ViewRepresentation, ViewVersion
 
 if t.TYPE_CHECKING:
@@ -590,11 +590,12 @@ class DDLExecutor:
         reader: t.Optional[pa.RecordBatchReader],
         pa_table: t.Optional[pa.Table],
     ) -> int:
+        raw_catalog = getattr(self._catalog, "_target", self._catalog)
         if (
             create_meta.location is not None
             and (
                 self._rename_table_supported is False
-                or getattr(type(self._catalog), "rename_table", None) is Catalog.rename_table
+                or getattr(type(raw_catalog), "rename_table", None) is Catalog.rename_table
             )
         ):
             return self._replace_table_same_location(
@@ -769,7 +770,11 @@ class DDLExecutor:
         *,
         is_ctas: bool,
         df: t.Optional[DataFrame] = None,
+        in_explicit_txn: bool = False,
     ) -> CreateTableResult:
+        create_kind = str(create_exp.kind or "").upper()
+        if create_kind and create_kind != "TABLE":
+            raise NotImplementedError(f"CREATE {create_kind} unsupported.")
         reader: t.Optional[pa.RecordBatchReader] = None
         pa_table: t.Optional[pa.Table] = None
         inferred_schema = None
@@ -884,6 +889,11 @@ class DDLExecutor:
                             ctas_cleanup = None
                         return CreateTableResult(already_populated=True, rowcount=-1)
 
+                    if in_explicit_txn:
+                        raise RuntimeError(
+                            f"Cannot replace table '{create_meta.table_name}' with changed schema or metadata "
+                            f"inside an active transaction. Commit or roll back first."
+                        )
                     is_positional = isinstance(create_exp.expression, (exp.Query, exp.Values))
                     same_explicit_location = (
                         create_meta.location is not None
@@ -964,9 +974,58 @@ class DDLExecutor:
                 ctas_cleanup()
             raise
 
+    def _validate_no_circular_view_ref(self, view_name: str, view_query: exp.Query) -> None:
+        """Rejects self-referential or circular CREATE [OR REPLACE] VIEW definitions."""
+        target_canon = self._query.strip_catalog_prefix(view_name).lower()
+
+        def _extract_refs(query_node: exp.Expression, fallback_ns: t.Optional[str]) -> t.List[str]:
+            refs: t.List[str] = []
+            for tbl_node in query_node.find_all(exp.Table):
+                if not tbl_node.name:
+                    continue
+                if not tbl_node.db and not tbl_node.catalog and tbl_node.name.lower() in visible_cte_map(tbl_node):
+                    continue
+                raw_ref = IcebergSQLParser.extract_table_name(
+                    tbl_node, self.dialect, lowercase=self._lowercase_identifiers
+                )
+                if "." not in raw_ref and fallback_ns:
+                    raw_ref = f"{fallback_ns}.{raw_ref}"
+                refs.append(self.qualify_identifier(raw_ref))
+            return refs
+
+        visited: t.Set[str] = set()
+        pending = _extract_refs(view_query, self._query.default_namespace)
+        while pending:
+            ref = pending.pop()
+            canon = self._query.strip_catalog_prefix(ref).lower()
+            if canon == target_canon:
+                raise ValueError(f"View '{view_name}' cannot reference itself directly or indirectly.")
+            if canon in visited:
+                continue
+            visited.add(canon)
+            referenced_view = self._query.try_load_view(ref)
+            if referenced_view is None:
+                continue
+            try:
+                ver = referenced_view.current_version()
+                ver_ns = ".".join(ver.default_namespace) if ver.default_namespace else self._query.default_namespace
+                for rep in ver.representations:
+                    sql_text = getattr(rep, "sql", None)
+                    if not sql_text:
+                        continue
+                    rep_ast = parse_one(sql_text, read=self.dialect)
+                    pending.extend(_extract_refs(rep_ast, ver_ns))
+            except Exception:
+                continue
+
     def execute_create_view(self, create_exp: exp.Create) -> None:
         if not isinstance(create_exp.expression, exp.Query):
             raise ValueError("CREATE VIEW requires a SELECT query.")
+        props_exp = t.cast("t.Optional[exp.Properties]", create_exp.args.get("properties"))
+        if create_exp.args.get("temporary") or (
+            props_exp is not None and any(isinstance(p, exp.TemporaryProperty) for p in props_exp.expressions)
+        ):
+            raise NotImplementedError("CREATE TEMPORARY VIEW is unsupported.")
 
         view_name = self.qualify_identifier(
             IcebergSQLParser.extract_table_name(create_exp, self.dialect, lowercase=self._lowercase_identifiers)
@@ -981,6 +1040,8 @@ class DDLExecutor:
                         return
                 except (NoSuchNamespaceError, ValueError):
                     continue
+
+        self._validate_no_circular_view_ref(view_name, create_exp.expression)
 
         # Support optional header aliases & comments: CREATE VIEW db.v (col_a COMMENT '...', col_b) AS SELECT ...
         view_query = create_exp.expression.copy()
@@ -1030,7 +1091,6 @@ class DDLExecutor:
             )
 
         view_props: t.Dict[str, str] = {}
-        props_exp = t.cast("t.Optional[exp.Properties]", create_exp.args.get("properties"))
         if props_exp:
             for prop_exp in props_exp.expressions:
                 if isinstance(prop_exp, exp.SchemaCommentProperty):
@@ -1189,17 +1249,20 @@ class DDLExecutor:
     def execute_drop(self, drop_exp: exp.Drop) -> None:
         target_table = IcebergSQLParser.extract_table_name(drop_exp, self.dialect, lowercase=self._lowercase_identifiers)
         kind = (drop_exp.kind or "").upper()
-        is_table_drop = bool(drop_exp.args.get("purge")) or kind == "TABLE"
+        purge = bool(drop_exp.args.get("purge"))
+        if purge and kind not in ("", "TABLE"):
+            raise NotImplementedError(f"DROP {kind} PURGE unsupported.")
+        is_table_drop = purge or kind == "TABLE"
         if_exists = bool(drop_exp.args.get("exists"))
         cascade = bool(drop_exp.args.get("cascade"))
 
-        if drop_exp.args.get("purge"):
+        if purge:
             drop_func = self._catalog.purge_table
         elif kind == "TABLE":
             drop_func = self._catalog.drop_table
         elif kind == "VIEW":
             drop_func = self._catalog.drop_view
-        elif kind in ("DATABASE", "SCHEMA"):
+        elif kind in ("DATABASE", "SCHEMA", "NAMESPACE"):
             drop_func = self._drop_namespace_cascade if cascade else self._catalog.drop_namespace
         else:
             raise NotImplementedError(f"DROP {kind} unsupported.")
@@ -1343,32 +1406,25 @@ class DDLExecutor:
                     raise KeyError(strict_missing_keys[0])
                 effective_props_to_remove = sorted(final_remove_set)
             else:
-                final_props_to_set = dict(alter_meta.properties_to_set)
-                existing_prop_keys = set(iceberg_tbl.properties.keys()) | set(final_props_to_set.keys())
-                effective_props_to_remove = [
-                    k for k in alter_meta.properties_to_remove
-                    if k not in alter_meta.properties_to_remove_if_exists or k in existing_prop_keys
-                ]
+                final_props_to_set = {}
+                effective_props_to_remove = []
 
             if effective_actions or final_props_to_set or effective_props_to_remove:
                 with iceberg_tbl.transaction() as txn:
                     if effective_actions:
                         for batch in _split_alter_action_batches(effective_actions):
                             batch_schema = txn.table_metadata.schema()
-                            with txn.update_schema(allow_incompatible_changes=True) as st:
+                            added_paths: t.Dict[t.Tuple[str, ...], t.Union[str, t.Tuple[str, ...]]] = {}
+                            with txn.update_schema(allow_incompatible_changes=True, case_sensitive=False) as st:
                                 for action in batch:
                                     if isinstance(action, AddColumnAction):
-                                        default_val = action.default_value
-                                        if default_val is not None and isinstance(action.field_type, DecimalType):
-                                            default_val = IcebergSQLParser.quantize_decimal_default(
-                                                default_val, action.field_type
-                                            )
+                                        added_paths[_norm_col_path(action.path)] = action.path
                                         st.add_column(
                                             path=action.path,
                                             field_type=action.field_type,
                                             doc=action.doc,
                                             required=action.required,
-                                            default_value=default_val,
+                                            default_value=action.default_value,
                                         )
                                     elif isinstance(action, RenameColumnAction):
                                         st.rename_column(action.from_path, action.to_name)
@@ -1395,10 +1451,14 @@ class DDLExecutor:
                                     elif isinstance(action, DeleteColumnAction):
                                         st.delete_column(action.path)
                                     elif isinstance(action, MoveColumnAction):
+                                        move_path = added_paths.get(_norm_col_path(action.path), action.path)
                                         if action.first:
-                                            st.move_first(action.path)
+                                            st.move_first(move_path)
                                         elif action.after_path is not None:
-                                            st.move_after(action.path, action.after_path)
+                                            after_path = added_paths.get(
+                                                _norm_col_path(action.after_path), action.after_path
+                                            )
+                                            st.move_after(move_path, after_path)
 
                     if final_props_to_set:
                         txn.set_properties(final_props_to_set)

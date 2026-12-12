@@ -25,12 +25,51 @@ logger = logging.getLogger(__name__)
 _NAN_PARTITION_SENTINEL = object()
 
 
+def _norm_partition_val(v: t.Any) -> t.Any:
+    if isinstance(v, float) and math.isnan(v):
+        return _NAN_PARTITION_SENTINEL
+    if isinstance(v, uuid.UUID):
+        return v.bytes
+    return v
+
+
 def _partition_record_key(record: t.Any, num_fields: int) -> t.Tuple[t.Any, ...]:
-    """Converts an Iceberg partition Record to a hashable tuple normalizing float NaN."""
-    return tuple(
-        _NAN_PARTITION_SENTINEL if isinstance(v, float) and math.isnan(v) else v
-        for v in (record[i] for i in range(num_fields))
-    )
+    """Converts an Iceberg partition Record to a hashable tuple normalizing float NaN and UUIDs."""
+    return tuple(_norm_partition_val(record[i]) for i in range(num_fields))
+
+
+def _unwrap_uuid_partition_cols(
+    df: pa.Table,
+    iceberg_tbl: PyIcebergTable,
+    *,
+    schema: t.Any = None,
+    spec: t.Any = None,
+) -> pa.Table:
+    """Unwraps Arrow UUID extension columns referenced by partition fields to binary(16) storage."""
+    eff_spec = spec if spec is not None else iceberg_tbl.spec()
+    if eff_spec.is_unpartitioned():
+        return df
+    eff_schema = schema if schema is not None else iceberg_tbl.schema()
+    uuid_part_cols: t.Set[str] = set()
+    for pf in eff_spec.fields:
+        col_name = eff_schema.find_column_name(pf.source_id)
+        if not col_name or "." in col_name:
+            continue
+        fld = eff_schema.find_field(pf.source_id)
+        if isinstance(fld.field_type, UUIDType):
+            uuid_part_cols.add(col_name.lower())
+    if not uuid_part_cols:
+        return df
+    out = df
+    for idx, field in enumerate(out.schema):
+        if field.name.lower() in uuid_part_cols and (
+            isinstance(field.type, pa.ExtensionType) or hasattr(field.type, "storage_type")
+        ):
+            col = out.column(idx)
+            storage_type = field.type.storage_type
+            unwrapped_col = pa.chunked_array([c.storage for c in col.chunks], type=storage_type)
+            out = out.set_column(idx, field.with_type(storage_type), unwrapped_col)
+    return out
 
 
 class DMLOperation(Enum):
@@ -487,8 +526,10 @@ class WAPTransactionManager:
         decoded: t.List[t.Tuple[bool, t.Optional[bool], t.Any, t.Any]] = []
         for pf, psum in zip(part_type.fields, summaries):
             try:
-                lo = from_bytes(pf.field_type, psum.lower_bound) if psum.lower_bound is not None else None
-                hi = from_bytes(pf.field_type, psum.upper_bound) if psum.upper_bound is not None else None
+                raw_lo = from_bytes(pf.field_type, psum.lower_bound) if psum.lower_bound is not None else None
+                raw_hi = from_bytes(pf.field_type, psum.upper_bound) if psum.upper_bound is not None else None
+                lo = raw_lo.bytes if isinstance(raw_lo, uuid.UUID) else raw_lo
+                hi = raw_hi.bytes if isinstance(raw_hi, uuid.UUID) else raw_hi
             except Exception:
                 return True
             decoded.append((bool(psum.contains_null), getattr(psum, "contains_nan", None), lo, hi))
@@ -565,12 +606,26 @@ class WAPTransactionManager:
         if data_buffer is None:
             if df is None:
                 return
+            df = _unwrap_uuid_partition_cols(df, iceberg_tbl, schema=tx.table_metadata.schema(), spec=spec)
             if _can_use_native_dynamic_overwrite(tx.table_metadata.schema(), spec):
                 branch_kwarg = {"branch": branch} if branch is not None else {}
                 tx.dynamic_partition_overwrite(df, **branch_kwarg)
                 return
 
-        input_schema = df.schema if df is not None else data_buffer.schema
+        input_schema = (
+            df.schema
+            if df is not None
+            else (
+                _unwrap_uuid_partition_cols(
+                    pa.Table.from_batches([], schema=data_buffer.schema),
+                    iceberg_tbl,
+                    schema=tx.table_metadata.schema(),
+                    spec=spec,
+                ).schema
+                if data_buffer.schema is not None
+                else None
+            )
+        )
         total_rows = df.num_rows if df is not None else data_buffer.total_rows
         if input_schema is None or total_rows == 0:
             return
@@ -583,7 +638,10 @@ class WAPTransactionManager:
         write_uuid = uuid.uuid4()
         file_counter = itertools.count(0)
         chunks_iter = (
-            data_buffer.iter_tables(max_chunk_bytes=data_buffer._threshold)
+            (
+                _unwrap_uuid_partition_cols(chunk, iceberg_tbl, schema=tx.table_metadata.schema(), spec=spec)
+                for chunk in data_buffer.iter_tables(max_chunk_bytes=data_buffer._threshold)
+            )
             if data_buffer is not None
             else (df,)
         )
@@ -606,7 +664,12 @@ class WAPTransactionManager:
             pkey = _partition_record_key(df_file.partition, num_part_fields)
             if pkey not in touched_partition_keys:
                 touched_partition_keys.add(pkey)
-                touched_tuples.append(tuple(df_file.partition[i] for i in range(num_part_fields)))
+                touched_tuples.append(
+                    tuple(
+                        v.bytes if isinstance(v, uuid.UUID) else v
+                        for v in (df_file.partition[i] for i in range(num_part_fields))
+                    )
+                )
         latest_spec_id = tx.table_metadata.default_spec_id
         target_branch = branch or "main"
         snap = tx.table_metadata.snapshot_by_name(target_branch)
@@ -683,25 +746,33 @@ class WAPTransactionManager:
             for op in coalesced_ops:
                 if op.action == DMLOperation.APPEND:
                     if op.data is not None:
-                        tx.append(op.data, **branch_kwarg)
+                        tx.append(_unwrap_uuid_partition_cols(op.data, iceberg_tbl), **branch_kwarg)
                     elif op.data_buffer is not None:
                         if not op.data_buffer.spilled:
                             buf_tbl = op.data_buffer.to_table()
                             if buf_tbl is not None and buf_tbl.num_rows > 0:
-                                tx.append(buf_tbl, **branch_kwarg)
+                                tx.append(_unwrap_uuid_partition_cols(buf_tbl, iceberg_tbl), **branch_kwarg)
                         else:
                             for chunk in op.data_buffer.iter_tables(max_chunk_bytes=op.data_buffer._threshold):
                                 if chunk.num_rows > 0:
-                                    tx.append(chunk, **branch_kwarg)
+                                    tx.append(_unwrap_uuid_partition_cols(chunk, iceberg_tbl), **branch_kwarg)
                 elif op.action == DMLOperation.OVERWRITE:
                     if op.data is not None:
-                        tx.overwrite(op.data, overwrite_filter=op.overwrite_filter, case_sensitive=False, **branch_kwarg)
+                        tx.overwrite(
+                            _unwrap_uuid_partition_cols(op.data, iceberg_tbl),
+                            overwrite_filter=op.overwrite_filter,
+                            case_sensitive=False,
+                            **branch_kwarg,
+                        )
                     elif op.data_buffer is not None:
                         if not op.data_buffer.spilled:
                             buf_tbl = op.data_buffer.to_table()
                             if buf_tbl is not None and buf_tbl.num_rows > 0:
                                 tx.overwrite(
-                                    buf_tbl, overwrite_filter=op.overwrite_filter, case_sensitive=False, **branch_kwarg
+                                    _unwrap_uuid_partition_cols(buf_tbl, iceberg_tbl),
+                                    overwrite_filter=op.overwrite_filter,
+                                    case_sensitive=False,
+                                    **branch_kwarg,
                                 )
                             else:
                                 tx.delete(delete_filter=op.overwrite_filter, case_sensitive=False, **branch_kwarg)
@@ -710,13 +781,17 @@ class WAPTransactionManager:
                             for chunk in op.data_buffer.iter_tables(max_chunk_bytes=op.data_buffer._threshold):
                                 if chunk.num_rows == 0:
                                     continue
+                                unwrapped_chunk = _unwrap_uuid_partition_cols(chunk, iceberg_tbl)
                                 if first_chunk:
                                     tx.overwrite(
-                                        chunk, overwrite_filter=op.overwrite_filter, case_sensitive=False, **branch_kwarg
+                                        unwrapped_chunk,
+                                        overwrite_filter=op.overwrite_filter,
+                                        case_sensitive=False,
+                                        **branch_kwarg,
                                     )
                                     first_chunk = False
                                 else:
-                                    tx.append(chunk, **branch_kwarg)
+                                    tx.append(unwrapped_chunk, **branch_kwarg)
                             if first_chunk:
                                 tx.delete(delete_filter=op.overwrite_filter, case_sensitive=False, **branch_kwarg)
                 elif op.action == DMLOperation.DYNAMIC_OVERWRITE and (op.data is not None or op.data_buffer is not None):
@@ -892,6 +967,20 @@ class WAPTransactionManager:
                         raise RuntimeError(
                             f"Concurrent commit conflict on '{table_name}': "
                             f"expected main at snapshot {st.last_flushed_main_snapshot_id}, found {curr_id}."
+                        )
+                    flushed_in_phase1.add(table_name)
+            for table_name, state in self._states.items():
+                if table_name not in flushed_in_phase1 and (state.pending_props_to_set or state.pending_props_to_remove):
+                    iceberg_tbl = self._load_table(table_name, refresh)
+                    curr = iceberg_tbl.current_snapshot()
+                    curr_id = curr.snapshot_id if curr else None
+                    expected_id = (
+                        state.last_flushed_main_snapshot_id if state.flushed_to_main else state.initial_snapshot_id
+                    )
+                    if curr_id != expected_id:
+                        raise RuntimeError(
+                            f"Concurrent commit conflict on '{table_name}': "
+                            f"expected main at snapshot {expected_id}, found {curr_id}."
                         )
                     flushed_in_phase1.add(table_name)
 

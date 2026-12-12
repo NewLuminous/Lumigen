@@ -17,7 +17,7 @@ from pyiceberg.transforms import (
     TruncateTransform,
     YearTransform,
 )
-from pyiceberg.types import DecimalType, DoubleType, LongType, NestedField
+from pyiceberg.types import DecimalType, DoubleType, IntegerType, LongType, NestedField
 from sqlglot import parse_one
 
 from engines.iceberg.client import IcebergConnection, IcebergCursor, connect
@@ -1773,6 +1773,168 @@ class TestIcebergClientAndConnection(IcebergTestCase):
         self.assertEqual(self.catalog.load_namespace_properties("db_tok_reuse")["owner"], "qa")
         col_names = [f.name for f in self.catalog.load_table("db.tok_tbl").schema().fields]
         self.assertEqual(col_names, ["id", "v"])
+
+    def test_create_and_drop_schema_three_part_namespace_does_not_drop_leading_segment(self):
+        self.cursor.execute("CREATE SCHEMA org.team.sub")
+        self.assertTrue(self.catalog.namespace_exists(("org", "team", "sub")))
+
+        self.catalog.create_namespace(("team", "sub"))
+        self.cursor.execute("CREATE TABLE team.sub.prod (id INT)")
+        self.catalog.create_namespace(("staging", "team", "sub"))
+
+        self.cursor.execute("DROP SCHEMA staging.team.sub CASCADE")
+        self.assertTrue(self.catalog.namespace_exists(("team", "sub")))
+        self.assertFalse(self.catalog.namespace_exists(("staging", "team", "sub")))
+
+    def test_alter_table_case_insensitive_schema_updates(self):
+        self.cursor.execute("CREATE TABLE db.mixed_alt (UserId INT, Name STRING)")
+
+        with self.subTest("drop_if_exists_case_insensitive"):
+            self.cursor.execute("ALTER TABLE db.mixed_alt DROP COLUMN IF EXISTS name")
+            fields = [f.name for f in self.catalog.load_table("db.mixed_alt").schema().fields]
+            self.assertEqual(fields, ["UserId"])
+
+        with self.subTest("alter_type_case_insensitive"):
+            self.cursor.execute("ALTER TABLE db.mixed_alt ALTER COLUMN userid TYPE BIGINT")
+            self.assertIsInstance(self.catalog.load_table("db.mixed_alt").schema().find_field("UserId").field_type, LongType)
+
+        with self.subTest("add_duplicate_case_column_rejected"):
+            with self.assertRaises(ValueError):
+                self.cursor.execute("ALTER TABLE db.mixed_alt ADD COLUMN userid INT")
+
+    def test_alter_table_combined_type_and_comment_and_unsupported_set_clauses(self):
+        self.cursor.execute("CREATE TABLE db.alt_comb (a INT)")
+        self.cursor.execute("ALTER TABLE db.alt_comb ALTER COLUMN a TYPE BIGINT COMMENT 'doc'")
+        self.assertEqual(self.catalog.load_table("db.alt_comb").schema().find_field("a").doc, "doc")
+
+        for sql in (
+            "ALTER TABLE db.alt_comb SET LOCATION '/tmp/new_loc'",
+            "ALTER TABLE db.missing_set_tbl SET FILEFORMAT PARQUET",
+        ):
+            with self.subTest(sql=sql):
+                with self.assertRaises((NotImplementedError, ValueError)):
+                    self.cursor.execute(sql)
+
+    def test_drop_view_and_database_purge_rejected_instead_of_purging_table(self):
+        self.cursor.execute("CREATE VIEW db.v_purge AS SELECT 1 AS id")
+        self.cursor.execute("CREATE DATABASE db_purge")
+
+        with patch.object(self.catalog, "purge_table", wraps=self.catalog.purge_table) as spy_purge:
+            with self.subTest("drop_view_purge"):
+                with self.assertRaises((NotImplementedError, ValueError)):
+                    self.cursor.execute("DROP VIEW db.v_purge PURGE")
+                self.assertEqual(spy_purge.call_count, 0)
+
+            with self.subTest("drop_database_purge"):
+                with self.assertRaises((NotImplementedError, ValueError)):
+                    self.cursor.execute("DROP DATABASE db_purge PURGE")
+                self.assertEqual(spy_purge.call_count, 0)
+
+    def test_use_namespace_and_use_catalog_do_not_corrupt_default_namespace(self):
+        with self.subTest("use_namespace"):
+            self.cursor.execute("USE NAMESPACE db")
+            self.assertEqual(self.cursor._query.default_namespace, "db")
+
+        with self.subTest("use_catalog"):
+            self.cursor.execute("USE db")
+            try:
+                self.cursor.execute("USE CATALOG mycat")
+            except (NotImplementedError, ValueError):
+                pass
+            else:
+                self.assertNotEqual(self.cursor._query.default_namespace, "mycat")
+
+    def test_create_namespace_and_temporary_view_routing(self):
+        with self.subTest("create_namespace"):
+            self.cursor.execute("CREATE NAMESPACE db_ns_new")
+            self.assertTrue(self.catalog.namespace_exists("db_ns_new"))
+
+        with self.subTest("create_temporary_view_not_persisted"):
+            with self.assertRaises((NotImplementedError, ValueError)):
+                self.cursor.execute("CREATE TEMPORARY VIEW db.tmp_v AS SELECT 1 AS id")
+            self.assertFalse(self.catalog.view_exists("db.tmp_v"))
+
+    def test_create_or_replace_table_metadata_change_inside_active_transaction_respects_rollback(self):
+        self.cursor.execute("CREATE TABLE db.tx_crt (id INT)")
+        self.cursor.execute("INSERT INTO db.tx_crt VALUES (1)")
+        self.cursor.begin()
+        try:
+            self.cursor.execute("INSERT INTO db.tx_crt VALUES (2)")
+            try:
+                self.cursor.execute("CREATE OR REPLACE TABLE db.tx_crt (id BIGINT) AS SELECT id FROM db.tx_crt")
+            except RuntimeError:
+                self.cursor.rollback()
+                return
+            self.cursor.rollback()
+            self.cursor.execute("SELECT id FROM db.tx_crt ORDER BY id")
+            self.assertEqual(self.cursor.fetchall(), [(1,)])
+            self.assertIsInstance(
+                self.catalog.load_table("db.tx_crt").schema().find_field("id").field_type,
+                IntegerType,
+            )
+        finally:
+            if self.cursor._txn.is_active:
+                self.cursor.rollback()
+
+    def test_create_or_replace_view_rejects_self_reference(self):
+        self.cursor.execute("CREATE VIEW db.v_self AS SELECT 1 AS id")
+        with self.assertRaises(ValueError):
+            self.cursor.execute("CREATE OR REPLACE VIEW db.v_self AS SELECT id + 1 AS id FROM db.v_self")
+        self.cursor.execute("SELECT id FROM db.v_self")
+        self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+    def test_timeout_proxy_replace_uses_same_location_fast_path_without_staging(self):
+        from pyiceberg.catalog import Catalog
+        from engines.iceberg.client import TimeoutProxy
+
+        class _ProxyNoRenameCatalog(SqlCatalog):
+            rename_table = Catalog.rename_table
+
+        _ProxyNoRenameCatalog.__abstractmethods__ = frozenset()
+
+        cat = _ProxyNoRenameCatalog(
+            "noren_tp",
+            **{
+                "uri": f"sqlite:///{self.tmpdir}/noren_tp.db",
+                "warehouse": f"file://{self.tmpdir}/noren_tp_wh",
+            },
+        )
+        cat.create_namespace("db")
+        proxied_cat = TimeoutProxy(cat, 5.0, bypass_methods=IcebergConnection.CATALOG_TIMEOUT_BYPASS_METHODS)
+        cur = IcebergCursor(catalog=proxied_cat, flush_threshold_bytes=128 * 1024 * 1024)
+        try:
+            cur.execute("CREATE TABLE db.rep_tp (id INT) AS SELECT 1 AS id")
+            loc1 = f"{self.tmpdir}/explicit_tp_loc"
+            with patch.object(
+                cur._ddl, "_replace_table_same_location", wraps=cur._ddl._replace_table_same_location
+            ) as spy_same:
+                cur.execute(
+                    f"CREATE OR REPLACE TABLE db.rep_tp (id INT, tag STRING) LOCATION '{loc1}' "
+                    f"AS SELECT 2 AS id, 'ok' AS tag"
+                )
+                self.assertEqual(spy_same.call_count, 1)
+            cur.execute("SELECT id, tag FROM db.rep_tp")
+            self.assertEqual(cur.fetchall(), [(2, "ok")])
+        finally:
+            cur.close()
+
+    def test_object_exists_avoids_redundant_lowercase_rpc_on_mixed_case_namespaces(self):
+        conn = connect(
+            catalog_type="sql",
+            uri=f"sqlite:///{self.tmpdir}/s29.db",
+            warehouse=f"file://{self.tmpdir}/s29_wh",
+            connect_timeout=0,
+            lowercase_identifiers=False,
+        )
+        try:
+            conn.catalog.create_namespace("MixedNs_S29")
+            with patch.object(conn.catalog, "table_exists", wraps=conn.catalog.table_exists) as spy_exists:
+                self.assertFalse(conn.table_exists("missing_s29"))
+            called_idents = [call.args[0] for call in spy_exists.call_args_list]
+            self.assertIn("MixedNs_S29.missing_s29", called_idents)
+            self.assertNotIn("mixedns_s29.missing_s29", called_idents)
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

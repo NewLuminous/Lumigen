@@ -4,6 +4,7 @@ import traceback
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import uuid
 
 import pandas as pd
 import pyarrow as pa
@@ -1056,6 +1057,52 @@ class TestWAPTransactionManager(IcebergTestCase):
         finally:
             txn.rollback()
             buf1.close()
+
+    def test_dynamic_partition_overwrite_uuid_column_replaces_existing_partition_without_duplication(self):
+        self.cursor.execute("CREATE TABLE db.uuid_dyn_tx (id INT, u UUID) PARTITIONED BY (u)")
+        tbl = self.catalog.load_table("db.uuid_dyn_tx")
+        u1 = uuid.UUID("11111111-1111-1111-1111-111111111111").bytes
+        u2 = uuid.UUID("22222222-2222-2222-2222-222222222222").bytes
+        tbl.append(pa.table({"id": pa.array([1, 2], type=pa.int32()), "u": pa.array([u1, u2], type=pa.binary(16))}))
+
+        txn = WAPTransactionManager(
+            load_table=lambda name, refresh=False: self.catalog.load_table(name),
+            flush_threshold_bytes=128 * 1024 * 1024,
+        )
+        txn.begin()
+        txn.ensure_table("db.uuid_dyn_tx", self.catalog.load_table("db.uuid_dyn_tx"))
+        txn.stage(
+            "db.uuid_dyn_tx",
+            StagedOperation(
+                action=DMLOperation.DYNAMIC_OVERWRITE,
+                table="db.uuid_dyn_tx",
+                data=pa.table({"id": pa.array([10], type=pa.int32()), "u": pa.array([u1], type=pa.binary(16))}),
+            ),
+        )
+        txn.commit(refresh=True)
+        rows = sorted(self.catalog.load_table("db.uuid_dyn_tx").scan().to_arrow()["id"].to_pylist())
+        self.assertEqual(rows, [2, 10])
+
+    def test_multi_table_commit_detects_concurrent_conflict_on_properties_only_table(self):
+        self.cursor.execute("CREATE TABLE db.p_a_tx (id INT)")
+        self.cursor.execute("CREATE TABLE db.p_b_tx (id INT)")
+        self.cursor.begin()
+        try:
+            self.cursor.execute("INSERT INTO db.p_a_tx VALUES (1)")
+            self.cursor._txn.ensure_table("db.p_b_tx", self.catalog.load_table("db.p_b_tx"))
+            self.cursor._txn.stage_property_updates("db.p_b_tx", {"k": "v"}, [])
+
+            other = self.make_cursor()
+            try:
+                other.execute("INSERT INTO db.p_b_tx VALUES (99)")
+            finally:
+                other.close()
+
+            with self.assertRaises(RuntimeError):
+                self.cursor.commit()
+        finally:
+            if self.cursor._txn.is_active:
+                self.cursor.rollback()
 
 
 if __name__ == "__main__":

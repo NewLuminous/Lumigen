@@ -70,10 +70,12 @@ from engines.iceberg.arrow import (
     normalize_arrow_schema_for_iceberg,
     repeat_arrow_scalar,
     validate_arrow_schema,
+    validate_static_partition_values,
 )
 from engines.iceberg.pushdown import (
     build_null_safe_match_filter,
     build_select_pushdown_filter,
+    deduplicate_keys,
     extract_pushdown_literal,
     try_native_iceberg_filter,
 )
@@ -1827,6 +1829,97 @@ class TestIcebergArrow(unittest.TestCase):
                 self.assertEqual(len(arr), 5)
                 self.assertEqual(arr.null_count, 0)
                 self.assertTrue(all(len(v) == 0 for v in arr.to_pylist()))
+
+    def test_time_string_cast_and_scalar_reject_timezone_offset_and_hour_only(self):
+        for bad in ("12:34:56+02:00", "12:34:56-05:00", "12"):
+            with self.subTest(bad=bad):
+                with self.assertRaises((pa.ArrowInvalid, ValueError)):
+                    cast_array_to_type(pa.array([bad], type=pa.string()), pa.time64("us"))
+                with self.assertRaises((pa.ArrowInvalid, ValueError)):
+                    repeat_arrow_scalar(bad, 1, pa.time64("us"))
+
+    def test_all_null_fixed_size_list_with_non_nullable_items_has_zero_child_nulls(self):
+        target_fsl = pa.list_(pa.field("item", pa.int64(), nullable=False), 2)
+        src_all_null = pa.FixedSizeListArray.from_arrays(
+            pa.array([1, 2, 3, 4], type=pa.int32()),
+            list_size=2,
+            mask=pa.array([True, True]),
+        )
+        out = cast_array_to_type(src_all_null, target_fsl)
+        self.assertEqual(out.null_count, 2)
+        self.assertEqual(out.values.null_count, 0)
+
+        out_scalar = repeat_arrow_scalar(None, 2, target_fsl)
+        self.assertEqual(out_scalar.null_count, 2)
+        self.assertEqual(out_scalar.values.null_count, 0)
+
+    def test_validate_static_partition_values_case_insensitive_schema_lookup(self):
+        tbl = pa.table({"P": pa.array([1], type=pa.int32())})
+        schema = pa.schema([pa.field("p", pa.int32())])
+        validate_static_partition_values(tbl, {"p": 1}, schema)
+
+    def test_pushdown_rejects_duckdb_invalid_hour_only_timestamp_and_uuid_prefix(self):
+        with self.subTest("extract_literal"):
+            self.assertEqual(
+                extract_pushdown_literal(
+                    parse_one("TRY_CAST('2024-01-01 12' AS TIMESTAMP_NTZ)", dialect=Iceberg),
+                    TimestampType(),
+                ),
+                (False, None),
+            )
+            self.assertEqual(
+                extract_pushdown_literal(
+                    parse_one("TRY_CAST('uuid:550e8400-e29b-41d4-a716-446655440000' AS UUID)", dialect=Iceberg),
+                    UUIDType(),
+                ),
+                (False, None),
+            )
+
+        with self.subTest("end_to_end_count_and_delete"):
+            cur = IcebergCursor(catalog=self.catalog, flush_threshold_bytes=128 * 1024 * 1024)
+            try:
+                cur.execute("CREATE TABLE db.ts_short_pd (id INT, ts TIMESTAMP_NTZ) PARTITIONED BY (ts)")
+                cur.execute("INSERT INTO db.ts_short_pd VALUES (1, TIMESTAMP_NTZ '2024-01-01 12:00:00')")
+
+                cur.execute("SELECT COUNT(*) FROM db.ts_short_pd WHERE ts = TRY_CAST('2024-01-01 12' AS TIMESTAMP_NTZ)")
+                self.assertEqual(cur.fetchall(), [(0,)])
+
+                cur.execute("DELETE FROM db.ts_short_pd WHERE ts = TRY_CAST('2024-01-01 12' AS TIMESTAMP_NTZ)")
+                cur.execute("SELECT id FROM db.ts_short_pd")
+                self.assertEqual(cur.fetchall(), [(1,)])
+            finally:
+                cur.close()
+
+    def test_cast_sliced_nullable_uuid_string_array_uses_vectorized_path(self):
+        u1 = "11111111-1111-1111-1111-111111111111"
+        u2 = "22222222-2222-2222-2222-222222222222"
+        sliced = pa.array([u1, None, u2], type=pa.string()).slice(1)
+        with patch("engines.iceberg.arrow._parse_uuid_bytes") as spy_py:
+            out = cast_array_to_type(sliced, pa.uuid())
+        self.assertEqual(spy_py.call_count, 0)
+        self.assertEqual(out.null_count, 1)
+        self.assertIsNone(out[0].as_py())
+        self.assertEqual(str(out[1].as_py()), u2)
+
+    def test_deduplicate_keys_skips_groupby_for_zero_or_one_row_tables(self):
+        class _NoGroupByTable:
+            def __init__(self, inner: pa.Table):
+                self._inner = inner
+
+            def __len__(self):
+                return len(self._inner)
+
+            def select(self, cols):
+                return self._inner.select(cols)
+
+            def group_by(self, *args, **kwargs):
+                raise AssertionError("group_by should not be called for <= 1 rows")
+
+        for vals in ([], [42]):
+            tbl = pa.table({"id": pa.array(vals, type=pa.int32()), "v": pa.array(vals, type=pa.int32())})
+            out = deduplicate_keys(_NoGroupByTable(tbl), ["id"])
+            self.assertEqual(out.column_names, ["id"])
+            self.assertEqual(out["id"].to_pylist(), vals)
 
 
 if __name__ == "__main__":

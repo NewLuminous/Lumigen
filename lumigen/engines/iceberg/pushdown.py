@@ -118,6 +118,8 @@ def _freeze_key_val(val: t.Any) -> t.Any:
 
 def deduplicate_keys(df: pa.Table, join_cols: t.List[str]) -> pa.Table:
     key_tbl = df.select(join_cols)
+    if len(key_tbl) <= 1:
+        return key_tbl
     if any(pa.types.is_nested(field.type) for field in key_tbl.schema):
         seen: t.Set[t.Tuple[t.Any, ...]] = set()
         keep_indices: t.List[int] = []
@@ -534,7 +536,9 @@ def _coerce_int_for_col(v: int, col_type: IcebergType) -> t.Tuple[bool, t.Any]:
 def _parse_iso_timestamp_naive(raw: str) -> t.Optional[str]:
     """Parses naive ISO-8601 timestamps matching DuckDB's (' ', 'T', 't') date-time separator rules."""
     s = raw.strip()
-    if len(s) > 10 and s[10] not in (" ", "T", "t"):
+    if "," in s or len(s) < 10 or s[4] != "-" or s[7] != "-":
+        return None
+    if len(s) > 10 and (s[10] not in (" ", "T", "t") or ":" not in s[11:]):
         return None
     try:
         dt = datetime.datetime.fromisoformat(s)
@@ -546,7 +550,7 @@ def _parse_iso_timestamp_naive(raw: str) -> t.Optional[str]:
 def _parse_iso_time_duckdb(raw: str) -> t.Optional[str]:
     """Parses naive HH:MM[:SS[.ffffff]] times matching DuckDB rules (rejects '12', '120000', 'T12:00:00')."""
     s = raw.strip()
-    if ":" not in s or not s[0].isdigit():
+    if "," in s or ":" not in s or not s[0].isdigit() or s.startswith("24:"):
         return None
     try:
         tm = datetime.time.fromisoformat(s)
@@ -556,9 +560,9 @@ def _parse_iso_time_duckdb(raw: str) -> t.Optional[str]:
 
 
 def _parse_uuid_duckdb(raw: str) -> t.Optional[UUID]:
-    """Parses UUID strings matching DuckDB rules (rejects URN 'urn:uuid:...' forms)."""
+    """Parses UUID strings matching DuckDB rules (rejects prefixed 'urn:...' / 'uuid:...' forms)."""
     s = raw.strip()
-    if s.lower().startswith("urn:"):
+    if ":" in s:
         return None
     try:
         return UUID(s)

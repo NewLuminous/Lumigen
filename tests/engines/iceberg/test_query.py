@@ -1587,7 +1587,7 @@ class TestDuckDBQueryEngine(IcebergTestCase):
         rewrite_float_nan_comparisons(ast, float_cols_by_alias={"t": {"f"}}, all_cols_by_alias={"t": {"f"}})
         sql = ast.sql(IcebergDuckDB)
         self.assertEqual(sql.count("LIST_TRANSFORM"), 1)
-        self.assertEqual(sql.count("ISNAN"), 2)
+        self.assertEqual(sql.count("ISNAN"), 1)
 
     def test_register_batch_stream_batches_spilled_inserts(self):
         schema = pa.schema([("id", pa.int32()), ("val", pa.string())])
@@ -2345,6 +2345,319 @@ class TestDuckDBQueryEngine(IcebergTestCase):
         quals, pred = captured_results[0]
         self.assertEqual(quals, ("db", "push_qual"))
         self.assertIsNotNone(pred)
+
+    def test_register_tables_struct_ref_respects_inner_subquery_and_alias_shadowing(self):
+        self.cursor.execute("CREATE TABLE db.t_q1 (id INT, s STRUCT<a: INT>)")
+        self.cursor.execute("INSERT INTO db.t_q1 VALUES (1, STRUCT(10 AS a))")
+        self.cursor.execute("CREATE TABLE db.other_q1 (s STRUCT<a: INT>)")
+        self.cursor.execute("INSERT INTO db.other_q1 VALUES (STRUCT(99 AS a))")
+
+        with self.subTest("subquery_alias_wrong_result"):
+            self.cursor.execute(
+                "SELECT db.t_q1.id, db.t_q1.s.a, "
+                "(SELECT t_q1.s.a FROM (SELECT STRUCT(99 AS a) AS s) AS t_q1) AS inner_a "
+                "FROM db.t_q1"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1, 10, 99)])
+
+        with self.subTest("subquery_alias_pruned_outer_crash"):
+            self.cursor.execute(
+                "SELECT db.t_q1.id, (SELECT t_q1.s.a FROM (SELECT STRUCT(99 AS a) AS s) AS t_q1) AS inner_a "
+                "FROM db.t_q1"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1, 99)])
+
+        with self.subTest("aliased_physical_table_shadow"):
+            self.cursor.execute(
+                "SELECT db.t_q1.id, db.t_q1.s.a, (SELECT t_q1.s.a FROM db.other_q1 AS t_q1) AS inner_a "
+                "FROM db.t_q1"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1, 10, 99)])
+
+    def test_view_expansion_outer_qualified_ref_not_shadowed_by_inner_aliased_table(self):
+        self.cursor.execute("CREATE TABLE db.base_q2 (id INT)")
+        self.cursor.execute("CREATE TABLE db.other_q2 (id INT)")
+        self.cursor.execute("INSERT INTO db.base_q2 VALUES (1), (2)")
+        self.cursor.execute("INSERT INTO db.other_q2 VALUES (1)")
+        self.cursor.execute("CREATE VIEW db.v_q2 AS SELECT id FROM db.base_q2")
+
+        self.cursor.execute(
+            "SELECT db.v_q2.id FROM db.v_q2 "
+            "WHERE EXISTS (SELECT 1 FROM db.other_q2 AS v_q2 WHERE db.v_q2.id = v_q2.id)"
+        )
+        self.assertEqual(self.cursor.fetchall(), [(1,)])
+
+    def test_canonical_table_id_case_insensitive_catalog_and_default_namespace_cache_invalidation(self):
+        with self.subTest("canonical_table_id_case_insensitive"):
+            cur_lc = self.make_cursor(lowercase_identifiers=True)
+            try:
+                class _FakeTbl:
+                    def name(self):
+                        return ("DEFAULT", "db", "t1")
+
+                self.assertEqual(
+                    cur_lc._query.canonical_table_id(_FakeTbl()),
+                    cur_lc._query.strip_catalog_prefix("DEFAULT.db.t1"),
+                )
+            finally:
+                cur_lc.close()
+
+        with self.subTest("default_namespace_setter_invalidates_unqualified_cache"):
+            self.catalog.create_namespace("db2")
+            self.cursor.execute("CREATE TABLE db.same_t (id INT)")
+            self.cursor.execute("INSERT INTO db.same_t VALUES (111)")
+            self.cursor.execute("CREATE TABLE db2.same_t (id INT)")
+            self.cursor.execute("INSERT INTO db2.same_t VALUES (222)")
+
+            qe = self.cursor._query
+            prev_ns = qe.default_namespace
+            try:
+                qe.clear_caches()
+                qe.default_namespace = "db"
+                self.assertEqual(qe.load_table("same_t").name(), ("db", "same_t"))
+                qe.default_namespace = "db2"
+                self.assertEqual(qe.load_table("same_t").name(), ("db2", "same_t"))
+            finally:
+                qe.default_namespace = prev_ns
+
+    def test_nan_rewrite_within_group_and_quantile_non_numeric_do_not_crash(self):
+        self.cursor.execute("CREATE TABLE db.nan_wg (s STRING, f DOUBLE, ts1 TIMESTAMP, ts2 TIMESTAMP)")
+        self.cursor.execute(
+            "INSERT INTO db.nan_wg VALUES "
+            "('z', CAST('NaN' AS DOUBLE), TIMESTAMP '2025-01-02 00:00:00', TIMESTAMP '2025-01-01 00:00:00'), "
+            "('b', 10.0, TIMESTAMP '2025-01-03 00:00:00', TIMESTAMP '2025-01-01 00:00:00')"
+        )
+        cases = (
+            ("listagg", "SELECT LISTAGG(s, ',') WITHIN GROUP (ORDER BY f) > 'a' FROM db.nan_wg", [(True,)]),
+            ("array_agg", "SELECT ARRAY_AGG(s) WITHIN GROUP (ORDER BY f) > ARRAY('a') FROM db.nan_wg", [(True,)]),
+            (
+                "quantile_timestamp_interval",
+                "SELECT (QUANTILE_DISC(ts1, 0.5) - QUANTILE_DISC(ts2, 0.5)) / 2 > INTERVAL '1' HOUR FROM db.nan_wg",
+                [(True,)],
+            ),
+        )
+        for name, sql, expected in cases:
+            with self.subTest(name):
+                self.cursor.execute(sql)
+                self.assertEqual(self.cursor.fetchall(), expected)
+
+    def test_nan_rewrite_parenthesized_union_and_cte_branches(self):
+        self.cursor.execute("CREATE TABLE db.nan_pu (s STRING, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.nan_pu VALUES ('z', CAST('NaN' AS DOUBLE)), ('b', 10.0)")
+
+        with self.subTest("union_widens_float_and_varchar"):
+            self.cursor.execute(
+                "SELECT u.x FROM (SELECT f AS x FROM db.nan_pu UNION ALL (SELECT s AS x FROM db.nan_pu LIMIT 1)) u "
+                "WHERE u.x > 'a'"
+            )
+            self.assertGreaterEqual(len(self.cursor.fetchall()), 1)
+
+        with self.subTest("both_branches_parenthesized_float"):
+            self.cursor.execute(
+                "SELECT u.f FROM ((SELECT f FROM db.nan_pu LIMIT 5) UNION ALL (SELECT f FROM db.nan_pu LIMIT 5)) u "
+                "WHERE u.f > 1.0"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(10.0,), (10.0,)])
+
+        with self.subTest("double_paren_cte"):
+            self.cursor.execute("WITH c AS ((SELECT f FROM db.nan_pu LIMIT 5)) SELECT f FROM c WHERE f > 1.0")
+            self.assertEqual(self.cursor.fetchall(), [(10.0,)])
+
+    def test_nan_rewrite_select_subquery_referencing_from_subquery(self):
+        self.cursor.execute("CREATE TABLE db.nan_subord (id INT, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.nan_subord VALUES (1, CAST('NaN' AS DOUBLE)), (2, 10.0)")
+
+        with self.subTest("select_subquery_string_shadows_outer_float"):
+            self.cursor.execute(
+                "SELECT t.id FROM db.nan_subord t "
+                "WHERE EXISTS (SELECT (SELECT f) > 'a' FROM (SELECT 'hello' AS f) sub) ORDER BY t.id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1,), (2,)])
+
+        with self.subTest("select_subquery_float_from_subquery"):
+            self.cursor.execute(
+                "SELECT sub.id, (SELECT sub.x) > 1.0 FROM (SELECT id, f AS x FROM db.nan_subord) sub ORDER BY sub.id"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(1, False), (2, True)])
+
+    def test_nan_rewrite_pivot_unpivot_on_subquery_and_unpivot_as_labels(self):
+        self.cursor.execute("CREATE TABLE db.nan_pivsub (id INT, kind STRING, f DOUBLE, f2 DOUBLE)")
+        self.cursor.execute(
+            "INSERT INTO db.nan_pivsub VALUES (1, 'a', CAST('NaN' AS DOUBLE), 1.0), (2, 'b', 10.0, 20.0)"
+        )
+        cases = (
+            (
+                "unpivot_subquery_for_col_reusing_float_name",
+                "SELECT id, f FROM (SELECT id, f FROM db.nan_pivsub) sub UNPIVOT (val FOR f IN (f)) WHERE f > 'a' ORDER BY id",
+                [(1, "f"), (2, "f")],
+            ),
+            (
+                "unpivot_subquery_float_values",
+                "SELECT id, val FROM (SELECT id, f, f2 FROM db.nan_pivsub) sub "
+                "UNPIVOT (val FOR col IN (f, f2)) WHERE val > 5.0 ORDER BY id, val",
+                [(2, 10.0), (2, 20.0)],
+            ),
+            (
+                "pivot_subquery_float_values",
+                "SELECT id, a FROM (SELECT id, kind, f FROM db.nan_pivsub) sub "
+                "PIVOT (MAX(f) FOR kind IN ('a', 'b')) WHERE a > 5.0",
+                [],
+            ),
+            (
+                "unpivot_with_as_labels",
+                "SELECT id, val FROM db.nan_pivsub UNPIVOT (val FOR col IN (f AS 'c1', f2 AS 'c2')) "
+                "WHERE val > 5.0 ORDER BY id, val",
+                [(2, 10.0), (2, 20.0)],
+            ),
+        )
+        for name, sql, expected in cases:
+            with self.subTest(name):
+                self.cursor.execute(sql)
+                self.assertEqual(self.cursor.fetchall(), expected)
+
+    def test_nan_rewrite_having_anonymous_agg_inline_and_rename_swap(self):
+        self.cursor.execute(
+            "CREATE TABLE db.nan_misc (id INT, s STRING, f DOUBLE, st_arr ARRAY<STRUCT<z: DOUBLE, a: STRING>>)"
+        )
+        self.cursor.execute(
+            "INSERT INTO db.nan_misc VALUES "
+            "(1, 'z', CAST('NaN' AS DOUBLE), ARRAY(named_struct('z', CAST('NaN' AS DOUBLE), 'a', 'z'))), "
+            "(2, 'b', 10.0, ARRAY(named_struct('z', 10.0, 'a', 'b')))"
+        )
+        with self.subTest("having_anonymous_agg_string_not_shadowed"):
+            self.cursor.execute("SELECT MAX(f) AS s FROM db.nan_misc GROUP BY id HAVING QUANTILE_DISC(s, 0.5) > 'a'")
+            self.assertEqual(len(self.cursor.fetchall()), 2)
+
+        with self.subTest("having_anonymous_agg_float_not_shadowed"):
+            self.cursor.execute("SELECT s AS f FROM db.nan_misc GROUP BY s HAVING FSUM(f) > 1.0")
+            self.assertEqual(self.cursor.fetchall(), [("b",)])
+
+        with self.subTest("lateral_view_inline_positional"):
+            self.cursor.execute(
+                "SELECT id, col0, col1 FROM db.nan_misc LATERAL VIEW INLINE(st_arr) e AS col0, col1 "
+                "WHERE col0 > 1.0 AND col1 > 'a'"
+            )
+            self.assertEqual(self.cursor.fetchall(), [(2, 10.0, "b")])
+
+        with self.subTest("select_star_rename_swap"):
+            self.cursor.execute(
+                "SELECT sub.f, sub.s FROM (SELECT * RENAME (f AS s, s AS f) FROM db.nan_misc) sub "
+                "WHERE sub.f > 'a' AND sub.s > 1.0"
+            )
+            self.assertEqual(self.cursor.fetchall(), [("b", 10.0)])
+
+    def test_nan_rewrite_nested_quantified_arithmetic_and_float_functions(self):
+        self.cursor.execute("CREATE TABLE db.nan_arith (id INT, grp INT, s STRING, f DOUBLE)")
+        self.cursor.execute("INSERT INTO db.nan_arith VALUES (1, 1, 'z', CAST('NaN' AS DOUBLE)), (2, 2, 'b', 10.0)")
+        cases = (
+            ("nested_any_in_case", "SELECT id FROM db.nan_arith WHERE (CASE WHEN id = ANY (SELECT 1) THEN f ELSE 0.0 END) > 1.0", []),
+            ("sum_div_count", "SELECT grp FROM db.nan_arith GROUP BY grp HAVING SUM(f) / COUNT(*) > 1.0", [(2,)]),
+            ("float_plus_length", "SELECT id FROM db.nan_arith WHERE f + LENGTH(s) > 1.0", [(2,)]),
+            ("float_plus_hugeint", "SELECT id FROM db.nan_arith WHERE (f + CAST(1 AS HUGEINT)) > 0.0", [(2,)]),
+            ("try_divide", "SELECT id FROM db.nan_arith WHERE TRY_DIVIDE(f, 2.0) > 1.0", [(2,)]),
+            ("int_div", "SELECT id FROM db.nan_arith WHERE (f DIV 1) > 0", [(2,)]),
+            ("try_fn", "SELECT id FROM db.nan_arith WHERE TRY(f + 1.0) > 0.0", [(2,)]),
+            ("mean_fn", "SELECT grp FROM db.nan_arith GROUP BY grp HAVING MEAN(f) > 1.0", [(2,)]),
+            (
+                "values_with_subquery",
+                "WITH v(x) AS (VALUES ((SELECT f FROM db.nan_arith WHERE id = 1 LIMIT 1))) SELECT x FROM v WHERE x > 1.0",
+                [],
+            ),
+        )
+        for name, sql, expected in cases:
+            with self.subTest(name):
+                self.cursor.execute(sql)
+                self.assertEqual(self.cursor.fetchall(), expected)
+
+    def test_has_cached_table_skips_namespace_exists_and_register_batch_stream_casts_directly(self):
+        self.catalog.create_namespace(("db", "sub_s32"))
+        self.cursor.execute("CREATE TABLE db.sub_s32.t (id INT)")
+        qe = self.cursor._query
+        qe.load_table("db.sub_s32.t")
+
+        with patch.object(self.catalog, "namespace_exists", wraps=self.catalog.namespace_exists) as spy_ns:
+            self.assertTrue(qe.has_cached_table("db.sub_s32.t"))
+        self.assertEqual(spy_ns.call_count, 0)
+
+        real_batch = pa.record_batch([pa.array([1, 2], type=pa.int32())], names=["id"])
+        cast_calls = 0
+
+        class _SpyBatch:
+            def __init__(self, inner: pa.RecordBatch):
+                self._inner = inner
+
+            @property
+            def num_rows(self):
+                return self._inner.num_rows
+
+            @property
+            def schema(self):
+                return self._inner.schema
+
+            @property
+            def nbytes(self):
+                return self._inner.nbytes
+
+            def cast(self, target_schema):
+                nonlocal cast_calls
+                cast_calls += 1
+                return self._inner.cast(target_schema)
+
+        target_schema = pa.schema([pa.field("id", pa.int64())])
+        qe.register_batch_stream("cast_stream_s32", target_schema, [_SpyBatch(real_batch)])
+        self.assertEqual(cast_calls, 1)
+        self.assertEqual(qe.conn.execute('SELECT id FROM "cast_stream_s32" ORDER BY id').fetchall(), [(1,), (2,)])
+
+    def test_nan_rewrite_caches_relation_sources_and_skips_lambda_walk_without_lambdas(self):
+        from engines.iceberg.nan_rewrite import _FloatNaNRewriter
+
+        ast = parse_one(
+            "SELECT f FROM db.t WHERE f > 1.0 AND f < 10.0 AND (f + 1.0) > 2.0 AND (f * 2.0) < 5.0",
+            read=Iceberg,
+        )
+        rw = _FloatNaNRewriter(ast, float_cols_by_alias={"t": {"f"}}, all_cols_by_alias={"t": {"f"}})
+        lambda_checks = 0
+
+        def _spy_resolve_lambda(name_lower, ref_node, start_scope):
+            nonlocal lambda_checks
+            if rw._has_lambdas:
+                lambda_checks += 1
+            return None
+
+        with (
+            patch.object(rw, "_resolve_lambda_param", side_effect=_spy_resolve_lambda),
+            patch.object(rw, "_compute_expr_struct_subpaths", wraps=rw._compute_expr_struct_subpaths) as spy_subpaths,
+        ):
+            rw.rewrite()
+        self.assertFalse(rw._has_lambdas)
+        self.assertEqual(lambda_checks, 0)
+        self.assertGreaterEqual(len(rw._rel_sources_cache), 1)
+        self.assertLessEqual(spy_subpaths.call_count, 2)
+
+    def test_nan_rewrite_quantified_all_any_scans_rhs_subquery_once(self):
+        from engines.iceberg.nan_rewrite import rewrite_float_nan_comparisons
+
+        for op_sql in (
+            "SELECT id FROM db.t WHERE f < ALL (SELECT v FROM db.q_rhs_s39)",
+            "SELECT id FROM db.t WHERE f > ANY (SELECT v FROM db.q_rhs_s39)",
+        ):
+            with self.subTest(op_sql=op_sql):
+                ast = parse_one(op_sql, read=Iceberg)
+                rewrite_float_nan_comparisons(
+                    ast,
+                    float_cols_by_alias={"t": {"f"}, "q_rhs_s39": {"v"}},
+                    all_cols_by_alias={"t": {"id", "f"}, "q_rhs_s39": {"v"}},
+                )
+                self.assertEqual(ast.sql(IcebergDuckDB).count("q_rhs_s39"), 1)
+
+        self.cursor.execute("CREATE TABLE db.q_lhs_s39 (id INT, f DOUBLE)")
+        self.cursor.execute("CREATE TABLE db.q_rhs_s39 (v DOUBLE)")
+        self.cursor.execute("INSERT INTO db.q_lhs_s39 VALUES (1, 1.0), (2, 10.0), (3, CAST('NaN' AS DOUBLE)), (4, NULL)")
+        self.cursor.execute("INSERT INTO db.q_rhs_s39 VALUES (5.0), (CAST('NaN' AS DOUBLE)), (NULL)")
+        self.cursor.execute("SELECT id, f < ALL (SELECT v FROM db.q_rhs_s39) FROM db.q_lhs_s39 ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, False), (2, False), (3, False), (4, None)])
+        self.cursor.execute("SELECT id, f < ANY (SELECT v FROM db.q_rhs_s39) FROM db.q_lhs_s39 ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, True), (2, None), (3, None), (4, None)])
 
 
 if __name__ == "__main__":

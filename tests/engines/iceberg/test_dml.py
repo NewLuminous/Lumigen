@@ -13,7 +13,7 @@ from pyiceberg.expressions import AlwaysTrue
 from pyiceberg.partitioning import PartitionSpec, PartitionField
 from pyiceberg.schema import Schema
 from pyiceberg.transforms import IdentityTransform
-from pyiceberg.types import DoubleType, IntegerType, LongType, NestedField, StringType, UUIDType
+from pyiceberg.types import DoubleType, IntegerType, LongType, NestedField, StringType, StructType, UUIDType
 
 from engines.iceberg.arrow import align_arrow_table_to_schema
 from engines.iceberg.dialect import Iceberg, IcebergDuckDB
@@ -2391,6 +2391,175 @@ class TestIcebergDML(IcebergTestCase):
         rids = [rid for batch in bs.iter_set_batches(16) for rid in batch.column("rid").to_pylist()]
         self.assertEqual(rids, [0, 15, 17, 100])
         self.assertFalse(bs.check_and_mark([17]))
+
+    def test_merge_decimal_target_vs_double_source_preserves_duckdb_widening(self):
+        self.cursor.execute("CREATE TABLE db.m_dec (id INT, d DECIMAL(38, 0), v STRING)")
+        self.cursor.execute("INSERT INTO db.m_dec VALUES (1, 10000000000000000001, 'old1'), (2, 10000000000000000000, 'old2')")
+        self.cursor.execute(
+            "MERGE INTO db.m_dec t USING (SELECT CAST(1e19 AS DOUBLE) AS d, 'new' AS v) s "
+            "ON t.d = s.d WHEN MATCHED THEN UPDATE SET v = s.v"
+        )
+        self.cursor.execute("SELECT id, v FROM db.m_dec ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, "new"), (2, "new")])
+
+    def test_insert_into_uuid_partitioned_table_succeeds(self):
+        self.cursor.execute("CREATE TABLE db.uuid_part_ins (id INT, u UUID) PARTITIONED BY (u)")
+        self.cursor.execute("INSERT INTO db.uuid_part_ins VALUES (1, '11111111-1111-1111-1111-111111111111')")
+        self.cursor.execute("SELECT id, CAST(u AS STRING) FROM db.uuid_part_ins")
+        self.assertEqual(self.cursor.fetchall(), [(1, "11111111-1111-1111-1111-111111111111")])
+
+    def test_decimal_default_small_magnitude_preserves_full_precision(self):
+        self.cursor.execute("CREATE TABLE db.dec38_prec (id INT)")
+        self.cursor.execute("ALTER TABLE db.dec38_prec ADD COLUMN d DECIMAL(38, 25) DEFAULT 0.0000001234567890123456789")
+        self.cursor.execute("INSERT INTO db.dec38_prec VALUES (1, NULL)")
+        self.cursor.execute("UPDATE db.dec38_prec SET d = DEFAULT WHERE id = 1")
+        self.cursor.execute("SELECT id, d FROM db.dec38_prec")
+        self.assertEqual(self.cursor.fetchall(), [(1, Decimal("0.0000001234567890123456789"))])
+
+    def test_dml_on_table_with_nested_struct_primary_key(self):
+        schema = Schema(
+            NestedField(1, "s", StructType(NestedField(2, "id", IntegerType(), required=True)), required=True),
+            NestedField(3, "val", StringType(), required=False),
+            identifier_field_ids=[2],
+        )
+        self.catalog.create_table("db.nested_pk", schema=schema)
+        self.cursor.execute("INSERT INTO db.nested_pk VALUES (STRUCT(1 AS id), 'a'), (STRUCT(2 AS id), 'b')")
+
+        with self.subTest("update"):
+            self.cursor.execute("UPDATE db.nested_pk SET val = 'updated' WHERE val || '' = 'a'")
+            self.cursor.execute("SELECT s.id, val FROM db.nested_pk ORDER BY s.id")
+            self.assertEqual(self.cursor.fetchall(), [(1, "updated"), (2, "b")])
+
+        with self.subTest("merge"):
+            self.cursor.execute(
+                "MERGE INTO db.nested_pk t USING (SELECT 1 AS id, 'merged' AS val) src "
+                "ON t.s.id = src.id WHEN MATCHED THEN UPDATE SET val = src.val"
+            )
+            self.cursor.execute("SELECT s.id, val FROM db.nested_pk ORDER BY s.id")
+            self.assertEqual(self.cursor.fetchall(), [(1, "merged"), (2, "b")])
+
+        with self.subTest("delete"):
+            self.cursor.execute("DELETE FROM db.nested_pk WHERE val || '' = 'b'")
+            self.cursor.execute("SELECT s.id, val FROM db.nested_pk ORDER BY s.id")
+            self.assertEqual(self.cursor.fetchall(), [(1, "merged")])
+
+    def test_merge_colliding_alias_with_four_part_struct_reference(self):
+        self.cursor.execute("CREATE TABLE db.items_m4 (id INT, s STRUCT<a: STRUCT<b: INT>>)")
+        self.cursor.execute("INSERT INTO db.items_m4 VALUES (1, STRUCT(STRUCT(10 AS b) AS a))")
+        self.cursor.execute(
+            "MERGE INTO db.items_m4 "
+            "USING (SELECT 1 AS id, STRUCT(STRUCT(99 AS b) AS a) AS s) AS items_m4 "
+            "ON db.items_m4.id = items_m4.id "
+            "WHEN MATCHED AND items_m4.s.a.b > 0 THEN UPDATE SET s = items_m4.s"
+        )
+        self.cursor.execute("SELECT s.a.b FROM db.items_m4")
+        self.assertEqual(self.cursor.fetchall(), [(99,)])
+
+    def test_insert_overwrite_partition_mixed_null_property_and_predicate(self):
+        self.cursor.execute("CREATE TABLE db.p_null_mix (id INT, p STRING)")
+        self.cursor.execute("INSERT INTO db.p_null_mix VALUES (10, NULL), (2, NULL), (10, 'x')")
+        self.cursor.execute("INSERT OVERWRITE db.p_null_mix PARTITION (p = NULL, id > 5) VALUES (20, NULL)")
+        self.cursor.execute("SELECT id, p FROM db.p_null_mix ORDER BY id, p")
+        self.assertEqual(self.cursor.fetchall(), [(2, None), (10, "x"), (20, None)])
+
+    def test_insert_merged_with_clauses_preserves_outer_cte_dependency_when_shadowed(self):
+        self.cursor.execute("CREATE TABLE db.cte_shadow_m (x INT)")
+        self.cursor.execute(
+            "WITH a AS (SELECT 1 AS x), b AS (SELECT x FROM a) "
+            "INSERT INTO db.cte_shadow_m "
+            "WITH a AS (SELECT 100 AS x) "
+            "SELECT a.x + b.x FROM a, b"
+        )
+        self.cursor.execute("SELECT x FROM db.cte_shadow_m")
+        self.assertEqual(self.cursor.fetchall(), [(101,)])
+
+    def test_full_cow_update_rejects_fractional_float_to_bigint_consistently_with_keyed_update(self):
+        self.cursor.execute("CREATE TABLE db.t_keyed_frac (id INT, big BIGINT)")
+        self.cursor.execute("INSERT INTO db.t_keyed_frac VALUES (1, 10), (2, 20)")
+        self.cursor.execute("CREATE TABLE db.t_cow_frac (id INT, big BIGINT, tags ARRAY<INT>)")
+        self.cursor.execute("INSERT INTO db.t_cow_frac VALUES (1, 9007199254740993, [1]), (2, 20, [2])")
+
+        with self.assertRaises(pa.ArrowInvalid):
+            self.cursor.execute("UPDATE db.t_keyed_frac SET big = CAST(1.5 AS DOUBLE) WHERE id = 2")
+
+        with self.assertRaises(pa.ArrowInvalid):
+            self.cursor.execute("UPDATE db.t_cow_frac SET big = CAST(1.5 AS DOUBLE) WHERE len(tags) = 1 AND id = 2")
+
+    def test_merge_empty_source_still_validates_when_target_columns(self):
+        self.cursor.execute("CREATE TABLE db.m_empty_val (id INT, val INT)")
+        with self.assertRaises(ValueError):
+            self.cursor.execute(
+                "MERGE INTO db.m_empty_val t USING (SELECT 1 AS id WHERE 1 = 0) s "
+                "ON t.id = s.id WHEN MATCHED THEN UPDATE SET nonexistent_col = 1"
+            )
+
+    def test_merge_fused_group_compacts_keys_during_multi_batch_streaming(self):
+        self.cursor.execute("CREATE TABLE db.m_compact_s34 (id INT, val INT)")
+        rows_sql = ", ".join(f"({i}, {i})" for i in range(65))
+        self.cursor.execute(f"INSERT INTO db.m_compact_s34 VALUES {rows_sql}")
+        prev_batch_size = self.cursor._dml.batch_size
+        self.cursor._dml.batch_size = 1
+        try:
+            with patch("engines.iceberg.dml.deduplicate_keys", wraps=deduplicate_keys) as spy_dedup:
+                self.cursor.execute(
+                    f"MERGE INTO db.m_compact_s34 t "
+                    f"USING (SELECT s.id, s.val + 10 AS val FROM db.m_compact_s34 s) s "
+                    f"ON t.id = s.id "
+                    f"WHEN MATCHED THEN UPDATE SET val = s.val"
+                )
+            # 65 batches at batch_size=1 compacts twice mid-stream (>= 32 chunks) + final force=True compaction
+            self.assertGreaterEqual(spy_dedup.call_count, 3)
+        finally:
+            self.cursor._dml.batch_size = prev_batch_size
+
+    def test_full_cow_update_widening_scans_parquet_once(self):
+        self.cursor.execute("CREATE TABLE db.t_cow_s35 (id INT, big BIGINT, tags ARRAY<INT>)")
+        self.cursor.execute("INSERT INTO db.t_cow_s35 VALUES (1, 9007199254740993, [1]), (2, 20, [2])")
+        schema_only_false_calls = 0
+        orig_bsr = self.cursor._query.build_select_relation
+
+        def _spy_bsr(*args, **kwargs):
+            nonlocal schema_only_false_calls
+            if not kwargs.get("schema_only", False):
+                schema_only_false_calls += 1
+            return orig_bsr(*args, **kwargs)
+
+        with patch.object(self.cursor._query, "build_select_relation", side_effect=_spy_bsr):
+            self.cursor.execute("UPDATE db.t_cow_s35 SET big = CAST(99 AS DOUBLE) WHERE len(tags) = 1 AND id = 2")
+        self.assertEqual(schema_only_false_calls, 1)
+        self.cursor.execute("SELECT id, big FROM db.t_cow_s35 ORDER BY id")
+        self.assertEqual(self.cursor.fetchall(), [(1, 9007199254740993), (2, 99)])
+
+    def test_collect_keyless_merge_survivors_uses_semi_join(self):
+        self.cursor.execute("CREATE TABLE db.m_surv_s36 (id INT, val STRING)")
+        self.cursor.execute("INSERT INTO db.m_surv_s36 VALUES (1, 'a'), (1, 'b'), (2, 'c')")
+        real_conn = self.cursor._query._duckdb_conn
+        sql_calls = []
+
+        class _SpyConn:
+            def sql(self, query, *args, **kwargs):
+                sql_calls.append(query)
+                return real_conn.sql(query, *args, **kwargs)
+
+            def __getattr__(self, item):
+                return getattr(real_conn, item)
+
+        self.cursor._query._duckdb_conn = _SpyConn()
+        try:
+            self.cursor.execute(
+                "MERGE INTO db.m_surv_s36 t USING (SELECT 1 AS id) s "
+                "ON t.id = s.id "
+                "WHEN MATCHED AND t.val = 'a' THEN DELETE"
+            )
+        finally:
+            self.cursor._query._duckdb_conn = real_conn
+
+        surv_sqls = [q for q in sql_calls if "__mkeys_" in q]
+        self.assertEqual(len(surv_sqls), 1)
+        self.assertIn("SEMI JOIN", surv_sqls[0])
+        self.assertNotIn("INNER JOIN", surv_sqls[0])
+        self.cursor.execute("SELECT id, val FROM db.m_surv_s36 ORDER BY id, val")
+        self.assertEqual(self.cursor.fetchall(), [(1, "b"), (2, "c")])
 
 
 if __name__ == "__main__":

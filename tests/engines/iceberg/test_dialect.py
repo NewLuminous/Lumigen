@@ -130,6 +130,16 @@ class TestIcebergDialect(unittest.TestCase):
         cols = [c.name for c in dec_ast.find_all(exp.Column)]
         self.assertIn("fixed", cols)
 
+    def test_timestamp_precision_without_time_zone_and_generator_round_trip(self):
+        with self.subTest("timestamp_precision_without_tz"):
+            dt = parse_one("TIMESTAMP(6) WITHOUT TIME ZONE", into=exp.DataType, dialect=Iceberg)
+            self.assertEqual(Iceberg.to_pyiceberg_type_str(dt), "timestamp")
+
+        with self.subTest("generator_timestamp_round_trip"):
+            dt = exp.DataType(this=exp.DataType.Type.TIMESTAMP)
+            reparsed = parse_one(dt.sql(dialect=Iceberg), into=exp.DataType, dialect=Iceberg)
+            self.assertEqual(Iceberg.to_pyiceberg_type_str(reparsed), "timestamp")
+
 
 if __name__ == "__main__":
     unittest.main()

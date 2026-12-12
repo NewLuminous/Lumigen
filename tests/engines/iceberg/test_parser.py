@@ -792,6 +792,108 @@ class TestIcebergSQLParser(unittest.TestCase):
                 ],
             )
 
+    def test_parse_schema_and_drop_3_part_namespace_preserves_leading_segment(self):
+        meta = IcebergSQLParser.parse_create_database("CREATE SCHEMA org.team.sub", Iceberg)
+        self.assertEqual(meta.namespace, "org.team.sub")
+
+        drop_ast = parse_one("DROP SCHEMA staging.team.sub CASCADE", dialect=Iceberg)
+        self.assertEqual(IcebergSQLParser.extract_table_name(drop_ast.this, Iceberg), "staging.team.sub")
+
+    def test_parse_alter_table_combined_column_action_preserves_comment(self):
+        cases = (
+            (
+                "ALTER TABLE db.t ALTER COLUMN a TYPE BIGINT COMMENT 'doc'",
+                [UpdateColumnAction(path="a", field_type=LongType(), doc="doc")],
+            ),
+            (
+                "ALTER TABLE db.t ALTER COLUMN a SET NOT NULL COMMENT 'req'",
+                [UpdateColumnAction(path="a", required=True, doc="req")],
+            ),
+            (
+                "ALTER TABLE db.t ALTER COLUMN a DROP NOT NULL COMMENT 'opt'",
+                [UpdateColumnAction(path="a", required=False, doc="opt")],
+            ),
+        )
+        for sql, expected in cases:
+            with self.subTest(sql=sql):
+                meta = IcebergSQLParser.parse_alter_table(sql, Iceberg)
+                self.assertEqual(meta.schema_actions, expected)
+
+    def test_parse_alter_table_rejects_unsupported_set_location_fileformat_and_modify_default(self):
+        for sql in (
+            "ALTER TABLE db.t SET LOCATION '/tmp/new_loc'",
+            "ALTER TABLE db.t SET FILEFORMAT PARQUET",
+            "ALTER TABLE db.t MODIFY COLUMN x INT DEFAULT 5",
+            "ALTER TABLE db.t CHANGE COLUMN x y INT DEFAULT 5",
+        ):
+            with self.subTest(sql=sql):
+                with self.assertRaises((NotImplementedError, ValueError)):
+                    IcebergSQLParser.parse_alter_table(sql, Iceberg)
+
+    def test_parse_create_table_partitioned_by_date_transform(self):
+        ast = parse_one("CREATE TABLE db.t (ts TIMESTAMP) PARTITIONED BY (date(ts))", dialect=Iceberg)
+        meta = IcebergSQLParser.parse_create_table(ast, Iceberg)
+        self.assertEqual(len(meta.partition_spec.fields), 1)
+        self.assertEqual(meta.partition_spec.fields[0].transform, DayTransform())
+
+    def test_extract_literal_value_try_cast_edge_cases_and_invalid_cast(self):
+        with self.subTest("try_cast_bool_to_int"):
+            self.assertEqual(
+                IcebergSQLParser.extract_literal_value(parse_one("TRY_CAST(TRUE AS INT)", dialect=Iceberg)),
+                1,
+            )
+
+        with self.subTest("cast_bool_to_int"):
+            val = IcebergSQLParser.extract_literal_value(parse_one("CAST(TRUE AS INT)", dialect=Iceberg))
+            self.assertIs(type(val), int)
+            self.assertEqual(val, 1)
+
+        with self.subTest("try_cast_invalid_temporal_and_uuid"):
+            for expr in (
+                "TRY_CAST('not-a-date' AS DATE)",
+                "TRY_CAST('bad' AS TIMESTAMP)",
+                "TRY_CAST('bad' AS TIME)",
+                "TRY_CAST('bad' AS UUID)",
+            ):
+                with self.subTest(expr=expr):
+                    self.assertIsNone(IcebergSQLParser.extract_literal_value(parse_one(expr, dialect=Iceberg)))
+
+        with self.subTest("try_cast_inf_to_int"):
+            self.assertIsNone(
+                IcebergSQLParser.extract_literal_value(
+                    parse_one("TRY_CAST(CAST('inf' AS DOUBLE) AS INT)", dialect=Iceberg)
+                )
+            )
+
+        with self.subTest("invalid_cast_raises"):
+            with self.assertRaises(ValueError):
+                IcebergSQLParser.extract_literal_value(parse_one("CAST('abc' AS INT)", dialect=Iceberg))
+
+    def test_parse_column_def_timestamptz_default_normalizes_trailing_z(self):
+        fields, _ = IcebergSQLParser.parse_schema(
+            parse_one(
+                "CREATE TABLE db.t (ts TIMESTAMP DEFAULT TIMESTAMP '2026-01-01 12:00:00Z')",
+                dialect=Iceberg,
+            ).this
+        )
+        self.assertIsNotNone(fields[0].initial_default)
+
+    def test_show_query_parsing_escaped_quotes_where_namespace_and_show_full_tables(self):
+        with self.subTest("escaped_single_quote_in_where"):
+            header, where_exp = IcebergSQLParser.split_show_where("SHOW TABLES WHERE table_name = 'a\\'b'")
+            self.assertEqual(header, "SHOW TABLES")
+            self.assertIsNotNone(where_exp)
+
+        with self.subTest("namespace_named_where"):
+            header, where_exp = IcebergSQLParser.split_show_where("SHOW TABLES IN db.where")
+            self.assertEqual(header, "SHOW TABLES IN db.where")
+            self.assertIsNone(where_exp)
+
+        with self.subTest("show_full_tables_nested_namespace"):
+            normalized = IcebergSQLParser.normalize_show_query("SHOW FULL TABLES IN ns1.ns2")
+            parsed = parse_one(normalized, dialect=Dialects.MYSQL)
+            self.assertIsNotNone(parsed.args.get("db"))
+
 
 if __name__ == "__main__":
     unittest.main()

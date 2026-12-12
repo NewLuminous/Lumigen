@@ -142,11 +142,12 @@ class IcebergCursor:
         self.close()
 
     def execute(self, query: str, df: t.Optional[DataFrame] = None, **kwargs) -> None:
-        self._clear_cursor_state()
         statements = IcebergSQLParser.split_sql_statements(query, self.dialect)
         if not statements:
+            self._clear_cursor_state()
             return
         if len(statements) > 1 and df is not None:
+            self._clear_cursor_state()
             raise ValueError("Passing a DataFrame 'df' is only supported for single SQL statements.")
         for stmt in statements:
             self._execute_single(stmt, df=df, **kwargs)
@@ -172,8 +173,8 @@ class IcebergCursor:
         if kw0 == "SHOW":
             self._last_df = self._ddl.execute_show(query)
             return
-        # CREATE DATABASE
-        if kw0 == "CREATE" and kw1 in ("DATABASE", "SCHEMA"):
+        # CREATE DATABASE / SCHEMA / NAMESPACE
+        if kw0 == "CREATE" and kw1 in ("DATABASE", "SCHEMA", "NAMESPACE"):
             self._ddl.execute_create_database(query, tokens=toks)
             return
         if kw0 == "ALTER":
@@ -181,13 +182,42 @@ class IcebergCursor:
                 self._ddl.execute_alter(query, tokens=toks)
                 return
             raise ValueError(f"Unsupported SQL statement: {query}")
+        if (
+            kw0 == "USE"
+            and kw1 == "NAMESPACE"
+            and len(toks) > 2
+            and query[toks[1].start : toks[1].start + 1] not in ('"', "'", "`")
+        ):
+            ns_expr = query[toks[1].end + 1 :].strip()
+            parsed_exp = IcebergSQLParser.parse_tokens(
+                tokenize(f"USE SCHEMA {ns_expr}", dialect=self.dialect),
+                f"USE SCHEMA {ns_expr}",
+                self.dialect,
+            )
+        else:
+            parsed_exp = IcebergSQLParser.parse_tokens(toks, query, self.dialect)
 
-        parsed_exp = IcebergSQLParser.parse_tokens(toks, query, self.dialect)
-
-        # USE DATABASE / SCHEMA
+        # USE DATABASE / SCHEMA / NAMESPACE
         if isinstance(parsed_exp, exp.Use):
+            use_kind = parsed_exp.args.get("kind")
+            if use_kind is not None:
+                kind_name = str(use_kind.name if hasattr(use_kind, "name") else use_kind).upper()
+                if kind_name not in ("DATABASE", "SCHEMA", "NAMESPACE"):
+                    raise NotImplementedError(f"USE {kind_name} is unsupported.")
+            use_target = parsed_exp.this
+            if (
+                use_kind is None
+                and isinstance(use_target, exp.Table)
+                and not use_target.db
+                and not use_target.catalog
+                and isinstance(use_target.this, exp.Identifier)
+                and not use_target.this.quoted
+                and use_target.name.upper() == "NAMESPACE"
+                and isinstance(use_target.args.get("alias"), exp.TableAlias)
+            ):
+                use_target = exp.Table(this=use_target.args["alias"].this)
             raw_ns = IcebergSQLParser.extract_table_name(
-                parsed_exp.this, dialect=self.dialect, lowercase=self._lowercase_identifiers
+                use_target, dialect=self.dialect, lowercase=self._lowercase_identifiers
             )
             self._query.default_namespace = self._query.strip_catalog_prefix(raw_ns, is_namespace=True)
             return
@@ -239,7 +269,12 @@ class IcebergCursor:
             # DDL operations
             is_ddl = True
             if isinstance(parsed_exp, exp.Create):
-                create_result = self._ddl.execute_create_table(parsed_exp, is_ctas=is_ctas, df=df)
+                create_result = self._ddl.execute_create_table(
+                    parsed_exp,
+                    is_ctas=is_ctas,
+                    df=df,
+                    in_explicit_txn=(not is_auto_commit and self._txn.is_active),
+                )
             elif isinstance(parsed_exp, exp.Drop):
                 self._ddl.execute_drop(parsed_exp)
             else:
@@ -285,7 +320,6 @@ class IcebergCursor:
                             parsed_exp,
                             target_table,
                             iceberg_tbl,
-                            is_ctas=is_ctas,
                             reader=create_result.reader,
                             df=df,
                             pa_table=create_result.pa_table,
@@ -509,11 +543,17 @@ class IcebergConnection:
             return False
         namespaces = (self.catalog.namespace_to_string(ns) for ns in self.catalog.list_namespaces() if ns)
         for ns in namespaces:
-            try:
-                if _try_exists(f"{ns}.{name}"):
-                    return True
-            except (NoSuchNamespaceError, ValueError):
-                continue
+            cands = (
+                (f"{ns}.{name}", f"{ns}.{name.lower()}")
+                if (not self.lowercase_identifiers and name != name.lower())
+                else (f"{ns}.{name}",)
+            )
+            for cand in cands:
+                try:
+                    if exists_fn(cand):
+                        return True
+                except (NoSuchNamespaceError, ValueError):
+                    continue
         return False
 
     def table_exists(self, table: str, namespace: t.Optional[str] = None) -> bool:

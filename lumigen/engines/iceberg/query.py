@@ -43,6 +43,7 @@ from engines.iceberg.arrow import (
 from engines.iceberg.dialect import IcebergDuckDB
 from engines.iceberg.nan_rewrite import (
     collect_schema_path_info,
+    collect_struct_field_orders,
     has_ordering_comparisons,
     rewrite_float_nan_comparisons,
 )
@@ -136,18 +137,19 @@ class DuckDBQueryEngine:
     ):
         self._catalog = catalog
         self._lowercase_identifiers = lowercase_identifiers
-        self.default_namespace = default_namespace
         self.dialect = dialect
         self.batch_size = batch_size
         self._duckdb_threads = validate_duckdb_threads(duckdb_threads)
         self._spill_threshold_bytes = spill_threshold_bytes
         self._txn: t.Optional[WAPTransactionManager] = None
 
+        self._default_namespace: t.Optional[str] = None
         self._namespaces_cache: t.Optional[t.List[str]] = None
         self._table_cache: t.Dict[str, PyIcebergTable] = {}
         self._missing_tables: t.Set[str] = set()
         self._canonical_id_cache: t.Dict[t.Tuple[str, ...], str] = {}
         self._view_cache: t.Dict[str, t.Optional[PyIcebergView]] = {}
+        self.default_namespace = default_namespace
 
         # Disable DuckDB's top_n optimizer so NULLS FIRST + LIMIT on Arrow scans never drops non-NULL rows
         duckdb_config: t.Dict[str, t.Any] = {"disabled_optimizers": "top_n"}
@@ -165,10 +167,18 @@ class DuckDBQueryEngine:
     @default_namespace.setter
     def default_namespace(self, value: t.Optional[str]) -> None:
         if value is None:
-            self._default_namespace = None
-            return
-        clean = self.strip_catalog_prefix(value, is_namespace=True)
-        self._default_namespace = clean.lower() if self._lowercase_identifiers else clean
+            new_ns = None
+        else:
+            clean = self.strip_catalog_prefix(value, is_namespace=True)
+            new_ns = clean.lower() if self._lowercase_identifiers else clean
+        if new_ns != self._default_namespace:
+            self._default_namespace = new_ns
+            for k in [k for k in self._table_cache if "." not in k]:
+                self._table_cache.pop(k, None)
+            for k in [k for k in self._view_cache if "." not in k]:
+                self._view_cache.pop(k, None)
+            for k in [k for k in self._missing_tables if "." not in k]:
+                self._missing_tables.discard(k)
 
     @property
     def conn(self) -> DuckDBPyConnection:
@@ -204,7 +214,13 @@ class DuckDBQueryEngine:
         if ident in self._canonical_id_cache:
             return self._canonical_id_cache[ident]
         resolved_ident = ident
-        if len(ident) > 2 and getattr(self._catalog, "name", None) == ident[0]:
+        catalog_name = getattr(self._catalog, "name", None)
+        catalog_matches = (
+            isinstance(catalog_name, str) and ident[0].lower() == catalog_name.lower()
+            if self._lowercase_identifiers
+            else catalog_name == ident[0]
+        )
+        if len(ident) > 2 and catalog_matches:
             is_real_namespace = False
             try:
                 is_real_namespace = self._catalog.namespace_exists(ident[:-1])
@@ -217,19 +233,21 @@ class DuckDBQueryEngine:
         self._canonical_id_cache[ident] = canonical
         return canonical
 
+    def _has_cached_table_name(self, cand: str) -> bool:
+        target_lower = cand.lower()
+        if "." in target_lower:
+            return any(k.lower() == target_lower for k in self._table_cache)
+        return any(
+            k.lower() == target_lower or k.lower().endswith(f".{target_lower}")
+            for k in self._table_cache
+        )
+
     def has_cached_table(self, table_name: str) -> bool:
         """Checks if a physical table (even reached via an expanded Iceberg View) was loaded."""
-        for cand in dict.fromkeys((table_name, self.strip_catalog_prefix(table_name))):
-            target_lower = cand.lower()
-            if "." in target_lower:
-                if any(k.lower() == target_lower for k in self._table_cache):
-                    return True
-            elif any(
-                k.lower() == target_lower or k.lower().endswith(f".{target_lower}")
-                for k in self._table_cache
-            ):
-                return True
-        return False
+        if self._has_cached_table_name(table_name):
+            return True
+        stripped = self.strip_catalog_prefix(table_name)
+        return stripped != table_name and self._has_cached_table_name(stripped)
 
     @staticmethod
     def _evict_cache_entries(cache: t.Dict[str, t.Any], identifier: str) -> None:
@@ -456,7 +474,7 @@ class DuckDBQueryEngine:
                 if batch.num_rows == 0:
                     continue
                 target_batches = (
-                    pa.Table.from_batches([batch]).cast(target_schema).to_batches()
+                    (batch.cast(target_schema),)
                     if batch.schema != target_schema
                     else (batch,)
                 )
@@ -687,6 +705,7 @@ class DuckDBQueryEngine:
                                         return True
                                     if (
                                         isinstance(rel, exp.Table)
+                                        and not rel.alias
                                         and (not check_db or (rel.db or "").lower() == tbl_db_lower)
                                         and (not check_cat or (rel.catalog or "").lower() == tbl_cat_lower)
                                     ):
@@ -1321,6 +1340,7 @@ class DuckDBQueryEngine:
         non_numeric_cols_by_tid: t.Dict[int, t.Set[str]] = {}
         all_cols_by_tid: t.Dict[int, t.Set[str]] = {}
         ordered_cols_by_tid: t.Dict[int, t.List[t.Tuple[t.Optional[str], str, t.Set[str], t.Set[str], t.Set[str]]]] = {}
+        struct_orders_by_tid: t.Dict[int, t.Dict[str, t.List[str]]] = {}
         if needs_nan_rewrite:
             for tid, (origin_table, _, _, _) in tbl_dict.items():
                 tbl_fields = self.load_table(origin_table).schema().fields
@@ -1331,6 +1351,9 @@ class DuckDBQueryEngine:
                     non_numeric_cols_by_tid[tid] = nncols
                 all_cols_by_tid[tid] = acols
                 ordered_cols_by_tid[tid] = ocols
+                s_orders = collect_struct_field_orders(tbl_fields)
+                if s_orders:
+                    struct_orders_by_tid[tid] = s_orders
 
         # Note: columns in AST are modified in-place
         for column_exp in parsed_ast.find_all(exp.Column):
@@ -1346,12 +1369,14 @@ class DuckDBQueryEngine:
                     # Rewrite 3/4-part struct column refs (e.g. `st_tbl.meta.k` or `db.st_tbl.meta.k`) on unaliased tables
                     col_db_lower = (column_exp.db or "").lower()
                     col_cat_lower = (column_exp.catalog or "").lower()
+                    lead_qual = col_cat_lower or col_db_lower
                     curr_scope = column_exp.find_ancestor(*extractor.scope_types)
                     while True:
                         scope_id = id(curr_scope) if curr_scope else "root"
+                        scope_tables = extractor.tables_by_scope.get(scope_id, ())
                         unaliased_tables = [
                             tbl
-                            for tbl in extractor.tables_by_scope.get(scope_id, ())
+                            for tbl in scope_tables
                             if not tbl.alias and id(tbl) in tbl_dict
                         ]
                         matched_tbl: t.Optional[exp.Table] = None
@@ -1381,6 +1406,12 @@ class DuckDBQueryEngine:
                                 column_exp.args["catalog"] = exp.Identifier(this=temp_name, quoted=False)
                             break
 
+                        if (
+                            any(tbl.alias and tbl.alias.lower() == lead_qual for tbl in scope_tables)
+                            or lead_qual in extractor.non_physical_aliases_by_scope.get(scope_id, ())
+                        ):
+                            break
+
                         if curr_scope and curr_scope.parent:
                             curr_scope = curr_scope.parent.find_ancestor(*extractor.scope_types)
                         else:
@@ -1408,6 +1439,7 @@ class DuckDBQueryEngine:
                 non_numeric_cols_by_tid=non_numeric_cols_by_tid,
                 non_numeric_cols_by_alias=extra_non_numeric_cols_by_alias,
                 ordered_cols_by_tid=ordered_cols_by_tid,
+                struct_orders_by_tid=struct_orders_by_tid,
             )
 
         for tid, (origin_table, temp_table, condition_node, table_alias) in tbl_dict.items():

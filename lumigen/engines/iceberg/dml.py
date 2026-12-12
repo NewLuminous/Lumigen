@@ -1,6 +1,7 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
 import datetime
+from decimal import Decimal
 import math
 import typing as t
 import uuid
@@ -45,6 +46,7 @@ from engines.iceberg.arrow import (
     SpillableArrowBuffer,
     align_arrow_table_to_schema,
     build_aligned_record_batch_reader,
+    cast_array_to_type,
     repeat_arrow_scalar,
     validate_arrow_schema,
     validate_static_partition_values,
@@ -230,24 +232,6 @@ class _ParsedMergeBranch:
     insert_exprs: t.Optional[t.Dict[str, exp.Expression]] = None
 
 
-def _has_lossy_fused_case_widening(
-    probed_schema: pa.Schema,
-    target_arrow_schema: pa.Schema,
-    target_columns: t.Sequence[str],
-) -> bool:
-    """Returns True when DuckDB widens an exact Decimal/64-bit integer CASE output to floating point."""
-    for col in target_columns:
-        if col not in probed_schema.names:
-            continue
-        target_t = target_arrow_schema.field(col).type
-        probed_t = probed_schema.field(col).type
-        if (
-            pa.types.is_decimal(target_t) or pa.types.is_int64(target_t) or pa.types.is_uint64(target_t)
-        ) and pa.types.is_floating(probed_t):
-            return True
-    return False
-
-
 class DMLExecutor:
     """Executes INSERT, CTAS, UPDATE, DELETE, and MERGE against PyIceberg + DuckDB."""
 
@@ -360,7 +344,18 @@ class DMLExecutor:
                     all_preds = []
                     for p_expr in partition_exp.expressions:
                         if isinstance(p_expr, exp.Property) and "value" in p_expr.args:
-                            all_preds.append(exp.EQ(this=exp.column(p_expr.this.name), expression=p_expr.args["value"].copy()))
+                            val_node = p_expr.args["value"].copy()
+                            col_node = _qcol(p_expr.this.name)
+                            if isinstance(val_node, exp.Null):
+                                all_preds.append(exp.Is(this=col_node, expression=exp.Null()))
+                            else:
+                                all_preds.append(exp.EQ(this=col_node, expression=val_node))
+                        elif (
+                            isinstance(p_expr, exp.EQ)
+                            and isinstance(p_expr.this, (exp.Column, exp.Identifier))
+                            and isinstance(p_expr.expression, exp.Null)
+                        ):
+                            all_preds.append(exp.Is(this=_qcol(p_expr.this.name), expression=exp.Null()))
                         else:
                             all_preds.append(p_expr.copy())
                     replace_where_exp = exp.and_(*all_preds) if len(all_preds) > 1 else all_preds[0]
@@ -927,7 +922,6 @@ class DMLExecutor:
         target_table: str,
         iceberg_tbl: PyIcebergTable,
         *,
-        is_ctas: bool = False,
         reader: t.Optional[pa.RecordBatchReader] = None,
         df: t.Optional[DataFrame] = None,
         pa_table: t.Optional[pa.Table] = None,
@@ -1297,37 +1291,49 @@ class DMLExecutor:
         savepoint = self._txn.snapshot_table_state(target_table)
         defer_buf: t.Optional[SpillableArrowBuffer] = None
         try:
-            exact_assigned_types: t.Dict[str, exp.DataType] = {}
+            widened_rhs_map: t.Dict[str, str] = {}
             if not isinstance(parsed_exp, exp.Delete) and where_exp is not None and update_assignments:
-                for col in update_assignments:
-                    fidx = arrow_schema.get_field_index(col)
-                    if fidx >= 0:
-                        exact_dt = _exact_sql_type_for_arrow(arrow_schema.field(fidx).type)
-                        if exact_dt is not None:
-                            exact_assigned_types[col] = exact_dt
-
-            rel = self._query.build_select_relation(full_query)
-            if exact_assigned_types:
-                probe_schema = rel.limit(0).to_arrow_table().schema
-                widened_cols = _has_lossy_fused_case_widening(
-                    probe_schema, arrow_schema, list(exact_assigned_types.keys())
-                )
-                if widened_cols:
+                exact_assigned_cols = [
+                    col
+                    for col in update_assignments
+                    if (fidx := arrow_schema.get_field_index(col)) >= 0
+                    and _exact_sql_type_for_arrow(arrow_schema.field(fidx).type) is not None
+                ]
+                if exact_assigned_cols:
+                    probe_schema = self._query.build_select_relation(full_query, schema_only=True).to_arrow_reader(1).schema
+                    widened_cols = _has_lossy_fused_case_widening(
+                        probe_schema, arrow_schema, exact_assigned_cols
+                    )
                     self._query.clear_registered_tables()
-                    widened_set = set(widened_cols)
-                    for proj in full_query.expressions:
-                        if isinstance(proj, exp.Alias) and proj.alias in widened_set:
-                            case_expr = proj.this
-                            if isinstance(case_expr, exp.Case) and case_expr.args.get("ifs"):
-                                when_node = case_expr.args["ifs"][0]
-                                when_node.set(
-                                    "true",
-                                    exp.Cast(
-                                        this=when_node.args["true"].copy(),
-                                        to=exact_assigned_types[proj.alias].copy(),
-                                    ),
-                                )
-                    rel = self._query.build_select_relation(full_query)
+                    if widened_cols:
+                        used_names = list(target_columns)
+                        new_projs: t.List[exp.Expression] = []
+                        extra_projs: t.List[exp.Expression] = []
+                        widened_set = set(widened_cols)
+                        for proj in full_query.expressions:
+                            if isinstance(proj, exp.Alias) and proj.alias in widened_set:
+                                case_expr = proj.this
+                                if isinstance(case_expr, exp.Case) and case_expr.args.get("ifs"):
+                                    when_node = case_expr.args["ifs"][0]
+                                    rhs_only = (
+                                        exp.Case()
+                                        .when(when_node.this.copy(), when_node.args["true"].copy())
+                                        .else_(exp.Null())
+                                    )
+                                    rhs_name = _make_internal_col(used_names, f"__iceberg_rhs_{proj.alias}")
+                                    used_names.append(rhs_name)
+                                    widened_rhs_map[proj.alias] = rhs_name
+                                    orig_ref = case_expr.args.get("default")
+                                    new_projs.append(
+                                        _qalias(orig_ref.copy(), proj.alias)
+                                        if orig_ref is not None
+                                        else _qcol(proj.alias, table=outer_alias)
+                                    )
+                                    extra_projs.append(_qalias(rhs_only, rhs_name))
+                                    continue
+                            new_projs.append(proj)
+                        full_query.set("expressions", new_projs + extra_projs)
+            rel = self._query.build_select_relation(full_query)
             reader = rel.to_arrow_reader(self.batch_size)
             first_chunk = True
             has_data = False
@@ -1372,6 +1378,18 @@ class DMLExecutor:
                 if match_col is not None:
                     match_arr = batch_tbl.column(match_col)
                     matched_rows += int(pc.sum(match_arr).as_py() or 0)
+                    if widened_rhs_map:
+                        match_comb = match_arr.combine_chunks()
+                        for wcol, rhs_name in widened_rhs_map.items():
+                            cidx = batch_tbl.schema.get_field_index(wcol)
+                            target_dt = arrow_schema.field(arrow_schema.get_field_index(wcol)).type
+                            orig_arr = batch_tbl.column(cidx).combine_chunks()
+                            if orig_arr.type != target_dt:
+                                orig_arr = cast_array_to_type(orig_arr, target_dt)
+                            cast_rhs = cast_array_to_type(batch_tbl.column(rhs_name).combine_chunks(), target_dt)
+                            merged_arr = pc.if_else(match_comb, cast_rhs, orig_arr)
+                            batch_tbl = batch_tbl.set_column(cidx, batch_tbl.schema.field(cidx).with_type(target_dt), merged_arr)
+                        batch_tbl = batch_tbl.drop(list(widened_rhs_map.values()))
                     if is_delete:
                         batch_tbl = batch_tbl.filter(pc.invert(match_arr)).drop([match_col])
                         if batch_tbl.num_rows == 0:
@@ -1408,9 +1426,6 @@ class DMLExecutor:
                     table=target_table,
                     overwrite_filter=ALWAYS_TRUE,
                 ))
-            if where_exp is not None and matched_rows == 0:
-                self._txn.restore_table_state(target_table, savepoint)
-                return 0
             if isinstance(parsed_exp, exp.Update):
                 return matched_rows if where_exp is not None else written_rows
             return matched_rows if where_exp is not None else -1
@@ -1716,6 +1731,14 @@ class DMLExecutor:
                         elif col_qual in s_only:
                             col.set("db", exp.Identifier(this=source_alias, quoted=True))
                             col.args["catalog"] = None
+                    elif col.catalog and col.catalog.lower() == ta_lower:
+                        if _is_column_shadowed_in_subquery(col, ta_lower, expr_root, qual_slot="catalog"):
+                            continue
+                        col_qual = ("", "")
+                        if col_qual in t_only:
+                            col.set("catalog", exp.Identifier(this=target_alias, quoted=True))
+                        elif col_qual in s_only:
+                            col.set("catalog", exp.Identifier(this=source_alias, quoted=True))
         else:
             # Strip matching db/catalog from ON and WHEN/UPDATE/INSERT clauses without corrupting inner subqueries
             t_db = "" if target_node.alias else (target_node.db or "").lower()
@@ -1864,11 +1887,17 @@ class DMLExecutor:
                         null_safe_target_cols.add(t_low)
 
         has_and_join_keys = bool(join_pairs)
-        # Find explicit row-level identifier (like Primary Key)
-        pk_cols = [
-            col for fid in iceberg_schema.identifier_field_ids
-            if (col := iceberg_schema.find_column_name(fid)) is not None
-        ]
+        # Find explicit row-level identifier (like Primary Key), normalizing nested fields to top-level struct cols
+        pk_cols: t.List[str] = []
+        seen_pk_cols: t.Set[str] = SQLIdentifierSet()
+        for fid in iceberg_schema.identifier_field_ids:
+            col = iceberg_schema.find_column_name(fid)
+            if col is None:
+                continue
+            top_col = col.split(".", 1)[0] if "." in col else col
+            if top_col not in seen_pk_cols:
+                seen_pk_cols.add(top_col)
+                pk_cols.append(top_col)
         if not join_pairs:
             join_pairs = [(c, c) for c in pk_cols]
 
@@ -2014,6 +2043,8 @@ class DMLExecutor:
         for tc, sc in zip(resolved_target_join_cols, resolved_source_join_cols):
             tgt_type = iceberg_schema.find_field(tc, case_sensitive=False).field_type
             src_dt = source_schema.field(sc).type
+            if isinstance(tgt_type, DecimalType) and pa.types.is_floating(src_dt):
+                return None
             if isinstance(tgt_type, (IntegerType, LongType, FloatType, DoubleType, DecimalType)) and not (
                 pa.types.is_integer(src_dt) or pa.types.is_floating(src_dt) or pa.types.is_decimal(src_dt)
             ):
@@ -2052,7 +2083,13 @@ class DMLExecutor:
         if not has_non_finite_join_key and not _has_inf_float32_keys(
             iceberg_schema, unique_src_keys, resolved_target_join_cols
         ):
-            return build_null_safe_match_filter(unique_src_keys, resolved_target_join_cols, deduplicated=True)
+            filt = build_null_safe_match_filter(unique_src_keys, resolved_target_join_cols, deduplicated=True)
+            if filt is not None:
+                try:
+                    bind_iceberg_expr(iceberg_schema, filt, case_sensitive=False)
+                except Exception:
+                    return None
+            return filt
         return None
 
     def _prepare_merge_target_temp(
@@ -2070,7 +2107,7 @@ class DMLExecutor:
             origin_table=target_table,
             temp_table=target_temp_table,
             condition=target_row_filter,
-            materialize=not single_insert_only,
+            materialize=bool(has_matched_mutating),
         )
         track_rids = False
         if not pk_cols and not single_insert_only:
@@ -2144,15 +2181,20 @@ class DMLExecutor:
             ctx.handled_rids.mark_all(rids)
 
     @staticmethod
-    def _compact_merge_keys(ctx: _MergeContext, force: bool = False) -> None:
-        if not ctx.keys_to_overwrite or (not force and len(ctx.keys_to_overwrite) < 32):
+    def _compact_key_tables(
+        key_tables: t.List[pa.Table],
+        key_cols: t.List[str],
+        *,
+        force: bool = False,
+    ) -> None:
+        if not key_tables or (not force and len(key_tables) < 32):
             return
-        combined = (
-            ctx.keys_to_overwrite[0]
-            if len(ctx.keys_to_overwrite) == 1
-            else pa.concat_tables(ctx.keys_to_overwrite)
-        )
-        ctx.keys_to_overwrite = [deduplicate_keys(combined, ctx.overwrite_key_cols)]
+        combined = key_tables[0] if len(key_tables) == 1 else pa.concat_tables(key_tables)
+        key_tables[:] = [deduplicate_keys(combined, key_cols)]
+
+    @staticmethod
+    def _compact_merge_keys(ctx: _MergeContext, force: bool = False) -> None:
+        DMLExecutor._compact_key_tables(ctx.keys_to_overwrite, ctx.overwrite_key_cols, force=force)
 
     def _execute_merge_delete_branch(
         self,
@@ -2620,10 +2662,12 @@ class DMLExecutor:
                     if len(del_df) > 0:
                         group_deleted += len(del_df)
                         group_keys.append(del_df.select(old_key_aliases).rename_columns(ctx.overwrite_key_cols))
+                        self._compact_key_tables(group_keys, ctx.overwrite_key_cols)
                 if upd_id_arr is not None:
                     upd_df = fused_df.filter(pc.is_in(branch_arr, value_set=upd_id_arr))
                     if len(upd_df) > 0:
                         group_keys.append(upd_df.select(old_key_aliases).rename_columns(ctx.overwrite_key_cols))
+                        self._compact_key_tables(group_keys, ctx.overwrite_key_cols)
                         aligned_upd = align_arrow_table_to_schema(
                             upd_df.select(ctx.target_columns),
                             ctx.iceberg_tbl,
@@ -2676,7 +2720,7 @@ class DMLExecutor:
         survivor_query = (
             exp.select(*[_qcol(c, table="t") for c in ctx.target_columns])
             .from_(_qtable(target_temp_table, alias="t"))
-            .join(exp.Join(this=_qtable(keys_tmp, alias="k"), on=key_join, kind="INNER"))
+            .join(exp.Join(this=_qtable(keys_tmp, alias="k"), on=key_join, kind="SEMI"))
             .join(exp.Join(
                 this=_qtable(rids_tmp, alias="r"),
                 on=exp.EQ(this=_qcol(ctx.rid_col, table="t"), expression=_qcol("rid", table="r")),
@@ -2833,37 +2877,9 @@ class DMLExecutor:
             raw_source_join_cols = [s_col for _, s_col in join_pairs]
             # Prefer PK columns for overwrite filtering (guaranteed unique per row)
             overwrite_key_cols = pk_cols if pk_cols else resolved_target_join_cols
-
-            if not source_has_rows and not not_matched_by_source_exists:
-                return 0
-
             resolved_source_join_cols = [source_col_set.get(c) or c for c in raw_source_join_cols]
             tgt_float_cols, tgt_non_num_cols, tgt_all_cols, _ = collect_schema_path_info(iceberg_schema.fields)
             src_float_cols, src_non_num_cols, src_all_cols = collect_arrow_paths(source_schema)
-
-            target_row_filter = self._build_merge_target_pushdown_filter(
-                iceberg_schema,
-                source_schema,
-                source_temp_table,
-                resolved_target_join_cols,
-                resolved_source_join_cols,
-                has_and_join_keys,
-                not_matched_by_source_exists,
-                null_safe_target_cols=null_safe_target_cols,
-            )
-
-            target_temp_table = f"temp_{uuid.uuid4().hex}"
-            track_rids, num_target_rows = self._prepare_merge_target_temp(
-                target_table,
-                target_temp_table,
-                target_row_filter,
-                single_insert_only,
-                pk_cols,
-                has_matched_mutating,
-                overwrite_key_cols,
-                rid_col,
-            )
-
             merge_with = merge_exp.args.get("with_")
             merge_cte_names = (
                 {cte.alias.lower() for cte in merge_with.expressions if cte.alias}
@@ -2880,7 +2896,7 @@ class DMLExecutor:
                 target_alias=target_alias,
                 source_alias=source_alias,
                 on_condition=on_condition,
-                target_ref_node=_qtable(target_temp_table, alias=target_alias),
+                target_ref_node=_qtable("__pending_target", alias=target_alias),
                 source_ref_node=_qtable(source_temp_table, alias=source_alias),
                 overwrite_key_cols=overwrite_key_cols,
                 old_prefix=old_prefix,
@@ -2890,10 +2906,10 @@ class DMLExecutor:
                 float_by_alias={target_alias.lower(): tgt_float_cols, source_alias.lower(): src_float_cols},
                 all_by_alias={target_alias.lower(): tgt_all_cols, source_alias.lower(): src_all_cols},
                 non_num_by_alias={target_alias.lower(): tgt_non_num_cols, source_alias.lower(): src_non_num_cols},
-                track_rids=track_rids,
-                num_target_rows=num_target_rows,
-                handled_rids=_CompactRidBitset(num_target_rows) if track_rids else None,
-                matched_mutated_rids=_CompactRidBitset(num_target_rows) if has_matched_mutating else None,
+                track_rids=False,
+                num_target_rows=0,
+                handled_rids=None,
+                matched_mutated_rids=None,
             )
 
             grouped_branches: t.Dict[t.Tuple[bool, bool], t.List[_ParsedMergeBranch]] = {}
@@ -2941,6 +2957,37 @@ class DMLExecutor:
                     grouped_branches[gkey] = []
                     group_order.append(gkey)
                 grouped_branches[gkey].append(parsed)
+
+            if not source_has_rows and not not_matched_by_source_exists:
+                return 0
+
+            target_row_filter = self._build_merge_target_pushdown_filter(
+                iceberg_schema,
+                source_schema,
+                source_temp_table,
+                resolved_target_join_cols,
+                resolved_source_join_cols,
+                has_and_join_keys,
+                not_matched_by_source_exists,
+                null_safe_target_cols=null_safe_target_cols,
+            )
+
+            target_temp_table = f"temp_{uuid.uuid4().hex}"
+            track_rids, num_target_rows = self._prepare_merge_target_temp(
+                target_table,
+                target_temp_table,
+                target_row_filter,
+                single_insert_only,
+                pk_cols,
+                has_matched_mutating,
+                overwrite_key_cols,
+                rid_col,
+            )
+            ctx.target_ref_node = _qtable(target_temp_table, alias=target_alias)
+            ctx.track_rids = track_rids
+            ctx.num_target_rows = num_target_rows
+            ctx.handled_rids = _CompactRidBitset(num_target_rows) if track_rids else None
+            ctx.matched_mutated_rids = _CompactRidBitset(num_target_rows) if has_matched_mutating else None
 
             for gkey in group_order:
                 is_matched, by_source = gkey
@@ -3315,7 +3362,9 @@ def _has_inf_float32_keys(schema: t.Any, tbl: pa.Table, cols: t.Sequence[str]) -
 
 def _has_unfilterable_dml_cols(schema: t.Any, cols: t.Sequence[str]) -> bool:
     return any(
-        isinstance((f := schema.find_field(c, case_sensitive=False)).field_type, UUIDType) or "." in f.name
+        isinstance((f := schema.find_field(c, case_sensitive=False)).field_type, UUIDType)
+        or "." in f.name
+        or "." in c
         for c in cols
     )
 
@@ -3328,6 +3377,7 @@ def _has_non_filterable_key_cols(schema: t.Any, cols: t.Sequence[str]) -> bool:
                 (UUIDType, StructType, ListType, MapType),
             )
             or "." in f.name
+            or "." in c
         )
         for c in cols
     )
@@ -3352,4 +3402,9 @@ def _default_expr_for_col(
         sql_type = exp.DataType.build("FLOAT" if isinstance(field.field_type, FloatType) else "DOUBLE")
         lit_str = "NaN" if math.isnan(default_val) else ("Infinity" if default_val > 0 else "-Infinity")
         return exp.cast(exp.Literal.string(lit_str), sql_type)
+    if isinstance(default_val, Decimal) and isinstance(field.field_type, DecimalType):
+        return exp.cast(
+            exp.Literal.string(format(default_val, "f")),
+            exp.DataType.build(f"DECIMAL({field.field_type.precision}, {field.field_type.scale})"),
+        )
     return exp.convert(default_val)

@@ -7,6 +7,7 @@ import datetime
 from decimal import Decimal
 import math
 from uuid import UUID
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 from pyiceberg.schema import Schema
@@ -55,11 +56,16 @@ def _format_uuid_bytes(b: bytes) -> str:
 def _parse_iso_time(val: str) -> datetime.time:
     """Parses an ISO-8601 time string, padding or truncating fractional seconds to microseconds."""
     s = val.strip()
+    if ":" not in s:
+        raise ValueError(f"Invalid ISO time string (missing ':'): {val!r}")
     if "." in s:
         hhmmss, frac = s.split(".", 1)
         if frac.isdigit():
             s = f"{hhmmss}.{(frac + '000000')[:6]}"
-    return datetime.time.fromisoformat(s)
+    tm = datetime.time.fromisoformat(s)
+    if tm.tzinfo is not None:
+        raise ValueError(f"Timezone offsets are not supported for TIME values: {val!r}")
+    return tm
 
 
 def _contains_extension_type(dtype: pa.DataType) -> bool:
@@ -428,24 +434,44 @@ def _placeholder_array(dtype: pa.DataType, length: int) -> pa.Array:
             [_placeholder_array(f.type, length) for f in dtype],
             fields=list(dtype),
         )
+    if pa.types.is_dictionary(dtype):
+        return pa.DictionaryArray.from_arrays(
+            pa.repeat(pa.scalar(0, type=dtype.index_type), length),
+            _placeholder_array(dtype.value_type, 1),
+        )
+    if isinstance(dtype, pa.BaseExtensionType):
+        return pa.ExtensionArray.from_storage(dtype, _placeholder_array(dtype.storage_type, length))
     return pa.nulls(length, type=dtype)
 
 
-def _has_non_nullable_struct_descendant(dtype: pa.DataType) -> bool:
-    """Returns True if dtype is a struct containing any non-nullable field directly or recursively."""
+def _has_non_nullable_nested_descendant(dtype: pa.DataType) -> bool:
+    """Returns True if dtype is a struct/fixed-size list containing any non-nullable child directly or recursively."""
     if pa.types.is_struct(dtype):
-        return any(not f.nullable or _has_non_nullable_struct_descendant(f.type) for f in dtype)
+        return any(not f.nullable or _has_non_nullable_nested_descendant(f.type) for f in dtype)
+    if pa.types.is_fixed_size_list(dtype):
+        return not dtype.value_field.nullable or _has_non_nullable_nested_descendant(dtype.value_type)
     return False
 
 
 def _nulls_for_type(length: int, target_type: pa.DataType) -> pa.Array:
-    if pa.types.is_struct(target_type) and _has_non_nullable_struct_descendant(target_type):
+    if pa.types.is_struct(target_type) and _has_non_nullable_nested_descendant(target_type):
         return pa.StructArray.from_arrays(
             [
                 _placeholder_array(f.type, length) if not f.nullable else _nulls_for_type(length, f.type)
                 for f in target_type
             ],
             fields=list(target_type),
+            mask=pa.repeat(pa.scalar(True, type=pa.bool_()), length),
+        )
+    if pa.types.is_fixed_size_list(target_type) and _has_non_nullable_nested_descendant(target_type):
+        child_placeholder = (
+            _placeholder_array(target_type.value_type, length * target_type.list_size)
+            if not target_type.value_field.nullable
+            else _nulls_for_type(length * target_type.list_size, target_type.value_type)
+        )
+        return pa.FixedSizeListArray.from_arrays(
+            child_placeholder,
+            type=target_type,
             mask=pa.repeat(pa.scalar(True, type=pa.bool_()), length),
         )
     return pa.nulls(length, type=target_type)
@@ -577,12 +603,16 @@ def _cast_string_array_to_uuid(arr: pa.Array, target_type: pa.DataType) -> pa.Ar
                 storage = pa.Array.from_buffers(
                     pa.binary(16), len(arr), [vb.buffers()[1], pa.py_buffer(raw_bytes)], null_count=arr.null_count
                 )
-                return pa.ExtensionArray.from_storage(target_type, storage)
-        else:
-            storage = pa.Array.from_buffers(
-                pa.binary(16), len(arr), [None, pa.py_buffer(raw_bytes)], null_count=0
-            )
+            else:
+                storage_no_null = pa.Array.from_buffers(
+                    pa.binary(16), len(arr), [None, pa.py_buffer(raw_bytes)], null_count=0
+                )
+                storage = pc.if_else(arr.is_null(), pa.scalar(None, type=pa.binary(16)), storage_no_null)
             return pa.ExtensionArray.from_storage(target_type, storage)
+        storage = pa.Array.from_buffers(
+            pa.binary(16), len(arr), [None, pa.py_buffer(raw_bytes)], null_count=0
+        )
+        return pa.ExtensionArray.from_storage(target_type, storage)
 
     storage = pa.array(
         [_parse_uuid_bytes(v) if v is not None else None for v in arr.to_pylist()],
@@ -690,7 +720,7 @@ def cast_array_to_type(
             mask = arr.is_null() if arr.null_count > 0 else None
             child_mask: t.Optional[pa.Array] = None
             if mask is not None and list_size > 0 and len(arr) > 0:
-                idx = pc.divide(pa.array(range(len(arr) * list_size), type=pa.int64()), list_size)
+                idx = pa.array(np.repeat(np.arange(len(arr), dtype=np.int64), list_size))
                 child_mask = pc.take(mask, idx)
                 if not pa.types.is_null(values.type):
                     values = _apply_null_mask(values, child_mask)
@@ -762,6 +792,8 @@ def _cast_string_array_to_time(arr: pa.Array, target_type: pa.DataType) -> pa.Ar
     str_arr = arr.cast(pa.string()) if pa.types.is_string_view(arr.type) else arr
     try:
         trimmed = pc.utf8_trim_whitespace(str_arr)
+        if bool(pc.any(pc.invert(pc.match_substring(trimmed, ":"))).as_py()):
+            raise pa.ArrowInvalid("ISO time strings must include ':' (hour-only values are rejected).")
         joined = pc.binary_join_element_wise(
             pa.scalar("1970-01-01T", type=trimmed.type),
             trimmed,
@@ -1123,8 +1155,9 @@ def validate_static_partition_values(
     schema_cols = SQLIdentifierSet(arrow_schema.names)
     aligned_cols = SQLIdentifierSet(aligned.column_names)
     for p_col, p_val in expected_parts.items():
-        canonical = aligned_cols.get(p_col) or schema_cols.get(p_col) or p_col
-        col_arr = aligned[canonical]
+        aligned_col = aligned_cols.get(p_col) or p_col
+        schema_col = schema_cols.get(p_col) or aligned_col
+        col_arr = aligned[aligned_col]
         if p_val is None:
             if col_arr.null_count != aligned.num_rows:
                 raise ValueError(
@@ -1135,7 +1168,7 @@ def validate_static_partition_values(
             raise ValueError(
                 f"Fail Fast: Input rows contain NULL values that do not match static partition {p_col}={p_val!r}."
             )
-        expected_arr = repeat_arrow_scalar(p_val, 1, arrow_schema.field(canonical).type)
+        expected_arr = repeat_arrow_scalar(p_val, 1, arrow_schema.field(schema_col).type)
         if isinstance(col_arr.type, pa.BaseExtensionType):
             flat_arr = col_arr.combine_chunks() if isinstance(col_arr, pa.ChunkedArray) else col_arr
             cmp_arr = flat_arr.storage

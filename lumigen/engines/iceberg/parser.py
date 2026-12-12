@@ -1,6 +1,8 @@
 from __future__ import annotations
+import datetime
 import itertools
 import typing as t
+import uuid
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, localcontext
 from sqlglot import exp, parse_one, tokenize, Token, TokenType
@@ -253,6 +255,28 @@ class IcebergSQLParser:
         return node
 
     @staticmethod
+    def _rewrite_cte_table_refs(node: exp.Expression, rename_map: t.Dict[str, str]) -> None:
+        if not rename_map:
+            return
+        local_shadowed: t.Set[str] = set()
+        if isinstance(node, (exp.Select, exp.SetOperation, exp.Subquery)):
+            with_exp = node.args.get("with_")
+            if isinstance(with_exp, exp.With):
+                local_shadowed = {c.alias.lower() for c in with_exp.expressions if c.alias}
+        active_map = {k: v for k, v in rename_map.items() if k not in local_shadowed}
+        if not active_map:
+            return
+        if isinstance(node, exp.Table) and not node.db and not node.catalog and node.name:
+            mapped = active_map.get(node.name.lower())
+            if mapped is not None:
+                this_node = node.this
+                quoted = isinstance(this_node, exp.Identifier) and bool(this_node.quoted)
+                node.set("this", exp.Identifier(this=mapped, quoted=quoted))
+            return
+        for child in node.iter_expressions():
+            IcebergSQLParser._rewrite_cte_table_refs(child, active_map)
+
+    @staticmethod
     def merge_with_clauses(
         outer_with: t.Optional[exp.With],
         query: exp.Expression,
@@ -265,13 +289,37 @@ class IcebergSQLParser:
         existing_with = target_query.args.get("with_")
         if isinstance(existing_with, exp.With):
             inner_aliases = {c.alias.lower() for c in existing_with.expressions if c.alias}
-            outer_ctes = [
-                c.copy()
-                for c in outer_with.expressions
-                if not c.alias or c.alias.lower() not in inner_aliases
-            ]
+            used_aliases = {c.alias.lower() for c in outer_with.expressions if c.alias} | inner_aliases
+            is_recursive = bool(outer_with.args.get("recursive"))
+            rename_map: t.Dict[str, str] = {}
+            outer_ctes: t.List[exp.CTE] = []
+            outer_exprs = outer_with.expressions
+            for idx, orig_cte in enumerate(outer_exprs):
+                c_copy = orig_cte.copy()
+                if rename_map and c_copy.this is not None:
+                    IcebergSQLParser._rewrite_cte_table_refs(c_copy.this, rename_map)
+                alias = c_copy.alias
+                alias_lower = alias.lower() if alias else ""
+                if alias_lower and alias_lower in inner_aliases:
+                    later_refs = any(
+                        not tbl.db and not tbl.catalog and tbl.name.lower() == alias_lower
+                        for later_cte in outer_exprs[idx + 1 :]
+                        for tbl in later_cte.find_all(exp.Table)
+                    )
+                    if later_refs:
+                        fresh = f"__ice_outer_{alias}_{idx}"
+                        while fresh.lower() in used_aliases:
+                            fresh = f"_{fresh}"
+                        used_aliases.add(fresh.lower())
+                        rename_map[alias_lower] = fresh
+                        c_copy.set("alias", exp.TableAlias(this=exp.to_identifier(fresh)))
+                        if is_recursive and c_copy.this is not None:
+                            IcebergSQLParser._rewrite_cte_table_refs(c_copy.this, {alias_lower: fresh})
+                        outer_ctes.append(c_copy)
+                else:
+                    outer_ctes.append(c_copy)
             existing_with.set("expressions", outer_ctes + list(existing_with.expressions))
-            if outer_with.args.get("recursive"):
+            if is_recursive:
                 existing_with.set("recursive", True)
         else:
             target_query.set("with_", outer_with.copy())
@@ -284,28 +332,38 @@ class IcebergSQLParser:
     @staticmethod
     def normalize_show_query(query: str) -> str:
         tokens = tokenize(query, dialect=Dialects.MYSQL)
-        if (
-            len(tokens) >= 4
-            and tokens[0].text.upper() == "SHOW"
-            and tokens[1].text.upper() == "TABLES"
-            and tokens[2].token_type != TokenType.STRING
-            and tokens[2].text.upper() in ("IN", "FROM")
-        ):
-            ident_tokens, _ = IcebergSQLParser._read_dotted_col_tokens(
-                tokens, 3, allow_double_quoted_sql=query
+        if len(tokens) >= 4 and tokens[0].text.upper() == "SHOW":
+            has_full = (
+                len(tokens) >= 5
+                and tokens[1].token_type != TokenType.STRING
+                and tokens[1].text.upper() == "FULL"
             )
-            if len(ident_tokens) > 1 or (
-                len(ident_tokens) == 1
-                and query[ident_tokens[0].start : ident_tokens[0].start + 1] == '"'
+            tbl_idx = 2 if has_full else 1
+            in_idx = tbl_idx + 1
+            ns_idx = in_idx + 1
+            if (
+                ns_idx < len(tokens)
+                and tokens[tbl_idx].token_type != TokenType.STRING
+                and tokens[tbl_idx].text.upper() == "TABLES"
+                and tokens[in_idx].token_type != TokenType.STRING
+                and tokens[in_idx].text.upper() in ("IN", "FROM")
             ):
-                dotted = ".".join(tk.text for tk in ident_tokens).replace("`", "``")
-                return f"{query[:ident_tokens[0].start]}`{dotted}`{query[ident_tokens[-1].end + 1:]}"
+                ident_tokens, _ = IcebergSQLParser._read_dotted_col_tokens(
+                    tokens, ns_idx, allow_double_quoted_sql=query
+                )
+                if len(ident_tokens) > 1 or (
+                    len(ident_tokens) == 1
+                    and query[ident_tokens[0].start : ident_tokens[0].start + 1] == '"'
+                ):
+                    dotted = ".".join(tk.text for tk in ident_tokens).replace("`", "``")
+                    return f"{query[:ident_tokens[0].start]}`{dotted}`{query[ident_tokens[-1].end + 1:]}"
         return query
 
     @staticmethod
     def split_show_where(query: str) -> t.Tuple[str, t.Optional[exp.Expression]]:
         tokens = tokenize(query, dialect=Dialects.MYSQL)
         depth = 0
+        prev_tok: t.Optional[Token] = None
         for tok in tokens:
             if tok.token_type == TokenType.L_PAREN:
                 depth += 1
@@ -315,6 +373,16 @@ class IcebergSQLParser:
                 depth == 0
                 and tok.token_type not in (TokenType.STRING, TokenType.IDENTIFIER)
                 and tok.text.upper() == "WHERE"
+                and not (
+                    prev_tok is not None
+                    and (
+                        prev_tok.token_type == TokenType.DOT
+                        or (
+                            prev_tok.token_type != TokenType.STRING
+                            and prev_tok.text.upper() in ("IN", "FROM")
+                        )
+                    )
+                )
             ):
                 header_sql = query[: tok.start].strip()
                 raw_where = query[tok.end + 1 :].strip().rstrip(";").strip()
@@ -329,11 +397,17 @@ class IcebergSQLParser:
                         escaped = wt.text.replace('"', '""')
                         parts.append(f'"{escaped}"')
                         cursor = wt.end + 1
+                    elif wt.token_type == TokenType.STRING and raw_where[wt.start : wt.start + 1] == "'":
+                        parts.append(raw_where[cursor : wt.start])
+                        escaped_str = wt.text.replace("'", "''")
+                        parts.append(f"'{escaped_str}'")
+                        cursor = wt.end + 1
                 parts.append(raw_where[cursor:])
                 duck_where_sql = "".join(parts)
                 where_ast = parse_one(f"SELECT 1 WHERE {duck_where_sql}", dialect=Dialects.DUCKDB)
                 where_node = t.cast("t.Optional[exp.Where]", where_ast.args.get("where"))
                 return header_sql, (where_node.this if where_node is not None else None)
+            prev_tok = tok
         return query, None
 
     @staticmethod
@@ -483,20 +557,27 @@ class IcebergSQLParser:
                     "DECIMAL", "NUMERIC",
                     "BOOLEAN", "BOOL",
                     "VARCHAR", "STRING", "CHAR", "TEXT",
+                    "DATE", "TIMESTAMP", "TIMESTAMPNTZ", "TIMESTAMPTZ", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ",
+                    "TIME", "UUID",
                 )
                 try:
                     if tname in ("INT", "INTEGER", "BIGINT", "LONG", "SMALLINT", "SHORT", "TINYINT", "BYTE"):
-                        if isinstance(inner_val, (int, float, Decimal)) and not isinstance(inner_val, bool):
+                        if isinstance(inner_val, bool):
+                            return int(inner_val)
+                        if isinstance(inner_val, (int, float, Decimal)):
                             return int(inner_val)
                         if isinstance(inner_val, str):
                             return int(Decimal(inner_val.strip()))
                     elif tname in ("FLOAT", "DOUBLE", "REAL"):
-                        if isinstance(inner_val, (int, float, Decimal)) and not isinstance(inner_val, bool):
+                        if isinstance(inner_val, bool):
+                            return float(inner_val)
+                        if isinstance(inner_val, (int, float, Decimal)):
                             return float(inner_val)
                         if isinstance(inner_val, str):
                             return float(inner_val.strip())
                     elif tname in ("DECIMAL", "NUMERIC"):
-                        dec = Decimal(str(inner_val).strip())
+                        num_str = str(int(inner_val)) if isinstance(inner_val, bool) else str(inner_val).strip()
+                        dec = Decimal(num_str)
                         params = expr.to.expressions or []
                         if params:
                             p_val = int(params[0].sql())
@@ -518,12 +599,39 @@ class IcebergSQLParser:
                         if isinstance(inner_val, bool):
                             return "true" if inner_val else "false"
                         return str(inner_val)
-                except (ValueError, InvalidOperation):
+                    elif tname == "DATE":
+                        if isinstance(inner_val, str):
+                            s = inner_val.strip()
+                            datetime.date.fromisoformat(s)
+                            return s
+                    elif tname in ("TIMESTAMP", "TIMESTAMPNTZ", "TIMESTAMPTZ", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ"):
+                        if isinstance(inner_val, str):
+                            s = inner_val.strip()
+                            ts_norm = f"{s[:-1]}+00:00" if s.endswith(("Z", "z")) else s
+                            datetime.datetime.fromisoformat(ts_norm)
+                            return s
+                    elif tname == "TIME":
+                        if isinstance(inner_val, str):
+                            s = inner_val.strip()
+                            if ":" not in s:
+                                raise ValueError(f"Invalid TIME literal: {s!r}")
+                            tm = datetime.time.fromisoformat(s)
+                            if tm.tzinfo is not None:
+                                raise ValueError(f"TIME literal cannot include timezone: {s!r}")
+                            return s
+                    elif tname == "UUID":
+                        if isinstance(inner_val, str):
+                            s = inner_val.strip()
+                            uuid.UUID(s)
+                            return s
+                except (ValueError, InvalidOperation, OverflowError, TypeError) as exc:
                     if is_try_cast:
                         return None
-                    pass
-                if is_try_cast and handled:
-                    return None
+                    raise ValueError(f"Invalid CAST({expr.this.sql()} AS {expr.to.sql()})") from exc
+                if handled:
+                    if is_try_cast:
+                        return None
+                    raise ValueError(f"Invalid CAST({expr.this.sql()} AS {expr.to.sql()})")
             return inner_val
         if isinstance(expr, (exp.Date, exp.DateStrToDate, exp.TsOrDsToDate, exp.Timestamp, exp.TsOrDsToTimestamp, exp.Time)):
             if expr.this is not None:
@@ -646,7 +754,10 @@ class IcebergSQLParser:
         ):
             s = default_col_constr.strip()
             if len(s) > 10 and s[10] == " ":
-                default_col_constr = f"{s[:10]}T{s[11:]}"
+                s = f"{s[:10]}T{s[11:]}"
+            if isinstance(field_type, TimestamptzType) and s.endswith(("Z", "z")):
+                s = f"{s[:-1]}+00:00"
+            default_col_constr = s
 
         return ColumnDefMetadata(
             name=col_def.name,
@@ -815,13 +926,13 @@ class IcebergSQLParser:
 
         create_exp = parse_one(query, dialect=dialect)
 
-        if isinstance(create_exp, exp.Command) and str(create_exp.expression).strip().upper().startswith(("DATABASE", "SCHEMA")):
+        if isinstance(create_exp, exp.Command) and str(create_exp.expression).strip().upper().startswith(("DATABASE", "SCHEMA", "NAMESPACE")):
             tokens = [
                 tk
                 for k_idx, tk in enumerate(tokens[1:], start=1)
                 if removed_span is None or not (removed_span[0] <= k_idx <= removed_span[1])
             ]
-            idx = 1 if tokens and tokens[0].text.upper() in ("DATABASE", "SCHEMA") else 0
+            idx = 1 if tokens and tokens[0].text.upper() in ("DATABASE", "SCHEMA", "NAMESPACE") else 0
             if_not_exists = False
             if (
                 idx + 2 < len(tokens)
@@ -860,7 +971,7 @@ class IcebergSQLParser:
                     idx += 2
                 else:
                     idx += 1
-        elif isinstance(create_exp, exp.Create) and str(create_exp.args.get("kind", "")).upper() in ("DATABASE", "SCHEMA"):
+        elif isinstance(create_exp, exp.Create) and str(create_exp.args.get("kind", "")).upper() in ("DATABASE", "SCHEMA", "NAMESPACE"):
             namespace = IcebergSQLParser.extract_table_name(create_exp.this, dialect, lowercase=lowercase)
             if_not_exists = bool(create_exp.args.get("exists"))
 
@@ -977,7 +1088,14 @@ class IcebergSQLParser:
                                 transform = YearTransform()
                             elif isinstance(part_exp, exp.Month):
                                 transform = MonthTransform()
-                            elif isinstance(part_exp, (exp.Day, exp.Date)):
+                            elif (
+                                isinstance(part_exp, (exp.Day, exp.Date))
+                                or (
+                                    isinstance(part_exp, exp.Cast)
+                                    and isinstance(part_exp.to, exp.DataType)
+                                    and part_exp.to.this == exp.DataType.Type.DATE
+                                )
+                            ):
                                 transform = DayTransform()
                                 partition_field_name = f"{safe_col}_day"
                             elif isinstance(part_exp, exp.Hour):
@@ -1319,6 +1437,8 @@ class IcebergSQLParser:
 
     @staticmethod
     def _record_alter_set(action: exp.AlterSet, props_to_set: t.Dict[str, str]) -> None:
+        if not action.expressions:
+            raise NotImplementedError(f"Unsupported ALTER TABLE SET clause: {action.sql()}")
         for set_exp in action.expressions:
             if isinstance(set_exp, exp.Properties):
                 for property_exp in set_exp.expressions:
@@ -1330,6 +1450,8 @@ class IcebergSQLParser:
                         props_to_set[key] = value
                     else:
                         raise NotImplementedError(f"Unsupported table property type: {type(property_exp).__name__}")
+            else:
+                raise NotImplementedError(f"Unsupported ALTER TABLE SET clause: {set_exp.sql()}")
 
     @staticmethod
     def _record_alter_column_defs(
@@ -1370,6 +1492,8 @@ class IcebergSQLParser:
         dialect: DialectType,
         resolve_col_path: t.Callable[[exp.Expression], ColPath],
         schema_actions: t.List[AlterSchemaAction],
+        *,
+        option_comment: t.Optional[str] = None,
     ) -> None:
         if action.args.get("default") is not None or (action.args.get("drop") and action.args.get("allow_null") is None):
             raise NotImplementedError(f"Unsupported ALTER COLUMN action: {action.sql(dialect=dialect)}")
@@ -1385,14 +1509,19 @@ class IcebergSQLParser:
 
         col_dtype = IcebergSQLParser.convert_data_type(action.args.get("dtype")) if action.args.get("dtype") else None
         comment_lit: t.Optional[exp.Literal] = action.args.get("comment")
+        doc = (
+            comment_lit.to_py()
+            if comment_lit and hasattr(comment_lit, "to_py")
+            else (comment_lit if isinstance(comment_lit, str) else option_comment)
+        )
         allow_null = action.args.get("allow_null")
         required = (not allow_null) if allow_null is not None else None
-        if col_dtype is not None or required is not None or comment_lit is not None:
+        if col_dtype is not None or required is not None or doc is not None:
             schema_actions.append(UpdateColumnAction(
                 path=col_path,
                 field_type=col_dtype,
                 required=required,
-                doc=comment_lit.to_py() if comment_lit else None,
+                doc=doc,
             ))
         elif not did_rename:
             raise NotImplementedError(f"Unsupported ALTER COLUMN action: {action.sql(dialect=dialect)}")
@@ -1404,6 +1533,8 @@ class IcebergSQLParser:
         schema_actions: t.List[AlterSchemaAction],
     ) -> None:
         col_def = t.cast("exp.ColumnDef", action.this)
+        if any(isinstance(c.kind, exp.DefaultColumnConstraint) for c in col_def.constraints):
+            raise NotImplementedError(f"Unsupported ALTER COLUMN DEFAULT action: {action.sql()}")
         new_col = IcebergSQLParser.parse_column_def(col_def)
         rename_from = action.args.get("rename_from")
         if rename_from is not None:
@@ -1573,6 +1704,11 @@ class IcebergSQLParser:
                             'You may need to quote field names that contain "."'
                         )
 
+                option_comment: t.Optional[str] = None
+                for opt in (clause_alter.args.get("options") or ()):
+                    if isinstance(opt, exp.SchemaCommentProperty):
+                        option_comment = IcebergSQLParser.extract_property_str(opt.this)
+
                 for action in clause_alter.actions:
                     if isinstance(action, exp.AlterRename):
                         rename_tbl_to = IcebergSQLParser.extract_table_name(action.this, dialect, lowercase=lowercase)
@@ -1595,7 +1731,9 @@ class IcebergSQLParser:
                         if from_leaf != to_name:
                             schema_actions.append(RenameColumnAction(from_path=from_path, to_name=to_name))
                     elif isinstance(action, exp.AlterColumn):
-                        IcebergSQLParser._record_alter_column_op(action, dialect, _resolve_col_path, schema_actions)
+                        IcebergSQLParser._record_alter_column_op(
+                            action, dialect, _resolve_col_path, schema_actions, option_comment=option_comment
+                        )
                     elif isinstance(action, exp.ModifyColumn):
                         IcebergSQLParser._record_modify_column_op(action, _resolve_col_path, schema_actions)
                     elif isinstance(action, exp.Drop) and (action.kind or "").upper() in ("COLUMN", "COLUMNS"):
