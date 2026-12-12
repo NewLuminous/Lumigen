@@ -15,11 +15,11 @@ from pyiceberg.schema import Schema
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.types import DoubleType, IntegerType, LongType, NestedField, StringType, StructType, UUIDType
 
-from engines.iceberg.arrow import align_arrow_table_to_schema
+from engines.iceberg.arrow import align_arrow_table_to_schema, deduplicate_keys
 from engines.iceberg.dialect import Iceberg, IcebergDuckDB
 from engines.iceberg.dml import _CompactRidBitset, _default_expr_for_col
 import engines.iceberg.nan_rewrite as _nan_rewrite_mod
-from engines.iceberg.pushdown import build_null_safe_match_filter, deduplicate_keys
+from engines.iceberg.pushdown import build_null_safe_match_filter
 from tests.engines.iceberg.helpers import IcebergTestCase
 
 

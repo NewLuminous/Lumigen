@@ -57,6 +57,7 @@ if t.TYPE_CHECKING:
     from pyiceberg.table import Table as PyIcebergTable
     from pyiceberg.expressions import BooleanExpression
 
+from engines.iceberg.arrow import deduplicate_keys
 from engines.iceberg.parser import IcebergSQLParser
 
 
@@ -89,8 +90,6 @@ _FLOAT_CMP_TYPES = (
     GreaterThanOrEqual,
 )
 
-_NAN_SENTINEL = object()
-
 
 def _balanced_or(preds: t.List[BooleanExpression]) -> BooleanExpression:
     """Builds an O(log N)-depth Or tree so PyIceberg visitors never hit RecursionError."""
@@ -102,75 +101,6 @@ def _balanced_or(preds: t.List[BooleanExpression]) -> BooleanExpression:
 
 def _is_nan(val: t.Any) -> bool:
     return isinstance(val, float) and math.isnan(val)
-
-
-def _freeze_key_val(val: t.Any) -> t.Any:
-    if val is None:
-        return None
-    if isinstance(val, float) and math.isnan(val):
-        return _NAN_SENTINEL
-    if isinstance(val, dict):
-        return tuple((k, _freeze_key_val(v)) for k, v in val.items())
-    if isinstance(val, (list, tuple)):
-        return tuple(_freeze_key_val(v) for v in val)
-    return val
-
-
-def deduplicate_keys(df: pa.Table, join_cols: t.List[str]) -> pa.Table:
-    key_tbl = df.select(join_cols)
-    if len(key_tbl) <= 1:
-        return key_tbl
-    if any(pa.types.is_nested(field.type) for field in key_tbl.schema):
-        seen: t.Set[t.Tuple[t.Any, ...]] = set()
-        keep_indices: t.List[int] = []
-        freeze_flags = [
-            pa.types.is_nested(f.type) or pa.types.is_floating(f.type)
-            for f in key_tbl.schema
-        ]
-        col_lists = [col.to_pylist() for col in key_tbl.columns]
-        if len(join_cols) == 1:
-            freeze0 = freeze_flags[0]
-            for idx, val in enumerate(col_lists[0]):
-                key = _freeze_key_val(val) if freeze0 else val
-                if key not in seen:
-                    seen.add(key)
-                    keep_indices.append(idx)
-        elif any(freeze_flags):
-            for idx, row in enumerate(zip(*col_lists)):
-                frozen = tuple(_freeze_key_val(v) if fr else v for v, fr in zip(row, freeze_flags))
-                if frozen not in seen:
-                    seen.add(frozen)
-                    keep_indices.append(idx)
-        else:
-            for idx, row in enumerate(zip(*col_lists)):
-                if row not in seen:
-                    seen.add(row)
-                    keep_indices.append(idx)
-        return key_tbl.take(keep_indices)
-    uuid_cols: t.List[t.Tuple[str, bool]] = []
-    for idx, col_name in enumerate(join_cols):
-        field = key_tbl.schema.field(idx)
-        if getattr(field.type, "extension_name", None) == "arrow.uuid":
-            uuid_cols.append((col_name, field.nullable))
-            col = key_tbl.column(idx)
-            storage_col = (
-                pa.chunked_array([c.storage for c in col.chunks], type=pa.binary(16))
-                if isinstance(col, pa.ChunkedArray)
-                else col.storage
-            )
-            key_tbl = key_tbl.set_column(idx, pa.field(col_name, pa.binary(16), nullable=field.nullable), storage_col)
-    unique_keys = key_tbl.group_by(join_cols).aggregate([])
-    for col_name, orig_nullable in uuid_cols:
-        idx = unique_keys.schema.get_field_index(col_name)
-        col = unique_keys.column(idx)
-        ext_col = pa.chunked_array(
-            [pa.ExtensionArray.from_storage(pa.uuid(), c) for c in col.chunks],
-            type=pa.uuid(),
-        )
-        unique_keys = unique_keys.set_column(
-            idx, pa.field(col_name, pa.uuid(), nullable=orig_nullable or col.null_count > 0), ext_col
-        )
-    return unique_keys
 
 
 def build_null_safe_match_filter(

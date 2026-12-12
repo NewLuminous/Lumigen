@@ -67,6 +67,7 @@ from engines.iceberg.arrow import (
     _unwrap_extension_storage,
     align_arrow_table_to_schema,
     cast_array_to_type,
+    deduplicate_keys,
     normalize_arrow_schema_for_iceberg,
     repeat_arrow_scalar,
     validate_arrow_schema,
@@ -75,7 +76,6 @@ from engines.iceberg.arrow import (
 from engines.iceberg.pushdown import (
     build_null_safe_match_filter,
     build_select_pushdown_filter,
-    deduplicate_keys,
     extract_pushdown_literal,
     try_native_iceberg_filter,
 )

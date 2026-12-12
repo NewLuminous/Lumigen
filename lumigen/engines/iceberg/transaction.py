@@ -21,6 +21,8 @@ if t.TYPE_CHECKING:
     from pyiceberg.table import Table as PyIcebergTable
     from engines.iceberg.arrow import SpillableArrowBuffer
 
+from engines.iceberg.arrow import unwrap_uuid_partition_cols
+
 logger = logging.getLogger(__name__)
 _NAN_PARTITION_SENTINEL = object()
 
@@ -36,40 +38,6 @@ def _norm_partition_val(v: t.Any) -> t.Any:
 def _partition_record_key(record: t.Any, num_fields: int) -> t.Tuple[t.Any, ...]:
     """Converts an Iceberg partition Record to a hashable tuple normalizing float NaN and UUIDs."""
     return tuple(_norm_partition_val(record[i]) for i in range(num_fields))
-
-
-def _unwrap_uuid_partition_cols(
-    df: pa.Table,
-    iceberg_tbl: PyIcebergTable,
-    *,
-    schema: t.Any = None,
-    spec: t.Any = None,
-) -> pa.Table:
-    """Unwraps Arrow UUID extension columns referenced by partition fields to binary(16) storage."""
-    eff_spec = spec if spec is not None else iceberg_tbl.spec()
-    if eff_spec.is_unpartitioned():
-        return df
-    eff_schema = schema if schema is not None else iceberg_tbl.schema()
-    uuid_part_cols: t.Set[str] = set()
-    for pf in eff_spec.fields:
-        col_name = eff_schema.find_column_name(pf.source_id)
-        if not col_name or "." in col_name:
-            continue
-        fld = eff_schema.find_field(pf.source_id)
-        if isinstance(fld.field_type, UUIDType):
-            uuid_part_cols.add(col_name.lower())
-    if not uuid_part_cols:
-        return df
-    out = df
-    for idx, field in enumerate(out.schema):
-        if field.name.lower() in uuid_part_cols and (
-            isinstance(field.type, pa.ExtensionType) or hasattr(field.type, "storage_type")
-        ):
-            col = out.column(idx)
-            storage_type = field.type.storage_type
-            unwrapped_col = pa.chunked_array([c.storage for c in col.chunks], type=storage_type)
-            out = out.set_column(idx, field.with_type(storage_type), unwrapped_col)
-    return out
 
 
 class DMLOperation(Enum):
@@ -606,7 +574,7 @@ class WAPTransactionManager:
         if data_buffer is None:
             if df is None:
                 return
-            df = _unwrap_uuid_partition_cols(df, iceberg_tbl, schema=tx.table_metadata.schema(), spec=spec)
+            df = unwrap_uuid_partition_cols(df, iceberg_tbl, schema=tx.table_metadata.schema(), spec=spec)
             if _can_use_native_dynamic_overwrite(tx.table_metadata.schema(), spec):
                 branch_kwarg = {"branch": branch} if branch is not None else {}
                 tx.dynamic_partition_overwrite(df, **branch_kwarg)
@@ -616,7 +584,7 @@ class WAPTransactionManager:
             df.schema
             if df is not None
             else (
-                _unwrap_uuid_partition_cols(
+                unwrap_uuid_partition_cols(
                     pa.Table.from_batches([], schema=data_buffer.schema),
                     iceberg_tbl,
                     schema=tx.table_metadata.schema(),
@@ -639,7 +607,7 @@ class WAPTransactionManager:
         file_counter = itertools.count(0)
         chunks_iter = (
             (
-                _unwrap_uuid_partition_cols(chunk, iceberg_tbl, schema=tx.table_metadata.schema(), spec=spec)
+                unwrap_uuid_partition_cols(chunk, iceberg_tbl, schema=tx.table_metadata.schema(), spec=spec)
                 for chunk in data_buffer.iter_tables(max_chunk_bytes=data_buffer._threshold)
             )
             if data_buffer is not None
@@ -746,20 +714,20 @@ class WAPTransactionManager:
             for op in coalesced_ops:
                 if op.action == DMLOperation.APPEND:
                     if op.data is not None:
-                        tx.append(_unwrap_uuid_partition_cols(op.data, iceberg_tbl), **branch_kwarg)
+                        tx.append(unwrap_uuid_partition_cols(op.data, iceberg_tbl), **branch_kwarg)
                     elif op.data_buffer is not None:
                         if not op.data_buffer.spilled:
                             buf_tbl = op.data_buffer.to_table()
                             if buf_tbl is not None and buf_tbl.num_rows > 0:
-                                tx.append(_unwrap_uuid_partition_cols(buf_tbl, iceberg_tbl), **branch_kwarg)
+                                tx.append(unwrap_uuid_partition_cols(buf_tbl, iceberg_tbl), **branch_kwarg)
                         else:
                             for chunk in op.data_buffer.iter_tables(max_chunk_bytes=op.data_buffer._threshold):
                                 if chunk.num_rows > 0:
-                                    tx.append(_unwrap_uuid_partition_cols(chunk, iceberg_tbl), **branch_kwarg)
+                                    tx.append(unwrap_uuid_partition_cols(chunk, iceberg_tbl), **branch_kwarg)
                 elif op.action == DMLOperation.OVERWRITE:
                     if op.data is not None:
                         tx.overwrite(
-                            _unwrap_uuid_partition_cols(op.data, iceberg_tbl),
+                            unwrap_uuid_partition_cols(op.data, iceberg_tbl),
                             overwrite_filter=op.overwrite_filter,
                             case_sensitive=False,
                             **branch_kwarg,
@@ -769,7 +737,7 @@ class WAPTransactionManager:
                             buf_tbl = op.data_buffer.to_table()
                             if buf_tbl is not None and buf_tbl.num_rows > 0:
                                 tx.overwrite(
-                                    _unwrap_uuid_partition_cols(buf_tbl, iceberg_tbl),
+                                    unwrap_uuid_partition_cols(buf_tbl, iceberg_tbl),
                                     overwrite_filter=op.overwrite_filter,
                                     case_sensitive=False,
                                     **branch_kwarg,
@@ -781,7 +749,7 @@ class WAPTransactionManager:
                             for chunk in op.data_buffer.iter_tables(max_chunk_bytes=op.data_buffer._threshold):
                                 if chunk.num_rows == 0:
                                     continue
-                                unwrapped_chunk = _unwrap_uuid_partition_cols(chunk, iceberg_tbl)
+                                unwrapped_chunk = unwrap_uuid_partition_cols(chunk, iceberg_tbl)
                                 if first_chunk:
                                     tx.overwrite(
                                         unwrapped_chunk,

@@ -35,10 +35,12 @@ if t.TYPE_CHECKING:
 
 from engines.iceberg.dialect import IcebergDuckDB
 from engines.iceberg.nan_rewrite import (
-    collect_arrow_paths,
-    collect_schema_path_info,
     has_unsafe_negated_float_pred,
     rewrite_float_nan_comparisons,
+)
+from engines.iceberg.schema_paths import (
+    collect_arrow_paths,
+    collect_schema_path_info,
 )
 from engines.iceberg.parser import IcebergSQLParser
 from engines.iceberg.arrow import (
@@ -47,13 +49,13 @@ from engines.iceberg.arrow import (
     align_arrow_table_to_schema,
     build_aligned_record_batch_reader,
     cast_array_to_type,
+    deduplicate_keys,
     repeat_arrow_scalar,
     validate_arrow_schema,
     validate_static_partition_values,
 )
 from engines.iceberg.pushdown import (
     build_null_safe_match_filter,
-    deduplicate_keys,
     extract_pushdown_literal,
     try_native_iceberg_filter,
 )

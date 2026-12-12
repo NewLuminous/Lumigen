@@ -11,6 +11,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 from pyiceberg.schema import Schema
+from pyiceberg.types import UUIDType
 
 if t.TYPE_CHECKING:
     from pyiceberg.table import Table as PyIcebergTable
@@ -1186,3 +1187,109 @@ def validate_static_partition_values(
                 f"Fail Fast: Input rows contain values for partition column '{p_col}' that do not match "
                 f"static partition specification {p_col}={p_val!r}."
             )
+
+
+_NAN_SENTINEL = object()
+
+
+def _freeze_key_val(val: t.Any) -> t.Any:
+    if val is None:
+        return None
+    if isinstance(val, float) and math.isnan(val):
+        return _NAN_SENTINEL
+    if isinstance(val, dict):
+        return tuple((k, _freeze_key_val(v)) for k, v in val.items())
+    if isinstance(val, (list, tuple)):
+        return tuple(_freeze_key_val(v) for v in val)
+    return val
+
+
+def deduplicate_keys(df: pa.Table, join_cols: t.List[str]) -> pa.Table:
+    key_tbl = df.select(join_cols)
+    if len(key_tbl) <= 1:
+        return key_tbl
+    if any(pa.types.is_nested(field.type) for field in key_tbl.schema):
+        seen: t.Set[t.Tuple[t.Any, ...]] = set()
+        keep_indices: t.List[int] = []
+        freeze_flags = [
+            pa.types.is_nested(f.type) or pa.types.is_floating(f.type)
+            for f in key_tbl.schema
+        ]
+        col_lists = [col.to_pylist() for col in key_tbl.columns]
+        if len(join_cols) == 1:
+            freeze0 = freeze_flags[0]
+            for idx, val in enumerate(col_lists[0]):
+                key = _freeze_key_val(val) if freeze0 else val
+                if key not in seen:
+                    seen.add(key)
+                    keep_indices.append(idx)
+        elif any(freeze_flags):
+            for idx, row in enumerate(zip(*col_lists)):
+                frozen = tuple(_freeze_key_val(v) if fr else v for v, fr in zip(row, freeze_flags))
+                if frozen not in seen:
+                    seen.add(frozen)
+                    keep_indices.append(idx)
+        else:
+            for idx, row in enumerate(zip(*col_lists)):
+                if row not in seen:
+                    seen.add(row)
+                    keep_indices.append(idx)
+        return key_tbl.take(keep_indices)
+    uuid_cols: t.List[t.Tuple[str, bool]] = []
+    for idx, col_name in enumerate(join_cols):
+        field = key_tbl.schema.field(idx)
+        if getattr(field.type, "extension_name", None) == "arrow.uuid":
+            uuid_cols.append((col_name, field.nullable))
+            col = key_tbl.column(idx)
+            storage_col = (
+                pa.chunked_array([c.storage for c in col.chunks], type=pa.binary(16))
+                if isinstance(col, pa.ChunkedArray)
+                else col.storage
+            )
+            key_tbl = key_tbl.set_column(idx, pa.field(col_name, pa.binary(16), nullable=field.nullable), storage_col)
+    unique_keys = key_tbl.group_by(join_cols).aggregate([])
+    for col_name, orig_nullable in uuid_cols:
+        idx = unique_keys.schema.get_field_index(col_name)
+        col = unique_keys.column(idx)
+        ext_col = pa.chunked_array(
+            [pa.ExtensionArray.from_storage(pa.uuid(), c) for c in col.chunks],
+            type=pa.uuid(),
+        )
+        unique_keys = unique_keys.set_column(
+            idx, pa.field(col_name, pa.uuid(), nullable=orig_nullable or col.null_count > 0), ext_col
+        )
+    return unique_keys
+
+
+def unwrap_uuid_partition_cols(
+    df: pa.Table,
+    iceberg_tbl: PyIcebergTable,
+    *,
+    schema: t.Any = None,
+    spec: t.Any = None,
+) -> pa.Table:
+    """Unwraps Arrow UUID extension columns referenced by partition fields to binary(16) storage."""
+    eff_spec = spec if spec is not None else iceberg_tbl.spec()
+    if eff_spec.is_unpartitioned():
+        return df
+    eff_schema = schema if schema is not None else iceberg_tbl.schema()
+    uuid_part_cols: t.Set[str] = set()
+    for pf in eff_spec.fields:
+        col_name = eff_schema.find_column_name(pf.source_id)
+        if not col_name or "." in col_name:
+            continue
+        fld = eff_schema.find_field(pf.source_id)
+        if isinstance(fld.field_type, UUIDType):
+            uuid_part_cols.add(col_name.lower())
+    if not uuid_part_cols:
+        return df
+    out = df
+    for idx, field in enumerate(out.schema):
+        if field.name.lower() in uuid_part_cols and (
+            isinstance(field.type, pa.ExtensionType) or hasattr(field.type, "storage_type")
+        ):
+            col = out.column(idx)
+            storage_type = field.type.storage_type
+            unwrapped_col = pa.chunked_array([c.storage for c in col.chunks], type=storage_type)
+            out = out.set_column(idx, field.with_type(storage_type), unwrapped_col)
+    return out

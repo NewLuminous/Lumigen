@@ -43,7 +43,7 @@ from engines.iceberg.parser import (
     RenameColumnAction,
     UpdateColumnAction,
 )
-from engines.iceberg.query import iter_case_fallback_ids
+from engines.iceberg.identifiers import iter_case_fallback_ids
 from engines.iceberg.transaction import DMLOperation, StagedOperation
 from utils.sql import visible_cte_map
 

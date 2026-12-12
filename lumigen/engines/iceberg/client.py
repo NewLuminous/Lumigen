@@ -21,11 +21,10 @@ from engines.iceberg.transaction import (
     WAPTransactionManager,
     validate_flush_threshold_bytes,
 )
+from engines.iceberg.arrow import DEFAULT_SPILL_THRESHOLD_BYTES
+from engines.iceberg.identifiers import iter_case_fallback_ids, strip_catalog_prefix
 from engines.iceberg.query import (
-    DEFAULT_SPILL_THRESHOLD_BYTES,
     DuckDBQueryEngine,
-    iter_case_fallback_ids,
-    strip_catalog_prefix,
     validate_duckdb_threads,
 )
 from engines.iceberg.dml import DMLExecutor, normalize_partition_overwrite_mode
