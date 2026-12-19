@@ -1,6 +1,7 @@
 from __future__ import annotations
 import typing as t
 import logging
+import os
 from threading import Lock
 from sqlglot import exp, tokenize, TokenType
 from pyiceberg.catalog import CatalogType, WAREHOUSE_LOCATION, URI
@@ -30,6 +31,7 @@ from engines.iceberg.query import (
 from engines.iceberg.dml import DMLExecutor, normalize_partition_overwrite_mode
 from engines.iceberg.ddl import CreateTableResult, DDLExecutor
 from utils.decorators import TimeoutProxy
+from utils.ssl import TrustStoreManager
 
 logger = logging.getLogger(__name__)
 _pyiceberg_logger = logging.getLogger("pyiceberg")
@@ -641,6 +643,7 @@ def connect(
     lowercase_identifiers: t.Optional[bool] = None,
     partition_overwrite_mode: t.Literal["static", "dynamic"] = "static",
     duckdb_threads: t.Optional[int] = None,
+    ca_cert: t.Optional[str] = None,
 ) -> IcebergConnection:
     props = (catalog_properties or {}).copy()
 
@@ -653,6 +656,13 @@ def connect(
         for k, v in hadoop_config.items():
             if v is not None:
                 props["hadoop." + k] = v
+    if ca_cert:
+        bundle_path = TrustStoreManager.get_or_create_pem_bundle([ca_cert])
+        ssl_cfg = dict(props.get("ssl") or {}) if isinstance(props.get("ssl"), dict) else {}
+        ssl_cfg.setdefault("cabundle", bundle_path)
+        props["ssl"] = ssl_cfg
+        props.setdefault("ca_cert", bundle_path)
+        os.environ.setdefault("AWS_CA_BUNDLE", bundle_path)
     filtered_props = {k: v for k, v in props.items() if v is not None}
     if AWS_REGION not in filtered_props and S3_REGION not in filtered_props and _uses_s3_storage(catalog_type, filtered_props):
         filtered_props[AWS_REGION] = "us-east-1"

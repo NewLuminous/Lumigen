@@ -62,6 +62,7 @@ class ConnectionConfig(abc.ABC, BaseConfig):
     concurrent_tasks: int
     register_comments: bool
     pre_ping: bool
+    ca_cert: t.Optional[str] = None
     pretty_sql: bool = False
     schema_differ_overrides: t.Optional[t.Dict[str, t.Any]] = None
     catalog_type_overrides: t.Optional[t.Dict[str, str]] = None
@@ -179,7 +180,17 @@ class ConnectionConfig(abc.ABC, BaseConfig):
                     field_names.add(name)
 
         return field_names
-    
+
+    @field_validator("ca_cert")
+    @classmethod
+    def _validate_ca_cert(cls, v: t.Optional[str]) -> t.Optional[str]:
+        if v is None:
+            return None
+        expanded = os.path.expandvars(os.path.expanduser(v.strip()))
+        if not expanded or not os.path.isfile(expanded):
+            raise ConfigError(f"CA certificate file not found: '{expanded}'")
+        return expanded
+
     def get_address(self) -> t.Optional[str]:
         """The address for this connection"""
         addr_str = ""
@@ -217,7 +228,6 @@ class ClickHouseConnectionConfig(ConnectionConfig):
     http_proxy: t.Optional[str] = None
     # HTTPS/TLS settings
     verify: bool = True
-    ca_cert: t.Optional[str] = None
     client_cert: t.Optional[str] = None
     client_cert_key: t.Optional[str] = None
     https_proxy: t.Optional[str] = None
@@ -877,6 +887,7 @@ class IcebergConnectionConfig(ConnectionConfig):
             "catalog_properties",
             "hadoop_config",
             "connect_timeout",
+            "ca_cert",
         }
 
     @property
@@ -915,7 +926,6 @@ class KafkaConnectionConfig(ConnectionConfig):
         return {
             "bootstrap_servers",
             "group_id",
-            "config",
         }
 
     @property
@@ -927,7 +937,14 @@ class KafkaConnectionConfig(ConnectionConfig):
         from engines.kafka.kafka_client import connection
 
         return connection
-    
+
+    @property
+    def _static_connection_kwargs(self) -> t.Dict[str, t.Any]:
+        merged_config = dict(self.config or {})
+        if self.ca_cert:
+            merged_config.setdefault("ssl.ca.location", self.ca_cert)
+        return {"config": merged_config}
+
     def get_address(self) -> t.Optional[str]:
         return self.bootstrap_servers
 
@@ -1040,6 +1057,7 @@ class S3ConnectionConfig(FileSystemConnectionConfig):
             "s3_access_key_id",
             "s3_secret_access_key",
             "client_config",
+            "ca_cert",
         }
 
     @property
@@ -1063,6 +1081,9 @@ class SparkConnectionConfig(ConnectionConfig):
     config: t.Optional[t.Dict[str, t.Any]] = {}
     catalog: t.Optional[str] = None
     wap_enabled: bool = False
+    truststore_path: t.Optional[str] = None
+    truststore_password: t.Optional[str] = None
+    truststore_type: t.Optional[str] = None
     hive_support: t.Optional[bool] = True
 
     concurrent_tasks: int = 4
@@ -1072,6 +1093,16 @@ class SparkConnectionConfig(ConnectionConfig):
     type_: Literal["spark"] = Field(alias="type", default="spark")
 
     _engine_import_validator = _get_engine_import_validator("pyspark", "spark")
+
+    @field_validator("truststore_path")
+    @classmethod
+    def _validate_truststore_path(cls, v: t.Optional[str]) -> t.Optional[str]:
+        if v is None:
+            return None
+        expanded = os.path.expandvars(os.path.expanduser(v.strip()))
+        if not expanded or not os.path.isfile(expanded):
+            raise ConfigError(f"Truststore file not found: '{expanded}'")
+        return expanded
 
     @property
     def _connection_kwargs_keys(self) -> t.Set[str]:
@@ -1114,6 +1145,9 @@ class SparkConnectionConfig(ConnectionConfig):
             "spark": SQLContextManager().get_spark_session(
                 app_name=self.app_name,
                 conf=final_conf,  # Passing plain dict avoids Py4J dead-gateway crashes
+                truststore_path=self.truststore_path,
+                truststore_password=self.truststore_password,
+                truststore_type=self.truststore_type,
                 hive_support=self.hive_support,
                 log_level=self.log_level,
             )

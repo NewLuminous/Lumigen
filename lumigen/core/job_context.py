@@ -10,9 +10,11 @@ if t.TYPE_CHECKING:
     from core.config.connection import ConnectionConfig
 
 from core.config.root import Config
+from core.config.connection import SparkConnectionConfig
 from core.config.job import JobPropertiesModel, DataLoadMode
 from core.adapters import engine_adapter_factory
 from core.audit import AuditManager
+from utils.ssl import TrustStoreManager
 
 logger = logging.getLogger(__name__)
 
@@ -91,11 +93,28 @@ class JobContextBuilder:
         """
         Returns a fully populated JobContext.
         """
-        source_adapter = engine_adapter_factory(self.executor, self.config.source)
+        executor = self.executor
+        if isinstance(executor, SparkConnectionConfig) and not executor.truststore_path:
+            ca_certs = [
+                conn.ca_cert
+                for conn in (self.config.source, self.config.sink)
+                if conn is not None and getattr(conn, "ca_cert", None)
+            ]
+            if ca_certs:
+                ts_path, ts_pass, ts_type = TrustStoreManager.get_or_create_jks(ca_certs)
+                executor = executor.model_copy(
+                    update={
+                        "truststore_path": ts_path,
+                        "truststore_password": ts_pass,
+                        "truststore_type": ts_type,
+                    }
+                )
+
+        source_adapter = engine_adapter_factory(executor, self.config.source)
         
         sink_adapter = None
         if self.config.sink:
-            sink_adapter = engine_adapter_factory(self.executor, self.config.sink)
+            sink_adapter = engine_adapter_factory(executor, self.config.sink)
 
         job_props_model = JobPropertiesModel(**self.config.job_properties)
         if log_properties:

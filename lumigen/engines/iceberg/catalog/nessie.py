@@ -67,6 +67,7 @@ class NessieOAuth2Auth(AuthBase):
         password: str | None = None,
         scope: str | None = None,
         grant_type: str | None = None,
+        verify: t.Union[bool, str] = True,
     ):
         self.token_endpoint = token_endpoint
         self.issuer_url = issuer_url
@@ -76,6 +77,7 @@ class NessieOAuth2Auth(AuthBase):
         self.password = password
         self.scope = scope
         self.grant_type = grant_type or ("password" if username else "client_credentials")
+        self.verify = verify
         
         self._access_token: str | None = None
         self._expires_at: float = 0.0
@@ -87,7 +89,7 @@ class NessieOAuth2Auth(AuthBase):
             # If standard OpenID issuer is provided, fetch metadata
             try:
                 well_known_url = self.issuer_url.rstrip("/") + "/.well-known/openid-configuration"
-                r = requests.get(well_known_url, timeout=5)
+                r = requests.get(well_known_url, timeout=5, verify=self.verify)
                 r.raise_for_status()
                 endpoint = r.json().get("token_endpoint")
                 if endpoint:
@@ -120,7 +122,7 @@ class NessieOAuth2Auth(AuthBase):
         if self.client_id and self.client_secret and self.grant_type == "client_credentials":
             auth = (self.client_id, self.client_secret)
             
-        r = requests.post(endpoint, data=data, auth=auth, timeout=10)
+        r = requests.post(endpoint, data=data, auth=auth, timeout=10, verify=self.verify)
         r.raise_for_status()
         res = r.json()
         
@@ -162,7 +164,13 @@ class NessieCatalog(Catalog):
         
         # Setup HTTP Session & Authentication
         # Ref: https://projectnessie.org/nessie-latest/client_config/#nessie-client-configuration-options
+        ssl_cfg = properties.get("ssl")
+        ca_cert = properties.pop("ca_cert", None) or (
+            ssl_cfg.get("cabundle") if isinstance(ssl_cfg, dict) else None
+        )
         self.session = requests.Session()
+        if ca_cert:
+            self.session.verify = ca_cert
         auth_type = properties.pop("authentication.type", "NONE").upper()
         if auth_type == "BASIC":
             username = properties.pop("authentication.username", "")
@@ -195,6 +203,7 @@ class NessieCatalog(Catalog):
                 password=password,
                 scope=scope,
                 grant_type=grant_type,
+                verify=ca_cert if ca_cert else True,
             )
 
         # Remove unsupported PyIceberg properties
@@ -215,6 +224,8 @@ class NessieCatalog(Catalog):
             client_kwargs["endpoint_url"] = properties.get(S3_ENDPOINT)
         if S3_PROXY_URI in properties:
             client_kwargs["config_kwargs"] = {"proxies": {"http": properties[S3_PROXY_URI], "https": properties[S3_PROXY_URI]}}
+        if ca_cert:
+            client_kwargs.setdefault("verify", ca_cert)
             
         key = properties.get(S3_ACCESS_KEY_ID)
         secret = properties.get(S3_SECRET_ACCESS_KEY)

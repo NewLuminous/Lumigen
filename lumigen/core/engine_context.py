@@ -1,5 +1,7 @@
 import typing as t
 from enum import Enum
+import os
+import shlex
 import threading
 from collections import Counter
 import logging
@@ -55,6 +57,7 @@ class SQLContextManager:
             self._spark_functions: t.Set[str] = set()
             self._spark_udfs: t.Set[str] = set()
             self._persisted_spark_conf: t.Dict[str, str] = {}
+            self._active_truststore: t.Optional[t.Tuple[t.Optional[str], t.Optional[str]]] = None
 
             self._duckdb_conn: t.Optional['duckdb.DuckDBPyConnection'] = None
             self._duckdb_lock: threading.Lock = threading.Lock()
@@ -144,11 +147,15 @@ class SQLContextManager:
 
         self._spark_status = SparkStatus.UNINITIALIZED
         self._spark_session = None
+        self._active_truststore = None
 
     def get_spark_session(
             self,
             app_name: t.Optional[str] = None,
             conf: t.Optional[t.Union['SparkConf', t.Dict[str, t.Any]]] = None,
+            truststore_path: t.Optional[str] = None,
+            truststore_password: t.Optional[str] = None,
+            truststore_type: t.Optional[str] = None,
             hive_support: t.Optional[bool] = True,
             log_level: t.Optional[str] = "INFO",
             force_restart: bool = False,
@@ -209,10 +216,24 @@ class SQLContextManager:
                     self._stop_and_reset_spark()
         
         if self._spark_session:
+            if truststore_path and self._active_truststore != (truststore_path, truststore_type):
+                logger.warning(
+                    "Active SparkSession is already running with truststore %s; "
+                    "cannot re-initialize the JVM default SSLContext for '%s' without force_restart=True.",
+                    self._active_truststore,
+                    truststore_path,
+                )
             return self._spark_session
         
         with self._spark_lock:
             if self._spark_session:
+                if truststore_path and self._active_truststore != (truststore_path, truststore_type):
+                    logger.warning(
+                        "Active SparkSession is already running with truststore %s; "
+                        "cannot re-initialize the JVM default SSLContext for '%s' without force_restart=True.",
+                        self._active_truststore,
+                        truststore_path,
+                    )
                 return self._spark_session
             
             self._spark_status = SparkStatus.INITIALIZING
@@ -223,6 +244,15 @@ class SQLContextManager:
                 spark_conf = SparkConf()
                 for k, v in self._persisted_spark_conf.items():
                     spark_conf.set(k, str(v))
+
+                if truststore_path:
+                    self._apply_truststore_conf(
+                        spark_conf,
+                        truststore_path=truststore_path,
+                        truststore_password=truststore_password,
+                        truststore_type=truststore_type,
+                    )
+                    self._active_truststore = (truststore_path, truststore_type)
 
                 if spark_conf.get("spark.eventLog.enabled", "false").lower() == "true":
                     log_dir = spark_conf.get("spark.eventLog.dir", "")
@@ -267,6 +297,87 @@ class SQLContextManager:
 
         return self._spark_session
     
+    @staticmethod
+    def _append_java_opts(existing: str, additions: str) -> str:
+        existing = (existing or "").strip()
+        additions = (additions or "").strip()
+        if not existing:
+            return additions
+        if not additions:
+            return existing
+        return f"{existing} {additions}"
+
+    @classmethod
+    def _apply_truststore_conf(
+        cls,
+        spark_conf: 'SparkConf',
+        truststore_path: str,
+        truststore_password: t.Optional[str] = None,
+        truststore_type: t.Optional[str] = None,
+    ) -> None:
+        def _build_flags(path: str) -> str:
+            flags = [f"-Djavax.net.ssl.trustStore={path}"]
+            if truststore_password:
+                flags.append(f"-Djavax.net.ssl.trustStorePassword={truststore_password}")
+            if truststore_type:
+                flags.append(f"-Djavax.net.ssl.trustStoreType={truststore_type}")
+            return " ".join(flags)
+
+        driver_flags = _build_flags(truststore_path)
+        executor_flags = _build_flags(f"./{os.path.basename(truststore_path)}")
+
+        existing_driver_opts = spark_conf.get("spark.driver.extraJavaOptions", "")
+        if "-Djavax.net.ssl.trustStore=" not in existing_driver_opts:
+            spark_conf.set(
+                "spark.driver.extraJavaOptions",
+                cls._append_java_opts(existing_driver_opts, driver_flags),
+            )
+
+        existing_exec_opts = spark_conf.get("spark.executor.extraJavaOptions", "")
+        if "-Djavax.net.ssl.trustStore=" not in existing_exec_opts:
+            spark_conf.set(
+                "spark.executor.extraJavaOptions",
+                cls._append_java_opts(existing_exec_opts, executor_flags),
+            )
+
+        existing_files = spark_conf.get("spark.files", "")
+        file_list = [f.strip() for f in existing_files.split(",") if f.strip()]
+        if truststore_path not in file_list:
+            file_list.append(truststore_path)
+            spark_conf.set("spark.files", ",".join(file_list))
+
+        # Inject driver-java-options into PYSPARK_SUBMIT_ARGS for local JVM startup.
+        existing_submit = os.environ.get("PYSPARK_SUBMIT_ARGS", "").strip()
+        if "-Djavax.net.ssl.trustStore=" not in existing_submit:
+            if existing_submit:
+                tokens = shlex.split(existing_submit)
+            else:
+                tokens = ["pyspark-shell"]
+            has_shell = tokens[-1] == "pyspark-shell" if tokens else False
+            shell_token = [tokens.pop()] if has_shell else ["pyspark-shell"]
+
+            if "--driver-java-options" in tokens:
+                idx = tokens.index("--driver-java-options")
+                if idx + 1 < len(tokens):
+                    tokens[idx + 1] = cls._append_java_opts(tokens[idx + 1], driver_flags)
+                else:
+                    tokens.append(driver_flags)
+            else:
+                tokens.extend(["--driver-java-options", driver_flags])
+
+            tokens.extend(shell_token)
+            os.environ["PYSPARK_SUBMIT_ARGS"] = " ".join(shlex.quote(tok) for tok in tokens)
+
+        # Ensure Spark UI redacts credentials and truststore password in extraJavaOptions.
+        redaction_regex = spark_conf.get(
+            "spark.redaction.regex",
+            "(?i)secret|password|token|access[.]key",
+        )
+        for token in ("credential", "extraJavaOptions") if truststore_password else ("credential",):
+            if token.lower() not in redaction_regex.lower():
+                redaction_regex = f"{redaction_regex}|{token}"
+        spark_conf.set("spark.redaction.regex", redaction_regex)
+
     def get_spark_status(self) -> SparkStatus:
         """Returns the current status of the Spark session initialization."""
         return self._spark_status
@@ -387,6 +498,9 @@ class SQLContextManager:
         with self._polars_lock:
             if self._polars_context:
                 self._polars_context = None
+
+        from utils.ssl import TrustStoreManager
+        TrustStoreManager.cleanup()
 
     def __enter__(self) -> 'SQLContextManager':
         """Allows the manager to be used as a context manager."""

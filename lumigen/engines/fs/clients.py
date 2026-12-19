@@ -9,6 +9,7 @@ if t.TYPE_CHECKING:
     from fsspec import AbstractFileSystem
 
 from engines.fs.cursor import FileSystemCursor
+from utils.ssl import TrustStoreManager
 
 
 class FileSystemConnection(ABC):
@@ -99,11 +100,13 @@ class HDFSConnection(FileSystemConnection):
 class S3Connection(FileSystemConnection):
     def __init__(self, endpoint_url: t.Optional[str] = None,
                  s3_access_key_id: t.Optional[str] = None, s3_secret_access_key: t.Optional[str] = None,
-                 client_config: t.Optional[t.Dict[str, t.Any]] = None):
+                 client_config: t.Optional[t.Dict[str, t.Any]] = None,
+                 ca_cert: t.Optional[str] = None):
         self.endpoint_url = endpoint_url
         self.s3_access_key_id = s3_access_key_id
         self.s3_secret_access_key= s3_secret_access_key
         self.client_config = client_config or {}
+        self.ca_cert = ca_cert
 
         self._fs: t.Optional[S3FileSystem] = None
 
@@ -117,6 +120,8 @@ class S3Connection(FileSystemConnection):
             client_kwargs = dict(self.client_config)
             if self.endpoint_url:
                 client_kwargs.setdefault("endpoint_url", self.endpoint_url)
+            if self.ca_cert and "verify" not in client_kwargs:
+                client_kwargs["verify"] = TrustStoreManager.get_or_create_pem_bundle([self.ca_cert])
 
             # Enforce path-style access and socket resilience for SeaweedFS/MinIO
             config_kwargs: t.Dict = client_kwargs.pop("config_kwargs", {})

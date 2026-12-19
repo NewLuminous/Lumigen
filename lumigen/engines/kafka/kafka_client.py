@@ -456,7 +456,15 @@ class KafkaClientConnection:
         if self._admin is None:
             with self._admin_lock:
                 if self._admin is None:
-                    self._admin = AdminClient({'bootstrap.servers': self.bootstrap_servers})
+                    admin_config = merge_dicts(
+                        {'bootstrap.servers': self.bootstrap_servers},
+                        {
+                            k: v
+                            for k, v in (self.config or {}).items()
+                            if k.startswith(("ssl.", "security.", "sasl."))
+                        },
+                    )
+                    self._admin = AdminClient(admin_config)
         return self._admin
 
     def get_admin(self) -> AdminClient:

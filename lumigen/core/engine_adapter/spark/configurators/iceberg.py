@@ -159,6 +159,12 @@ class SparkIcebergConfigurator(SparkAdapterConfigurator):
             if (not key) or (not secret):
                 spark.conf.set(f"spark.sql.catalog.{catalog}.client.credentials-provider", "software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider")
             if key and secret:
+                redaction_regex = spark.conf.get(
+                    "spark.redaction.regex",
+                    "(?i)secret|password|token|access[.]key",
+                )
+                if "credential" not in redaction_regex.lower():
+                    spark.conf.set("spark.redaction.regex", f"{redaction_regex}|credential")
                 self._set_conf_default(spark, f"spark.sql.catalog.{catalog}.credential", f"{key}:{secret}")
 
         if is_aws_catalog:
