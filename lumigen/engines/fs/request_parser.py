@@ -38,14 +38,19 @@ class FileOptions(BaseModel):
         description="Whether to ignore corrupted/unreadable files and continue processing. If False (default), any error throws an exception."
     )
 
-    csv_quote_char: str = Field(default='"')
-    csv_escape_char: str = Field(default='\\')
-    csv_comment_char: t.Optional[str] = Field(default=None, description="Single character used to identify and skip comment lines.")
+    csv_quote_char: str = Field(default='"', min_length=1, max_length=1)
+    csv_escape_char: str = Field(default='\\', min_length=1, max_length=1)
+    csv_comment_char: t.Optional[str] = Field(
+        default=None,
+        min_length=1,
+        max_length=1,
+        description="Single character used to identify and skip comment lines.",
+    )
     csv_on_bad_lines: t.Literal['error', 'skip', 'warn'] = Field(
         default='error', 
         description="Handling policy for corrupted lines with too many fields. 'error' throws an exception; 'skip' drops them; 'warn' raises a warning and drops them."
     )
-    excel_skip_rows: int = Field(default=0, description="The number of rows from the beginning of the file that should be ignored.")
+    excel_skip_rows: int = Field(default=0, ge=0, description="The number of rows from the beginning of the file that should be ignored.")
 
 class FileRequest(BaseModel):
     """
@@ -57,19 +62,24 @@ class FileRequest(BaseModel):
     file_pattern: t.Optional[str] = None
     modified_since: t.Optional[datetime] = None
     options: FileOptions = Field(default_factory=FileOptions)
-    concurrency: int = 4
+    concurrency: int = Field(default=4, ge=1)
 
     @field_validator('operation', mode='before')
     @classmethod
-    def normalize_delete_operation(cls, v: t.Any) -> t.Any:
-        if isinstance(v, str) and v.lower() == "delete":
-            return "remove"
+    def normalize_operation(cls, v: t.Any) -> t.Any:
+        if isinstance(v, str):
+            normalized = v.strip().lower()
+            if normalized == "delete":
+                return "remove"
+            return normalized
         return v
 
     @model_validator(mode='after')
     def check_either_path_or_pattern(self) -> FileRequest:
         if not self.file_path and not self.file_pattern:
             raise ValueError("Either 'file_path' or 'file_pattern' must be provided.")
+        if self.operation in (FileOperationType.WRITE, FileOperationType.APPEND) and not self.file_path:
+            raise ValueError(f"'file_path' must be provided for '{self.operation.value}' operations.")
         return self
 
 

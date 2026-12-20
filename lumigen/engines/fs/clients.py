@@ -41,26 +41,42 @@ class FileSystemConnection(ABC):
     def commit(self) -> None:
         """
         Satisfies PEP-249 DB-API requirements for Pandas.
-        Note: Actual WAP transactions in this engine are managed and committed locally by the IcebergCursor.
+        Filesystem connections do not manage multi-statement transactions, so this is a no-op.
         """
         pass
 
     def rollback(self) -> None:
         """
         Satisfies PEP-249 DB-API requirements for Pandas error-handling.
-        Note: Actual WAP rollbacks are handled locally by the IcebergCursor.
+        Filesystem connections do not manage multi-statement transactions, so this is a no-op.
         """
         pass
 
     def close(self) -> None:
-        """Closes the connection object. Cursors must be closed separately."""
-        pass
+        """Closes the connection object and releases the underlying filesystem reference."""
+        fs = self._fs
+        self._fs = None
+        if fs is None:
+            return
+        if hasattr(fs, "close"):
+            try:
+                fs.close()
+            except Exception:
+                pass
+        elif hasattr(fs, "close_session") and getattr(fs, "_s3creator", None) is not None:
+            try:
+                fs.close_session(fs.loop, fs._s3creator)
+                fs._s3creator = None
+                fs._s3 = None
+            except Exception:
+                pass
 
 class HDFSConnection(FileSystemConnection):
     def __init__(self, host: str = "default", port: int = 0,
                  user: t.Optional[str] = None, kerb_ticket: t.Optional[str] = None,
                  replication: int = 3,
                  extra_conf: t.Optional[t.Dict[str, t.Any]] = None):
+        super().__init__()
         self.host = host
         self.port = port
         self.user = user
@@ -82,7 +98,7 @@ class HDFSConnection(FileSystemConnection):
                 user=self.user,
                 kerb_ticket=self.kerb_ticket,
                 replication=self.replication,
-                extra_conf=self.extra_conf,
+                extra_conf=extra_conf,
             )
 
         return self._fs
@@ -91,9 +107,19 @@ class HDFSConnection(FileSystemConnection):
         self.fs.ls("/", detail=False)
 
     def exists(self, file_path: str) -> bool:
-        cleaned_path = re.sub(r'^hdfs://(?:[^/]+)?', '', file_path) or '/'
+        if not file_path or not file_path.strip():
+            return False
+        cleaned_path = re.sub(r'^hdfs://(?:[^/]+)?', '', file_path, flags=re.IGNORECASE) or '/'
         try:
-            return len(self.fs.ls(cleaned_path, detail=False)) > 0
+            if len(self.fs.ls(cleaned_path, detail=False)) > 0:
+                return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            pass
+        try:
+            self.fs.info(cleaned_path)
+            return True
         except (FileNotFoundError, OSError):
             return False
 
@@ -102,9 +128,10 @@ class S3Connection(FileSystemConnection):
                  s3_access_key_id: t.Optional[str] = None, s3_secret_access_key: t.Optional[str] = None,
                  client_config: t.Optional[t.Dict[str, t.Any]] = None,
                  ca_cert: t.Optional[str] = None):
+        super().__init__()
         self.endpoint_url = endpoint_url
         self.s3_access_key_id = s3_access_key_id
-        self.s3_secret_access_key= s3_secret_access_key
+        self.s3_secret_access_key = s3_secret_access_key
         self.client_config = client_config or {}
         self.ca_cert = ca_cert
 
@@ -113,18 +140,22 @@ class S3Connection(FileSystemConnection):
     @property
     def fs(self) -> S3FileSystem:
         if self._fs is None:
-            key = self.s3_access_key_id or self.client_config.get("aws_access_key_id")
-            secret = self.s3_secret_access_key or self.client_config.get("aws_secret_access_key")
+            client_kwargs = dict(self.client_config)
+            cfg_key = client_kwargs.pop("aws_access_key_id", None)
+            cfg_secret = client_kwargs.pop("aws_secret_access_key", None)
+            cfg_endpoint = client_kwargs.pop("endpoint_url", None)
+
+            key = self.s3_access_key_id or cfg_key
+            secret = self.s3_secret_access_key or cfg_secret
+            endpoint_url = self.endpoint_url or cfg_endpoint
             anon = not key or not secret
 
-            client_kwargs = dict(self.client_config)
-            if self.endpoint_url:
-                client_kwargs.setdefault("endpoint_url", self.endpoint_url)
             if self.ca_cert and "verify" not in client_kwargs:
                 client_kwargs["verify"] = TrustStoreManager.get_or_create_pem_bundle([self.ca_cert])
 
             # Enforce path-style access and socket resilience for SeaweedFS/MinIO
-            config_kwargs: t.Dict = client_kwargs.pop("config_kwargs", {})
+            raw_config_kwargs = client_kwargs.pop("config_kwargs", None)
+            config_kwargs: t.Dict[str, t.Any] = dict(raw_config_kwargs) if raw_config_kwargs else {}
             config_kwargs.setdefault("max_pool_connections", 50)
             config_kwargs.setdefault("connect_timeout", 60)
             config_kwargs.setdefault("read_timeout", 60)
@@ -132,12 +163,13 @@ class S3Connection(FileSystemConnection):
             config_kwargs.setdefault("s3", {"addressing_style": "path"})
 
             self._fs = S3FileSystem(
-                endpoint_url=self.endpoint_url,
-                key=self.s3_access_key_id,
-                secret=self.s3_secret_access_key,
+                endpoint_url=endpoint_url,
+                key=key,
+                secret=secret,
                 anon=anon,
                 use_listings_cache=False,
                 version_aware=False,
+                skip_instance_cache=True,
                 default_cache_type="readahead",  # Avoids erratic micro-range requests
                 client_kwargs=client_kwargs,
                 config_kwargs=config_kwargs,
@@ -149,9 +181,19 @@ class S3Connection(FileSystemConnection):
         self.fs.call_s3('list_buckets')
 
     def exists(self, file_path: str) -> bool:
-        stripped_path = re.sub(r'^s3[a-z]?://', '', file_path)
+        if not file_path or not file_path.strip():
+            return False
+        stripped_path = re.sub(r'^s3[a-z]?://', '', file_path, flags=re.IGNORECASE)
+        if not stripped_path or not stripped_path.strip("/"):
+            return False
         try:
-            # Fast existence check avoiding 404 HEAD retries
-            return len(self.fs.ls(stripped_path, detail=False)) > 0
+            # Fast existence check avoiding 404 HEAD retries on SeaweedFS/MinIO
+            if len(self.fs.ls(stripped_path, detail=False)) > 0:
+                return True
+        except (FileNotFoundError, OSError):
+            return False
+        try:
+            self.fs.info(stripped_path)
+            return True
         except (FileNotFoundError, OSError):
             return False

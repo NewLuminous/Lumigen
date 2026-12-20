@@ -359,10 +359,12 @@ def _arrow_type_to_sqlglot(pa_type: pa.DataType) -> exp.DataType:
         return exp.DataType.build(exp.DataType.Type.DOUBLE)
     elif pa.types.is_string(pa_type) or pa.types.is_large_string(pa_type):
         return exp.DataType.build(exp.DataType.Type.TEXT)
-    elif pa.types.is_binary(pa_type) or pa.types.is_large_binary(pa_type):
+    elif pa.types.is_binary(pa_type) or pa.types.is_large_binary(pa_type) or pa.types.is_fixed_size_binary(pa_type):
         return exp.DataType.build(exp.DataType.Type.BINARY)
     elif pa.types.is_date(pa_type):
         return exp.DataType.build(exp.DataType.Type.DATE)
+    elif pa.types.is_time(pa_type):
+        return exp.DataType.build(exp.DataType.Type.TIME)
     elif pa.types.is_timestamp(pa_type):
         return (
             exp.DataType.build(exp.DataType.Type.TIMESTAMPTZ)
@@ -373,7 +375,7 @@ def _arrow_type_to_sqlglot(pa_type: pa.DataType) -> exp.DataType:
         return exp.DataType.build(exp.DataType.Type.INTERVAL)
     elif pa.types.is_decimal(pa_type):
         return exp.DataType.build(exp.DataType.Type.DECIMAL)
-    elif pa.types.is_list(pa_type) or pa.types.is_large_list(pa_type):
+    elif pa.types.is_list(pa_type) or pa.types.is_large_list(pa_type) or pa.types.is_fixed_size_list(pa_type):
         return exp.DataType.build(exp.DataType.Type.ARRAY)
     elif pa.types.is_map(pa_type):
         return exp.DataType.build(exp.DataType.Type.MAP)
@@ -383,6 +385,60 @@ def _arrow_type_to_sqlglot(pa_type: pa.DataType) -> exp.DataType:
         return exp.DataType.build(exp.DataType.Type.NULL)
 
     return exp.DataType.build(exp.DataType.Type.USERDEFINED)
+
+def _infer_object_series_type(
+    series: pd.Series,
+    type_mappings: t.Dict[t.Any, exp.DataType],
+    sample_size: int = 1000,
+) -> exp.DataType:
+    """
+    Infers the SQLGlot DataType of an object-dtype Series using bounded strided
+    sampling with immediate early exit on str/TEXT or incompatible type mixes
+    (similar to DuckDB's pandas_analyze_sample).
+    """
+    text_type = exp.DataType.build(exp.DataType.Type.TEXT)
+    arr = series.to_numpy(copy=False)
+    n = len(arr)
+    if n == 0:
+        return text_type
+
+    step = max(1, n // sample_size)
+    numeric_types = exp.DataType.INTEGER_TYPES | exp.DataType.REAL_TYPES
+    exp_type: t.Optional[exp.DataType] = None
+
+    for v in arr[::step]:
+        if v is None or v is pd.NA or v is pd.NaT:
+            continue
+        if isinstance(v, (float, np.floating)) and v != v:
+            continue
+        if isinstance(v, (np.datetime64, np.timedelta64)) and pd.isna(v):
+            continue
+
+        v_type = type(v)
+        if v_type is str:
+            return text_type
+
+        mapped = type_mappings.get(v_type, text_type)
+        if mapped.this == exp.DataType.Type.TEXT:
+            return text_type
+
+        if exp_type is None:
+            exp_type = mapped
+        elif mapped.this != exp_type.this:
+            if exp_type.this in numeric_types and mapped.this in numeric_types:
+                exp_type = exp.DataType.build(exp.DataType.Type.DOUBLE)
+            else:
+                return text_type
+
+    if exp_type is None and step > 1:
+        first_idx = series.first_valid_index()
+        if first_idx is not None:
+            val = series.loc[first_idx]
+            if isinstance(val, pd.Series):
+                val = val.iat[0]
+            return type_mappings.get(type(val), text_type)
+
+    return exp_type if exp_type is not None else text_type
 
 def columns_to_types_from_dtypes(
     dtypes: t.Iterable[t.Tuple[t.Hashable, t.Any]],
@@ -406,15 +462,7 @@ def columns_to_types_from_dtypes(
             or isinstance(column_type, getattr(np.dtypes, "ObjectDType", ()))
         ):
             if df is not None and column_name in df.columns:
-                series = df[column_name]
-                series_not_null = series[~series.isnull()]
-                if series_not_null.shape[0] > 0:
-                    sample_val = series_not_null.iat[0]
-                    exp_type = type_mappings.get(
-                        type(sample_val), exp.DataType.build(exp.DataType.Type.TEXT)
-                    )
-                else:
-                    exp_type = exp.DataType.build(exp.DataType.Type.TEXT)
+                exp_type = _infer_object_series_type(df[column_name], type_mappings)
             else:
                 exp_type = exp.DataType.build(exp.DataType.Type.TEXT)
         else:
@@ -494,6 +542,211 @@ def to_pandas_dtype(data_type: exp.DataType | exp.DATA_TYPE) -> str:
 
     # Fallback for Strings, Binary, JSON, Arrays, Structs, Maps, Objects, etc.
     return "object"
+
+def promote_pandas_dtype(dt1: t.Any, dt2: t.Any) -> t.Any:
+    """
+    Returns the wider compatible Pandas/Arrow dtype when merging schema columns across files
+    (e.g. int64 + double -> float64, int32 + int64 -> int64, int64 + string -> object).
+    """
+    if dt1 == dt2:
+        return dt1
+    if dt2 == object:
+        return dt1
+    if dt1 == object:
+        return dt2
+
+    is_bool1 = pd.api.types.is_bool_dtype(dt1)
+    is_bool2 = pd.api.types.is_bool_dtype(dt2)
+    if is_bool1 and is_bool2:
+        return dt1
+    if is_bool1 != is_bool2:
+        return pd.Series(dtype="object").dtype
+
+    is_int1 = pd.api.types.is_integer_dtype(dt1)
+    is_int2 = pd.api.types.is_integer_dtype(dt2)
+    is_flt1 = pd.api.types.is_float_dtype(dt1)
+    is_flt2 = pd.api.types.is_float_dtype(dt2)
+
+    has_arrow_dtype = hasattr(pd, "ArrowDtype")
+    is_dec1 = has_arrow_dtype and isinstance(dt1, pd.ArrowDtype) and pa.types.is_decimal(dt1.pyarrow_dtype)
+    is_dec2 = has_arrow_dtype and isinstance(dt2, pd.ArrowDtype) and pa.types.is_decimal(dt2.pyarrow_dtype)
+    if (is_dec1 and is_flt2) or (is_dec2 and is_flt1):
+        return pd.Series(dtype="float64").dtype
+    if (is_dec1 and is_int2) or (is_dec2 and is_int1):
+        dec_dt = dt1.pyarrow_dtype if is_dec1 else dt2.pyarrow_dtype
+        int_dt = dt2 if is_dec1 else dt1
+        sz = getattr(int_dt, "itemsize", 8)
+        int_digits = {1: 3, 2: 5, 4: 10, 8: 20}.get(sz, 20)
+        req_prec = max(dec_dt.precision, int_digits + dec_dt.scale)
+        if pa.types.is_decimal256(dec_dt) or req_prec > 38:
+            return pd.ArrowDtype(pa.decimal256(min(76, req_prec), dec_dt.scale))
+        return pd.ArrowDtype(pa.decimal128(req_prec, dec_dt.scale))
+
+    if (is_int1 and is_flt2) or (is_flt1 and is_int2):
+        return pd.Series(dtype="float64").dtype
+    if is_flt1 and is_flt2:
+        sz1 = getattr(dt1, "itemsize", 8)
+        sz2 = getattr(dt2, "itemsize", 8)
+        return dt1 if sz1 >= sz2 else dt2
+    if is_int1 and is_int2:
+        sz1 = getattr(dt1, "itemsize", 8)
+        sz2 = getattr(dt2, "itemsize", 8)
+        k1 = getattr(dt1, "kind", "i")
+        k2 = getattr(dt2, "kind", "i")
+        if k1 == k2:
+            return dt1 if sz1 >= sz2 else dt2
+        return pd.Series(dtype="float64").dtype
+
+    is_date1 = has_arrow_dtype and isinstance(dt1, pd.ArrowDtype) and pa.types.is_date(dt1.pyarrow_dtype)
+    is_date2 = has_arrow_dtype and isinstance(dt2, pd.ArrowDtype) and pa.types.is_date(dt2.pyarrow_dtype)
+    is_dt1 = pd.api.types.is_datetime64_any_dtype(dt1) and not is_date1
+    is_dt2 = pd.api.types.is_datetime64_any_dtype(dt2) and not is_date2
+    if (is_dt1 or is_date1) and (is_dt2 or is_date2):
+        if is_date1 and is_date2:
+            return pd.ArrowDtype(pa.date64())
+
+        def _is_tz_aware_dt(dt: t.Any) -> bool:
+            if isinstance(dt, pd.DatetimeTZDtype):
+                return True
+            if has_arrow_dtype and isinstance(dt, pd.ArrowDtype) and pa.types.is_timestamp(dt.pyarrow_dtype):
+                return bool(dt.pyarrow_dtype.tz)
+            return False
+
+        tz1 = _is_tz_aware_dt(dt1)
+        tz2 = _is_tz_aware_dt(dt2)
+        if tz1 or tz2:
+            if tz1 == tz2:
+                return dt1
+            return pd.Series(dtype="datetime64[ns, UTC]").dtype
+        return dt1 if is_dt1 else dt2
+
+    if (
+        hasattr(pd, "ArrowDtype")
+        and isinstance(dt1, pd.ArrowDtype)
+        and isinstance(dt2, pd.ArrowDtype)
+    ):
+        pa1, pa2 = dt1.pyarrow_dtype, dt2.pyarrow_dtype
+        if pa.types.is_decimal(pa1) and pa.types.is_decimal(pa2):
+            max_scale = max(pa1.scale, pa2.scale)
+            max_int_digits = max(pa1.precision - pa1.scale, pa2.precision - pa2.scale)
+            total_prec = max_int_digits + max_scale
+            if pa.types.is_decimal256(pa1) or pa.types.is_decimal256(pa2) or total_prec > 38:
+                return pd.ArrowDtype(pa.decimal256(min(76, total_prec), max_scale))
+            return pd.ArrowDtype(pa.decimal128(min(38, total_prec), max_scale))
+
+        is_list1 = pa.types.is_list(pa1) or pa.types.is_large_list(pa1) or pa.types.is_fixed_size_list(pa1)
+        is_list2 = pa.types.is_list(pa2) or pa.types.is_large_list(pa2) or pa.types.is_fixed_size_list(pa2)
+        if is_list1 and is_list2:
+            try:
+                unified = pa.unify_schemas(
+                    [pa.schema([pa.field("x", pa1)]), pa.schema([pa.field("x", pa2)])],
+                    promote_options="permissive",
+                ).field(0).type
+                return pd.ArrowDtype(unified)
+            except Exception:
+                return pd.ArrowDtype(pa.list_(pa.string()))
+
+        if pa.types.is_struct(pa1) and pa.types.is_struct(pa2):
+            try:
+                unified = pa.unify_schemas(
+                    [pa.schema([pa.field("x", pa1)]), pa.schema([pa.field("x", pa2)])],
+                    promote_options="permissive",
+                ).field(0).type
+                return pd.ArrowDtype(unified)
+            except Exception:
+                return dt1
+
+        if pa.types.is_map(pa1) and pa.types.is_map(pa2):
+            try:
+                unified = pa.unify_schemas(
+                    [pa.schema([pa.field("x", pa1)]), pa.schema([pa.field("x", pa2)])],
+                    promote_options="permissive",
+                ).field(0).type
+                return pd.ArrowDtype(unified)
+            except Exception:
+                return dt1
+
+        if pa.types.is_date(pa1) and pa.types.is_date(pa2):
+            return pd.ArrowDtype(pa.date64())
+
+        if pa.types.is_time(pa1) and pa.types.is_time(pa2):
+            return pd.ArrowDtype(pa.time64("us"))
+
+        is_bin1 = pa.types.is_binary(pa1) or pa.types.is_large_binary(pa1) or pa.types.is_fixed_size_binary(pa1)
+        is_bin2 = pa.types.is_binary(pa2) or pa.types.is_large_binary(pa2) or pa.types.is_fixed_size_binary(pa2)
+        if is_bin1 and is_bin2:
+            return pd.ArrowDtype(pa.binary())
+
+    if pd.api.types.is_string_dtype(dt1) and pd.api.types.is_string_dtype(dt2):
+        return pd.StringDtype()
+
+    return pd.Series(dtype="object").dtype
+
+def merge_schema_dfs(dfs: t.Sequence[pd.DataFrame]) -> pd.DataFrame:
+    """
+    Merges small schema-inference DataFrames (typically 0 or 1 row each) without
+    pd.concat() upcasting disjoint integers to float64 or mixing Python types in
+    object columns.
+    """
+    non_empty_col_dfs = [df for df in dfs if df is not None and len(df.columns) > 0]
+    if not non_empty_col_dfs:
+        return pd.DataFrame()
+    if len(non_empty_col_dfs) == 1:
+        return non_empty_col_dfs[0]
+
+    def _effective_col_dtype(df: pd.DataFrame, col: t.Any) -> t.Optional[t.Any]:
+        dt = df[col].dtype
+        if dt != object:
+            return dt
+        if not df.empty:
+            s = df[col]
+            s_not_null = s[~s.isnull()]
+            if s_not_null.shape[0] > 0:
+                sample = s_not_null.iat[0]
+                if isinstance(sample, (bool, np.bool_)):
+                    return np.dtype("bool")
+                if isinstance(sample, (int, np.integer)):
+                    return np.dtype("int64")
+                if isinstance(sample, (float, np.floating)):
+                    return np.dtype("float64")
+                if isinstance(sample, str):
+                    return pd.StringDtype()
+                if isinstance(sample, (bytes, bytearray)):
+                    return pd.ArrowDtype(pa.binary())
+                if isinstance(sample, datetime.datetime):
+                    return pd.DatetimeTZDtype("ns", "UTC") if sample.tzinfo else np.dtype("datetime64[ns]")
+                if isinstance(sample, datetime.date):
+                    return pd.ArrowDtype(pa.date32())
+                if isinstance(sample, datetime.time):
+                    return pd.ArrowDtype(pa.time64("us"))
+                if isinstance(sample, decimal.Decimal):
+                    return pd.ArrowDtype(pa.decimal128(38, 10))
+                if isinstance(sample, datetime.timedelta):
+                    return np.dtype("timedelta64[ns]")
+                if isinstance(sample, (list, np.ndarray)):
+                    return pd.ArrowDtype(pa.list_(pa.string()))
+                if isinstance(sample, dict):
+                    return pd.ArrowDtype(pa.map_(pa.string(), pa.string()))
+                return pd.StringDtype()
+        return None
+
+    col_dtypes: t.Dict[t.Any, t.Optional[t.Any]] = {}
+    for df in non_empty_col_dfs:
+        for col in df.columns:
+            eff_dt = _effective_col_dtype(df, col)
+            if col not in col_dtypes:
+                col_dtypes[col] = eff_dt
+            elif eff_dt is not None:
+                if col_dtypes[col] is None:
+                    col_dtypes[col] = eff_dt
+                else:
+                    promoted = promote_pandas_dtype(col_dtypes[col], eff_dt)
+                    col_dtypes[col] = pd.StringDtype() if promoted == object else promoted
+
+    return pd.DataFrame({
+        col: pd.Series(dtype=(dt if dt is not None else "object"))
+        for col, dt in col_dtypes.items()
+    })
 
 def empty_pandas_df(schema: t.Dict[str, exp.DataType | exp.DATA_TYPE]) -> pd.DataFrame:
     return pd.DataFrame({

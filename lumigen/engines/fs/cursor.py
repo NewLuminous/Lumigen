@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import pandas as pd
+import pyarrow as pa
 import datetime
 import uuid
 from glob import has_magic
@@ -12,24 +13,45 @@ import threading
 import queue
 from concurrent.futures import ThreadPoolExecutor
 import zipfile
+import lzma
+import tarfile
+import zlib
 
 if t.TYPE_CHECKING:
     from fsspec import AbstractFileSystem
 
 from engines.fs.request_parser import FileRequest, FileRequestParser, FileOperationType, FileOptions, RequestParseError
-from engines.fs.handlers import FileHandlerFactory
-from utils.dataset import columns_to_types_from_df
+from engines.fs.handlers import BaseFileHandler, FileHandlerFactory
+from utils.dataset import columns_to_types_from_df, merge_schema_dfs
 
-try:
-    import xlrd
-    XLRD_ERRORS = (xlrd.biffh.XLRDError,)
-except ImportError:
-    XLRD_ERRORS = ()
+_EXTRA_FILE_READ_ERRORS: t.List[t.Type[BaseException]] = []
+for _mod_name, _attr_path in (
+    ("xlrd", ("biffh", "XLRDError")),
+    ("python_calamine", ("CalamineError",)),
+    ("zstandard", ("ZstdError",)),
+    ("openpyxl.utils.exceptions", ("InvalidFileException",)),
+):
+    try:
+        _obj = __import__(_mod_name, fromlist=["*"])
+        for _attr in _attr_path:
+            _obj = getattr(_obj, _attr)
+        _EXTRA_FILE_READ_ERRORS.append(_obj)
+    except (ImportError, AttributeError):
+        pass
+
 FILE_READ_ERRORS = (
     OSError,               # Storage, network, permission (403), missing file (404)
+    EOFError,              # Truncated compressed streams (gzip, bz2, lzma, zstd)
     ValueError,            # Parsing errors (ParserError, EmptyDataError, ArrowInvalid)
     zipfile.BadZipFile,    # Corrupted Excel/ZIP archives
-) + XLRD_ERRORS
+    lzma.LZMAError,        # Corrupted XZ/LZMA archives
+    tarfile.TarError,      # Corrupted TAR archives
+    zlib.error,            # Corrupted deflate/zlib streams
+) + tuple(_EXTRA_FILE_READ_ERRORS)
+
+_HDFS_URI_RE = re.compile(r'^hdfs://(?:[^/]+)?', re.IGNORECASE)
+_GENERIC_URI_RE = re.compile(r'^[a-zA-Z][a-zA-Z0-9+.-]*://')
+_FATAL_FS_ERRORS = (PermissionError, ConnectionError, TimeoutError)
 
 logger = logging.getLogger(__name__)
 
@@ -40,10 +62,28 @@ class FileSystemCursor:
     def __init__(self, fs: AbstractFileSystem):
         self._fs = fs
         self._last_df: t.Optional[pd.DataFrame] = None
+        self._chunk_iterator: t.Optional[t.Iterator[pd.DataFrame]] = None
         self._row_iterator: t.Optional[t.Iterator[t.Tuple]] = None
+        self._row_iter_started: bool = False
+        self._closables: t.List[t.Any] = []
 
     def close(self) -> None:
-        pass
+        for attr in ("_row_iterator", "_chunk_iterator"):
+            it = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if it is not None and hasattr(it, "close"):
+                try:
+                    it.close()
+                except Exception:
+                    pass
+        for closable in self._closables:
+            if closable is not None and hasattr(closable, "close"):
+                try:
+                    closable.close()
+                except Exception:
+                    pass
+        self._closables.clear()
+        self._row_iter_started = False
 
     @staticmethod
     def _clean_path(path: str) -> str:
@@ -54,23 +94,34 @@ class FileSystemCursor:
         if not path:
             return path
             
-        # HDFS-specific authority stripping
-        if path.startswith("hdfs://"):
-            cleaned = re.sub(r'^hdfs://(?:[^/]+)?', '', path)
+        # HDFS-specific authority stripping (case-insensitive)
+        if path.lower().startswith("hdfs://"):
+            cleaned = _HDFS_URI_RE.sub('', path)
             return cleaned if cleaned else "/"
             
         # Universal scheme stripping (handles any alphanumeric scheme followed by ://)
-        return re.sub(r'^[a-zA-Z][a-zA-Z0-9+.-]*://', '', path)
+        return _GENERIC_URI_RE.sub('', path)
 
     @staticmethod
-    def _normalize_mtime(info: dict) -> datetime.datetime:
+    def _normalize_mtime(info: dict) -> t.Optional[datetime.datetime]:
         """
         Converts any fsspec file modification time into a standardized, timezone-aware UTC datetime.
         """
-        mtime = info.get("LastModified") or info.get("mtime") or info.get("time")
+        mtime = None
+        for key in ("LastModified", "mtime", "time"):
+            val = info.get(key)
+            if val is not None:
+                mtime = val
+                break
         
-        if mtime is None:
+        if mtime is None or isinstance(mtime, bool):
             return None
+
+        try:
+            if pd.isna(mtime):
+                return None
+        except (TypeError, ValueError):
+            pass
             
         # Timezone-aware datetime (e.g., s3fs, sftpfs)
         if isinstance(mtime, datetime.datetime) and mtime.tzinfo is not None:
@@ -87,6 +138,8 @@ class FileSystemCursor:
         # Pandas / Numpy Timestamp
         if hasattr(mtime, "to_pydatetime"):
             py_dt = mtime.to_pydatetime()
+            if py_dt is None:
+                return None
             if py_dt.tzinfo is None:
                 return py_dt.replace(tzinfo=datetime.timezone.utc)
             return py_dt.astimezone(datetime.timezone.utc)
@@ -95,59 +148,90 @@ class FileSystemCursor:
 
     def _lazy_glob(self, target_path: str, modified_since: t.Optional[t.Any] = None,
                    require_file_exists: bool = False,
-                   require_supported: bool = True, strict_extension_check: bool = False) -> t.Iterator[t.Tuple[str, t.Dict[str, t.Any]]]:
+                   require_supported: bool = True, strict_extension_check: bool = False,
+                   include_system_files: bool = False,
+                   is_pattern: t.Optional[bool] = None,
+                   matched_dirs: t.Optional[t.List[str]] = None) -> t.Iterator[t.Tuple[str, t.Dict[str, t.Any]]]:
         """
         Lazily evaluates glob patterns. Yields file metadata tuples one-by-one.
         Universally replaces fsspec.glob() and fsspec.exists()
         """
+        if isinstance(modified_since, datetime.datetime):
+            if modified_since.tzinfo is None:
+                modified_since = modified_since.replace(tzinfo=datetime.timezone.utc)
+            else:
+                modified_since = modified_since.astimezone(datetime.timezone.utc)
+
+        use_glob = has_magic(target_path) if is_pattern is None else (is_pattern and has_magic(target_path))
         pre_fetched_listing = None
         listing_fetched = False
+        known_is_dir = False
 
-        # Explicit extension validation
+        # Explicit extension validation (compression-aware)
         if require_supported and strict_extension_check and not target_path.endswith("/"):
-            _, ext = os.path.splitext(target_path)
-            if ext and not has_magic(ext):
+            target_handler, ext = FileHandlerFactory.get_handler_for_path(target_path)
+            if ext and (not use_glob or not has_magic(ext)) and target_handler is None:
                 ext_lower = ext.lower()
-                if FileHandlerFactory.get_handler(ext_lower) is None:
-                    is_dir = False
-                    
-                    # If the path has magic (e.g. **/*.parquet), it's not an absolute directory name.
-                    # It's an explicit file search for an unsupported type. It can be rejected instantly.
-                    if not has_magic(target_path):
-                        # Edge Case: Absolute path might be a directory named with a dot (e.g. /data/my.folder)
-                        try:
-                            pre_fetched_listing = self._fs.ls(target_path, detail=True)
-                            listing_fetched = True
-                            clean_target_stripped = target_path.strip("/")
-                            
-                            exact_file = next(
-                                (item for item in pre_fetched_listing if item.get("name", "").strip("/") == clean_target_stripped and item.get("type") == "file"), 
-                                None
-                            )
-                            # If it's not an exact file, but items were returned, it's a directory
-                            if exact_file is None and len(pre_fetched_listing) > 0:
-                                is_dir = True
-                        except (FileNotFoundError, OSError):
-                            pass
-                    
-                    # If it's a file pattern or a missing path, raise the error.
-                    if not is_dir:
-                        raise ValueError(f"Explicitly requested file extension '{ext_lower}' is not supported.")
+                is_dir = False
+                
+                # If the path has magic (e.g. **/*.parquet), it's not an absolute directory name.
+                # It's an explicit file search for an unsupported type. It can be rejected instantly.
+                if not use_glob:
+                    # Edge Case: Absolute path might be a directory named with a dot (e.g. /data/my.folder)
+                    try:
+                        pre_fetched_listing = self._fs.ls(target_path, detail=True)
+                        listing_fetched = True
+                        clean_target_stripped = target_path.strip("/")
+                        
+                        exact_file = next(
+                            (
+                                item for item in pre_fetched_listing
+                                if not item.get("name", "").endswith("/")
+                                and item.get("name", "").strip("/") == clean_target_stripped
+                                and item.get("type") == "file"
+                            ),
+                            None
+                        )
+                        # If it's not an exact file, but items were returned, it's a directory
+                        if exact_file is None and len(pre_fetched_listing) > 0:
+                            is_dir = True
+                            known_is_dir = True
+                        elif len(pre_fetched_listing) == 0:
+                            # Empty directory named with a dot (e.g. /data/v1.0)
+                            try:
+                                info = self._fs.info(target_path)
+                                if info.get("type") == "directory":
+                                    is_dir = True
+                                    known_is_dir = True
+                            except _FATAL_FS_ERRORS:
+                                raise
+                            except (FileNotFoundError, OSError):
+                                pass
+                    except _FATAL_FS_ERRORS:
+                        raise
+                    except (FileNotFoundError, OSError):
+                        pass
+                
+                # If it's a file pattern or a missing path, raise the error.
+                if not is_dir:
+                    raise ValueError(f"Explicitly requested file extension '{ext_lower}' is not supported.")
 
         def _matches_filter(path: str, info: t.Dict[str, t.Any]) -> bool:
-            if info.get("type") != "file":
+            if info.get("type") != "file" or path.endswith("/"):
                 return False
 
-            # Ignore Hadoop/Spark staging/system files
-            if "/_temporary/" in path or path.endswith("/_temporary"):
-                return False
-            basename = os.path.basename(path)
-            if basename in ("_SUCCESS", "_metadata", "_common_metadata") or basename.endswith(".crc"):
-                return False
+            if not include_system_files:
+                # Ignore Hadoop/Spark staging/system files (including relative '_temporary/...')
+                path_parts = [p for p in path.replace("\\", "/").split("/") if p]
+                if "_temporary" in path_parts:
+                    return False
+                basename = path_parts[-1] if path_parts else ""
+                if basename in ("_SUCCESS", "_metadata", "_common_metadata") or basename.endswith(".crc"):
+                    return False
             
             if require_supported:
-                ext = os.path.splitext(path)[-1].lower()
-                if FileHandlerFactory.get_handler(ext) is None:
+                handler, _ = FileHandlerFactory.get_handler_for_path(path)
+                if handler is None:
                     return False
             if modified_since is not None:
                 mtime = self._normalize_mtime(info)
@@ -155,8 +239,87 @@ class FileSystemCursor:
                     return False
             return True
 
+        protocol = getattr(self._fs, "protocol", None)
+        if isinstance(protocol, str):
+            is_local_fs = protocol.lower() in ("file", "local")
+        elif isinstance(protocol, (tuple, list, set, frozenset)):
+            is_local_fs = any(str(p).lower() in ("file", "local") for p in protocol)
+        else:
+            is_local_fs = False
+        match_target = target_path
+        if is_local_fs and use_glob:
+            match_target = target_path.replace("\\", "/")
+            while match_target.startswith("./"):
+                match_target = match_target[2:]
+
+        cwd_prefix = (os.getcwd().replace("\\", "/").rstrip("/") + "/") if (is_local_fs and use_glob and not os.path.isabs(match_target)) else ""
+        cwd_prefix_norm = os.path.normcase(cwd_prefix) if cwd_prefix else ""
+
+        def _match_path(p: str) -> str:
+            if cwd_prefix:
+                p_posix = p.replace("\\", "/")
+                if os.path.normcase(p_posix).startswith(cwd_prefix_norm):
+                    return p_posix[len(cwd_prefix):]
+            if match_target.startswith("/") and not p.startswith("/"):
+                return "/" + p
+            if not match_target.startswith("/") and p.startswith("/"):
+                return p.lstrip("/")
+            return p
+
+        seen_paths: t.Set[str] = set()
+        seen_dirs: t.Set[str] = set()
+
+        def _traverse_matched_dir(dataset_path: str) -> t.Iterator[t.Tuple[str, t.Dict[str, t.Any]]]:
+            norm_dir = dataset_path.rstrip("/")
+            if norm_dir in seen_dirs:
+                return
+            seen_dirs.add(norm_dir)
+
+            # Skip traversing into uncommitted staging directories unless requested
+            if not include_system_files and os.path.basename(norm_dir) == "_temporary":
+                return
+
+            if BaseFileHandler._is_object_store_prefix_fs(self._fs) and hasattr(self._fs, "find"):
+                try:
+                    found = self._fs.find(dataset_path, detail=True)
+                except _FATAL_FS_ERRORS:
+                    raise
+                except (FileNotFoundError, OSError):
+                    return
+                items = found.values() if isinstance(found, dict) else found
+                for sub_item in items:
+                    if not isinstance(sub_item, dict):
+                        continue
+                    raw_sub_name = sub_item.get("name", "")
+                    if raw_sub_name.endswith("/"):
+                        continue
+                    sub_path: str = _match_path(raw_sub_name)
+                    if sub_item.get("type") == "file" and sub_path not in seen_paths and _matches_filter(sub_path, sub_item):
+                        seen_paths.add(sub_path)
+                        yield (sub_path, sub_item)
+                return
+
+            try:
+                sub_item: t.Dict[str, t.Any]
+                for sub_item in self._fs.ls(dataset_path, detail=True):
+                    raw_sub_name = sub_item.get("name", "")
+                    if raw_sub_name.endswith("/") and raw_sub_name.strip("/") == norm_dir.strip("/"):
+                        continue
+                    sub_path: str = _match_path(raw_sub_name)
+                        
+                    if sub_item.get("type") == "file":
+                        if sub_path not in seen_paths and _matches_filter(sub_path, sub_item):
+                            seen_paths.add(sub_path)
+                            yield (sub_path, sub_item)
+                    elif sub_item.get("type") == "directory":
+                        yield from _traverse_matched_dir(sub_path)
+            except _FATAL_FS_ERRORS:
+                raise
+            except (FileNotFoundError, OSError):
+                pass
+
         # SCENARIO A: Absolute Path (Single LS Query Optimization)
-        if not has_magic(target_path):
+        if not use_glob:
             listing = None
             if listing_fetched:
                 listing = pre_fetched_listing
@@ -169,6 +332,8 @@ class FileSystemCursor:
                     if require_file_exists and os.path.splitext(target_path)[1]:
                         raise FileNotFoundError(f"No such file: '{target_path}'")
                     return
+                except _FATAL_FS_ERRORS:
+                    raise
                 except OSError:
                     # Catch PyArrow's HDFS bug where ls() on a file raises an uncaught generic OSError
                     pass
@@ -177,10 +342,28 @@ class FileSystemCursor:
                 try:
                     info = self._fs.info(target_path)
                     listing = [info]
-                except (FileNotFoundError, OSError):
+                except FileNotFoundError:
+                    if require_file_exists and os.path.splitext(target_path)[1]:
+                        raise FileNotFoundError(f"No such file: '{target_path}'")
+                    return
+                except _FATAL_FS_ERRORS:
+                    raise
+                except OSError:
                     return
 
             if not listing:
+                if known_is_dir:
+                    return
+                if require_file_exists and os.path.splitext(target_path)[1]:
+                    try:
+                        info = self._fs.info(target_path)
+                        if info.get("type") == "directory":
+                            return
+                    except _FATAL_FS_ERRORS:
+                        raise
+                    except (FileNotFoundError, OSError):
+                        pass
+                    raise FileNotFoundError(f"No such file: '{target_path}'")
                 return
 
             # Normalized path comparison (PyArrow strips leading slashes in paths, so we strip both sides)
@@ -188,7 +371,12 @@ class FileSystemCursor:
             
             # Check if listing contains an exact single file match (prevents S3 prefix collision bugs)
             exact_file = next(
-                (item for item in listing if item.get("name", "").strip("/") == clean_target_stripped and item.get("type") == "file"), 
+                (
+                    item for item in listing
+                    if not item.get("name", "").endswith("/")
+                    and item.get("name", "").strip("/") == clean_target_stripped
+                    and item.get("type") == "file"
+                ),
                 None
             )
 
@@ -198,86 +386,97 @@ class FileSystemCursor:
                     yield (target_path, exact_file) # Yield exactly what the user asked for
                 return
 
-            # Case 2: Target is a directory (listing contains directory contents)
+            # Case 2: Target is a directory (recursively traverse nested subdirectories / partitions)
+            seen_dirs.add(target_path.rstrip("/"))
+            has_nested_dir = any(
+                item.get("type") == "directory"
+                and not (item.get("name", "").endswith("/") and item.get("name", "").strip("/") == clean_target_stripped)
+                for item in listing
+            )
+            if has_nested_dir and BaseFileHandler._is_object_store_prefix_fs(self._fs) and hasattr(self._fs, "find"):
+                try:
+                    found = self._fs.find(target_path, detail=True)
+                except _FATAL_FS_ERRORS:
+                    raise
+                except (FileNotFoundError, OSError):
+                    return
+                items = found.values() if isinstance(found, dict) else found
+                for sub_item in items:
+                    if not isinstance(sub_item, dict):
+                        continue
+                    raw_sub_name = sub_item.get("name", "")
+                    if raw_sub_name.endswith("/"):
+                        continue
+                    sub_path: str = _match_path(raw_sub_name)
+                    if sub_item.get("type") == "file" and sub_path not in seen_paths and _matches_filter(sub_path, sub_item):
+                        seen_paths.add(sub_path)
+                        yield (sub_path, sub_item)
+                return
             for item in listing:
-                path: str = item.get("name", "")
-                if _matches_filter(path, item):
-                    # Ensure leading slashes match user input
-                    if target_path.startswith("/") and not path.startswith("/"):
-                        path = "/" + path
-                    yield (path, item)
+                raw_name = item.get("name", "")
+                if raw_name.endswith("/") and raw_name.strip("/") == clean_target_stripped:
+                    continue
+                path: str = _match_path(raw_name)
+                item_type = item.get("type")
+                if item_type == "file":
+                    if path not in seen_paths and _matches_filter(path, item):
+                        seen_paths.add(path)
+                        yield (path, item)
+                elif item_type == "directory":
+                    yield from _traverse_matched_dir(path)
             return
 
         # SCENARIO B: Glob Pattern (Lazy Traversal)
         # Identify the static root directory to start walking from
-        idx_star = target_path.find("*") if target_path.find("*") >= 0 else len(target_path)
-        idx_qmark = target_path.find("?") if target_path.find("?") >= 0 else len(target_path)
-        idx_brace = target_path.find("[") if target_path.find("[") >= 0 else len(target_path)
+        idx_star = match_target.find("*") if match_target.find("*") >= 0 else len(match_target)
+        idx_qmark = match_target.find("?") if match_target.find("?") >= 0 else len(match_target)
+        idx_brace = match_target.find("[") if match_target.find("[") >= 0 else len(match_target)
         min_idx = min(idx_star, idx_qmark, idx_brace)
 
-        if "/" in target_path[:min_idx]:
-            last_slash = target_path[:min_idx].rindex("/")
-            root = target_path[: last_slash + 1]
-            depth = target_path[last_slash + 1 :].count("/") + 1
+        if "/" in match_target[:min_idx]:
+            last_slash = match_target[:min_idx].rindex("/")
+            root = match_target[: last_slash + 1]
+            depth = match_target[last_slash + 1 :].count("/") + 1
         else:
             root = ""
-            depth = target_path[min_idx + 1 :].count("/") + 1
-        if "**" in target_path:
+            depth = match_target[min_idx + 1 :].count("/") + 1
+        if "**" in match_target:
             depth = None # Unlimited depth walk
 
         # Fix: HDFS throws IllegalArgumentException if root is "".
         if root == "":
-            root = "/"
+            root = "." if is_local_fs else "/"
 
-        pattern = re.compile(glob_translate(target_path))
-        seen_paths: t.Set[str] = set()
-
-        def _traverse_matched_dir(dataset_path: str) -> t.Iterator[t.Tuple[str, t.Dict[str, t.Any]]]:
-            # Skip traversing into uncommitted staging directories
-            if os.path.basename(dataset_path.rstrip("/")) == "_temporary":
-                return
-
-            try:
-                sub_item: t.Dict[str, t.Any]
-                for sub_item in self._fs.ls(dataset_path, detail=True):
-                    sub_path: str = sub_item.get("name", "")
-                    if target_path.startswith("/") and not sub_path.startswith("/"):
-                        sub_path = "/" + sub_path
-                        
-                    if sub_item.get("type") == "file":
-                        if sub_path not in seen_paths and _matches_filter(sub_path, sub_item):
-                            seen_paths.add(sub_path)
-                            yield (sub_path, sub_item)
-                    elif sub_item.get("type") == "directory":
-                        yield from _traverse_matched_dir(sub_path)
-            except (FileNotFoundError, OSError):
-                pass
+        pattern = re.compile(glob_translate(match_target))
 
         try:
             for dirpath, dirs, files in self._fs.walk(root, maxdepth=depth, detail=True):
                 # Check exact file matches
                 for name, info in files.items():
-                    full_path: str = info["name"]
-                    if target_path.startswith("/") and not full_path.startswith("/"):
-                        full_path = "/" + full_path
+                    full_path: str = _match_path(info["name"])
                     if full_path not in seen_paths and pattern.match(full_path) and _matches_filter(full_path, info):
                         seen_paths.add(full_path)
                         yield (full_path, info)
 
                 # Check if a directory matches the pattern (i.e. it's a Spark Dataset)
                 for d in list(dirs.keys()):
-                    if d == "_temporary":
+                    if not include_system_files and d == "_temporary":
                         del dirs[d]
                         continue
 
-                    dir_ext = t.cast(str, os.path.splitext(d)[1]).lower()
-                    if dir_ext and FileHandlerFactory.get_handler(dir_ext) is not None:
-                        dir_full_path = f"{dirpath}/{d}".replace("//", "/")
-                        if target_path.startswith("/") and not dir_full_path.startswith("/"):
-                            dir_full_path = "/" + dir_full_path
+                    should_match_dir = not require_supported
+                    if not should_match_dir:
+                        dir_handler, dir_ext = FileHandlerFactory.get_handler_for_path(d)
+                        should_match_dir = bool(dir_ext and dir_handler is not None)
+                    if should_match_dir:
+                        dir_full_path = _match_path(f"{dirpath}/{d}".replace("//", "/"))
                         if pattern.match(dir_full_path):
                             del dirs[d]
+                            if matched_dirs is not None:
+                                matched_dirs.append(dir_full_path)
                             yield from _traverse_matched_dir(dir_full_path)
+        except _FATAL_FS_ERRORS:
+            raise
         except (FileNotFoundError, OSError):
             return
 
@@ -289,36 +488,60 @@ class FileSystemCursor:
         ignore_corrupt = parsed_request.options.ignore_corrupt_files if parsed_request.options else False
 
         df_list: t.List[pd.DataFrame] = []
-        with ThreadPoolExecutor(max_workers=parsed_request.concurrency) as executor:
-            futures = {
-                executor.submit(self._describe_single_file, path, info, parsed_request.options): path
-                for path, info in files.items()
-            }
-            for future in futures:
-                path = futures[future]
-                try:
-                    res = future.result()
-                    if res is not None:
-                        df_list.append(res)
-                except Exception as e:
-                    if ignore_corrupt and isinstance(e, FILE_READ_ERRORS):
-                        logger.warning(f"Ignored corrupted/unreadable file schema for '{path}': {e}")
-                    else:
-                        logger.error(f"Failed to inspect schema for file: '{path}'")
-                        raise e
+        if len(files) == 1:
+            path, info = next(iter(files.items()))
+            try:
+                res = self._describe_single_file(path, info, parsed_request.options)
+                if res is not None:
+                    df_list.append(res)
+            except Exception as e:
+                if ignore_corrupt and isinstance(e, FILE_READ_ERRORS):
+                    logger.warning(f"Ignored corrupted/unreadable file schema for '{path}': {e}")
+                else:
+                    logger.error(f"Failed to inspect schema for file: '{path}'")
+                    raise e
+        else:
+            executor = ThreadPoolExecutor(max_workers=parsed_request.concurrency)
+            cancelled = False
+            try:
+                futures = {
+                    executor.submit(self._describe_single_file, path, info, parsed_request.options): path
+                    for path, info in files.items()
+                }
+                for future in futures:
+                    path = futures[future]
+                    try:
+                        res = future.result()
+                        if res is not None:
+                            df_list.append(res)
+                    except Exception as e:
+                        if ignore_corrupt and isinstance(e, FILE_READ_ERRORS):
+                            logger.warning(f"Ignored corrupted/unreadable file schema for '{path}': {e}")
+                        else:
+                            logger.error(f"Failed to inspect schema for file: '{path}'")
+                            cancelled = True
+                            for pending in futures:
+                                pending.cancel()
+                            raise e
+            finally:
+                executor.shutdown(wait=not cancelled, cancel_futures=cancelled)
 
-        valid_dfs = [df for df in df_list if not df.empty and not df.isna().all().all()]
-        if not valid_dfs:
-            valid_dfs = [df for df in df_list if not df.empty]
-        if not valid_dfs:
-            return pd.DataFrame()
-            
-        combined_df: pd.DataFrame = pd.concat(valid_dfs, ignore_index=True)
-        return combined_df
+        return merge_schema_dfs(df_list)
+
+    def _ensure_row_iterator(self) -> t.Optional[t.Iterator[t.Tuple]]:
+        if self._row_iterator is None and self._chunk_iterator is not None:
+            chunk_stream = self._chunk_iterator
+
+            def row_generator():
+                for chunk in chunk_stream:
+                    yield from chunk.itertuples(index=False, name=None)
+
+            self._row_iterator = row_generator()
+        return self._row_iterator
 
     def execute(self, request: str, payload: t.Optional[t.Any] = None, **kwargs) -> None:
+        self.close()
         self._last_df = None
-        self._row_iterator = None
 
         try:
             parsed_request = FileRequestParser.parse(request)
@@ -326,13 +549,59 @@ class FileSystemCursor:
             logger.error(f"Failed to execute request due to parsing error.", exc_info=e)
             raise
 
+        is_pattern = bool(parsed_request.file_pattern)
         if parsed_request.operation == FileOperationType.READ:
             target_path = self._clean_path(parsed_request.file_pattern or parsed_request.file_path)
             files = dict(self._lazy_glob(
                 target_path, parsed_request.modified_since,
                 require_file_exists=True, require_supported=True, strict_extension_check=True,
+                is_pattern=is_pattern,
             ))
             if not files:
+                return
+
+            ignore_corrupt = parsed_request.options.ignore_corrupt_files if parsed_request.options else False
+
+            # Fast path for single-file READ: avoid reading the file twice via describe()
+            if len(files) == 1:
+                path, info = next(iter(files.items()))
+                raw_chunks = self._read_file_chunks(path, info, parsed_request.options)
+                self._closables.append(raw_chunks)
+
+                first_chunk: t.Optional[pd.DataFrame] = None
+                try:
+                    first_chunk = next(raw_chunks, None)
+                except Exception as e:
+                    if ignore_corrupt and isinstance(e, FILE_READ_ERRORS):
+                        logger.warning(f"Ignored unreadable file '{path}': {e}")
+                        return
+                    logger.error(f"Failed to read file: '{path}'")
+                    raise
+
+                if first_chunk is not None:
+                    self._last_df = first_chunk
+
+                    def single_file_stream(first: pd.DataFrame, rest: t.Iterator[pd.DataFrame], p: str):
+                        try:
+                            yield first
+                            yield from rest
+                        except Exception as exc:
+                            if ignore_corrupt and isinstance(exc, FILE_READ_ERRORS):
+                                logger.warning(f"Ignored unreadable file '{p}' during streaming: {exc}")
+                            else:
+                                raise
+                        finally:
+                            if hasattr(rest, "close"):
+                                rest.close()
+
+                    self._chunk_iterator = single_file_stream(first_chunk, raw_chunks, path)
+                    return
+
+                # File had 0 data rows: fall back to describe() so header-only CSV / 0-row ORC keeps schema
+                unified_schema_df = self._infer_unified_schema(files, parsed_request)
+                if len(unified_schema_df.columns) == 0:
+                    return
+                self._last_df = unified_schema_df
                 return
 
             # Resolve Global Schema before streaming begins
@@ -342,17 +611,13 @@ class FileSystemCursor:
 
             # Instantly populates .description properly
             self._last_df = unified_schema_df
-            chunk_stream = self._generate_read_chunks(files, parsed_request, unified_schema_df)
-
-            def row_generator():
-                for chunk in chunk_stream:
-                    yield from chunk.itertuples(index=False, name=None)
-            self._row_iterator = row_generator()
+            self._chunk_iterator = self._generate_read_chunks(files, parsed_request, unified_schema_df)
         elif parsed_request.operation == FileOperationType.DESCRIBE:
             target_path = self._clean_path(parsed_request.file_pattern or parsed_request.file_path)
             files = dict(self._lazy_glob(
                 target_path, parsed_request.modified_since,
                 require_file_exists=True, require_supported=True, strict_extension_check=True,
+                is_pattern=is_pattern,
             ))
             if not files:
                 self._last_df = pd.DataFrame(columns=["field", "type"])
@@ -385,24 +650,46 @@ class FileSystemCursor:
             self._append_single_file(df, cleaned_path, parsed_request.options)
         elif parsed_request.operation == FileOperationType.REMOVE:
             target_path = self._clean_path(parsed_request.file_pattern or parsed_request.file_path)
-            files_to_remove = [path for path, _ in self._lazy_glob(target_path, parsed_request.modified_since, require_supported=False)]
-            if files_to_remove:
-                try:
-                    self._fs.rm(files_to_remove, recursive=True)
-                except:
-                    for file_path in files_to_remove:
-                        self._fs.rm(file_path, recursive=True)
+            use_glob_rm = is_pattern and has_magic(target_path)
+            if not use_glob_rm and parsed_request.modified_since is None:
+                self._remove_literal_path(target_path)
+            else:
+                matched_dirs: t.List[str] = []
+                files_to_remove = [
+                    path for path, _ in self._lazy_glob(
+                        target_path,
+                        parsed_request.modified_since,
+                        require_supported=False,
+                        include_system_files=True,
+                        is_pattern=is_pattern,
+                        matched_dirs=matched_dirs if parsed_request.modified_since is None else None,
+                    )
+                ]
+                if files_to_remove:
+                    if any(has_magic(p) for p in files_to_remove):
+                        for file_path in files_to_remove:
+                            self._remove_literal_path(file_path)
+                    else:
+                        try:
+                            self._fs.rm(files_to_remove, recursive=True)
+                        except Exception:
+                            for file_path in files_to_remove:
+                                self._remove_literal_path(file_path)
+                for dir_path in matched_dirs:
+                    BaseFileHandler._force_remove(self._fs, dir_path)
         elif parsed_request.operation == FileOperationType.LIST:
             target_path = self._clean_path(parsed_request.file_pattern or parsed_request.file_path)
             self._last_df = pd.DataFrame({
                 "file_path": pd.Series(dtype="str"),
                 "file_name": pd.Series(dtype="str"),
                 "file_size": pd.Series(dtype="int64"),
-                "file_modification_time": pd.Series(dtype="datetime64[ns]") 
+                "file_modification_time": pd.Series(dtype="datetime64[ns, UTC]") 
             })
 
             def list_generator():
-                for path, info in self._lazy_glob(target_path, parsed_request.modified_since, require_supported=True):
+                for path, info in self._lazy_glob(
+                    target_path, parsed_request.modified_since, require_supported=True, is_pattern=is_pattern
+                ):
                     yield (path, os.path.basename(path), info.get("Size", info.get("size")), self._normalize_mtime(info))
             self._row_iterator = list_generator()
         else:
@@ -411,11 +698,23 @@ class FileSystemCursor:
     def _generate_read_chunks(self, files: t.Dict[str, t.Dict[str, t.Any]], parsed_request: FileRequest, unified_schema_df: t.Optional[pd.DataFrame] = None) -> t.Iterator[pd.DataFrame]:
         ignore_corrupt = parsed_request.options.ignore_corrupt_files if parsed_request.options else False
         # Bounding the queue forces background threads to pause reading if the consumer gets too slow.
-        chunk_queue = queue.Queue(maxsize=parsed_request.concurrency * 2)
+        max_queue = max(1, parsed_request.concurrency) * 2
+        chunk_queue: queue.Queue = queue.Queue(maxsize=max_queue)
         master_columns = list(unified_schema_df.columns) if unified_schema_df is not None else None
         stop_event = threading.Event()
 
+        def _safe_put(item: t.Tuple[str, t.Any]) -> bool:
+            while not stop_event.is_set():
+                try:
+                    chunk_queue.put(item, timeout=0.1)
+                    return True
+                except queue.Full:
+                    continue
+            return False
+
         def worker(path, info):
+            if stop_event.is_set():
+                return
             try:
                 for chunk_df in self._read_file_chunks(path, info, parsed_request.options):
                     if stop_event.is_set():
@@ -427,24 +726,39 @@ class FileSystemCursor:
                     else:
                         processed_df = chunk_df
 
-                    while not stop_event.is_set():
-                        try:
-                            chunk_queue.put(("data", processed_df), timeout=1.0)
-                            break
-                        except queue.Full:
-                            continue
+                    if not _safe_put(("data", processed_df)):
+                        return
             except Exception as e:
-                chunk_queue.put(("error", (e, path)))
+                _safe_put(("error", (e, path)))
 
         def manager():
-            with ThreadPoolExecutor(max_workers=parsed_request.concurrency) as executor:
-                futures = [executor.submit(worker, p, i) for p, i in files.items()]
+            executor: t.Optional[ThreadPoolExecutor] = None
+            futures: t.List[t.Any] = []
+            try:
+                executor = ThreadPoolExecutor(max_workers=parsed_request.concurrency)
+                for p, i in files.items():
+                    if stop_event.is_set():
+                        break
+                    futures.append(executor.submit(worker, p, i))
                 for f in futures:
+                    if stop_event.is_set():
+                        f.cancel()
+                        continue
                     try:
                         f.result()
                     except Exception as e:
-                        chunk_queue.put(("error", (e, "manager")))
-            chunk_queue.put(("done", None))
+                        _safe_put(("error", (e, "manager")))
+            except Exception as e:
+                _safe_put(("error", (e, "manager")))
+            finally:
+                if executor is not None:
+                    if stop_event.is_set():
+                        for f in futures:
+                            f.cancel()
+                        executor.shutdown(wait=False, cancel_futures=True)
+                    else:
+                        executor.shutdown(wait=True)
+                _safe_put(("done", None))
 
         threading.Thread(target=manager, daemon=True).start()
         try:
@@ -466,44 +780,100 @@ class FileSystemCursor:
                     yield payload
         finally:
             stop_event.set()
+            # Drain buffered items so any blocked producer wakes up and exits promptly
+            while True:
+                try:
+                    chunk_queue.get_nowait()
+                except queue.Empty:
+                    break
 
     def _read_file_chunks(self, file_path: str, file_info: t.Dict[str, t.Any], file_options: FileOptions) -> t.Iterator[pd.DataFrame]:
         file_path = self._clean_path(file_path)
-        _, file_ext = os.path.splitext(file_path.lower())
-        handler = FileHandlerFactory.get_handler(file_ext)
+        handler, _ = FileHandlerFactory.get_handler_for_path(file_path)
         if not handler:
             return 
         
-        for df in handler.read(self._fs, file_path, file_options, self.METADATA_COLUMN_PREFIX):
-            if df is not None and not df.empty:
-                df[self.METADATA_COLUMN_PREFIX+"file_path"] = file_path
-                df[self.METADATA_COLUMN_PREFIX+"file_name"] = os.path.basename(file_path)
-                df[self.METADATA_COLUMN_PREFIX+"file_size"] = file_info.get("Size", file_info.get("size"))
-                df[self.METADATA_COLUMN_PREFIX+"file_modification_time"] = self._normalize_mtime(file_info)
-                yield df
+        chunk_gen = handler.read(self._fs, file_path, file_options, self.METADATA_COLUMN_PREFIX)
+        try:
+            for df in chunk_gen:
+                if df is not None and not df.empty:
+                    df[self.METADATA_COLUMN_PREFIX+"file_path"] = file_path
+                    df[self.METADATA_COLUMN_PREFIX+"file_name"] = os.path.basename(file_path)
+                    df[self.METADATA_COLUMN_PREFIX+"file_size"] = file_info.get("Size", file_info.get("size"))
+                    df[self.METADATA_COLUMN_PREFIX+"file_modification_time"] = self._normalize_mtime(file_info)
+                    yield df
+        finally:
+            if hasattr(chunk_gen, "close"):
+                chunk_gen.close()
     
-    def _describe_single_file(self, file_path: str, file_info: t.Dict[str, t.Any] = {}, file_options: t.Optional[FileOptions] = None) -> t.Optional[pd.DataFrame]:
-        _, file_ext = os.path.splitext(file_path.lower())
-        handler = FileHandlerFactory.get_handler(file_ext)
+    def _describe_single_file(self, file_path: str, file_info: t.Optional[t.Dict[str, t.Any]] = None, file_options: t.Optional[FileOptions] = None) -> t.Optional[pd.DataFrame]:
+        handler, _ = FileHandlerFactory.get_handler_for_path(file_path)
         if not handler:
             return None
 
+        info = file_info or {}
         df = handler.describe(self._fs, file_path, file_options, self.METADATA_COLUMN_PREFIX)
-        if df is not None:
+        if df is not None and len(df.columns) > 0:
             df[self.METADATA_COLUMN_PREFIX+"file_path"] = file_path
             df[self.METADATA_COLUMN_PREFIX+"file_name"] = os.path.basename(file_path)
-            df[self.METADATA_COLUMN_PREFIX+"file_size"] = file_info.get("Size", file_info.get("size"))
-            df[self.METADATA_COLUMN_PREFIX+"file_modification_time"] = self._normalize_mtime(file_info)
+            df[self.METADATA_COLUMN_PREFIX+"file_size"] = info.get("Size", info.get("size"))
+            df[self.METADATA_COLUMN_PREFIX+"file_modification_time"] = self._normalize_mtime(info)
         return df
     
-    def _write_single_file(self, df: pd.DataFrame, file_path: str, file_options: t.Optional[FileOptions] = None) -> None:
+    def _remove_literal_path(self, path: str) -> None:
         try:
-            _, file_ext = os.path.splitext(file_path.lower())
-            handler = FileHandlerFactory.get_handler(file_ext)
+            info = self._fs.info(path)
+        except FileNotFoundError:
+            return
+
+        if info.get("type") == "file":
+            BaseFileHandler._remove_literal_file(self._fs, path)
+            return
+
+        if BaseFileHandler._uses_default_mv(self._fs) and hasattr(self._fs, "rm_file") and hasattr(self._fs, "find"):
+            try:
+                children = list(self._fs.find(path))
+            except FileNotFoundError:
+                children = []
+            non_magic_children = [c for c in children if not has_magic(c)]
+            magic_children = [c for c in children if has_magic(c)]
+            for i in range(0, len(non_magic_children), 1000):
+                batch = non_magic_children[i : i + 1000]
+                try:
+                    self._fs.rm(batch)
+                except (FileNotFoundError, OSError):
+                    for child in batch:
+                        try:
+                            self._fs.rm_file(child)
+                        except (FileNotFoundError, OSError):
+                            pass
+            for child in magic_children:
+                try:
+                    self._fs.rm_file(child)
+                except (FileNotFoundError, OSError):
+                    pass
+            BaseFileHandler._force_remove(self._fs, path)
+        elif has_magic(path):
+            BaseFileHandler._force_remove(self._fs, path)
+        else:
+            self._fs.rm(path, recursive=True)
+
+    def _write_single_file(
+        self,
+        df: pd.DataFrame,
+        file_path: str,
+        file_options: t.Optional[FileOptions] = None,
+        target_exists: t.Optional[bool] = None,
+    ) -> None:
+        try:
+            handler, _ = FileHandlerFactory.get_handler_for_path(file_path)
             if not handler:
                 raise ValueError(f"Unsupported file format for writing: {file_path}")
             
-            handler.write(self._fs, df, file_path, file_options, self.METADATA_COLUMN_PREFIX)
+            handler.write(
+                self._fs, df, file_path, file_options, self.METADATA_COLUMN_PREFIX,
+                target_exists=target_exists,
+            )
         except Exception as e:
             logger.error(f"Failed to write file to {file_path}.", exc_info=e)
             raise
@@ -511,86 +881,184 @@ class FileSystemCursor:
     def _append_single_file(self, df: pd.DataFrame, file_path: str, file_options: t.Optional[FileOptions] = None) -> None:
         cleaned_path = self._clean_path(file_path)
 
+        # Single info() check avoids redundant HEAD retries on object stores and handles literal glob characters
         try:
             target_info = self._fs.info(cleaned_path)
-            is_dir = target_info.get("type") == "directory"
-        except (FileNotFoundError, OSError):
-            is_dir = False
+        except FileNotFoundError:
+            return self._write_single_file(df, cleaned_path, file_options, target_exists=False)
+
+        is_dir = target_info.get("type") == "directory"
         if is_dir:
-            _, ext = os.path.splitext(cleaned_path)
-            # If directory name lacks an extension, peek inside to infer the format from existing files.
+            dir_no_slash = cleaned_path.rstrip("/")
+            dir_handler, ext = FileHandlerFactory.get_handler_for_path(dir_no_slash)
+            target_handler: t.Optional[BaseFileHandler] = dir_handler
+            sample_path = dir_no_slash
+            if dir_handler is None:
+                ext = ""
+            # If directory name lacks a recognized extension, peek inside to infer the format from existing files.
             if not ext:
-                for existing_path, _ in self._lazy_glob(cleaned_path, require_supported=True):
-                    _, found_ext = os.path.splitext(existing_path)
-                    if found_ext:
+                for existing_path, _ in self._lazy_glob(cleaned_path, require_supported=True, is_pattern=False):
+                    found_handler, found_ext = FileHandlerFactory.get_handler_for_path(existing_path)
+                    if found_handler is not None and found_ext:
+                        target_handler = found_handler
                         ext = found_ext
+                        sample_path = existing_path
                         break
-            if not ext:
+            if not ext or target_handler is None:
                 raise ValueError(f"Cannot determine file format for appending to directory '{cleaned_path}'.")
-            
+
+            if getattr(target_handler, "USES_COMPRESSION_EXTENSION", False):
+                codec = BaseFileHandler._resolve_compression(
+                    sample_path,
+                    file_options,
+                    getattr(target_handler, "SUPPORTED_COMPRESSION_CODECS", None),
+                )
+                if codec:
+                    comp_ext_map = {
+                        "gzip": ".gz",
+                        "bz2": ".bz2",
+                        "xz": ".xz",
+                        "zstd": ".zst",
+                        "zip": ".zip",
+                        "tar": ".tar",
+                    }
+                    ext += comp_ext_map.get(codec, "")
+
             new_part_name = f"part-00000-{uuid.uuid4()}-c000{ext}"
-            new_part_path = f"{cleaned_path.rstrip('/')}/{new_part_name}"
+            new_part_path = f"{dir_no_slash}/{new_part_name}"
             # Write as a brand new single file inside the dataset directory
-            self._write_single_file(df, new_part_path, file_options)
+            self._write_single_file(df, new_part_path, file_options, target_exists=False)
             return
 
-        # Use _lazy_glob() instead of fsspec.exists()
-        existing_files = list(self._lazy_glob(cleaned_path, require_supported=False))
-        if not existing_files:
-            return self._write_single_file(df, cleaned_path, file_options)
-
         try:
-            _, file_ext = os.path.splitext(cleaned_path.lower())
-            handler = FileHandlerFactory.get_handler(file_ext)
+            handler, _ = FileHandlerFactory.get_handler_for_path(cleaned_path)
             if not handler:
                 raise ValueError(f"Unsupported file format for appending: {cleaned_path}")
             
-            handler.append(self._fs, df, cleaned_path, file_options, self.METADATA_COLUMN_PREFIX)
+            handler.append(
+                self._fs, df, cleaned_path, file_options, self.METADATA_COLUMN_PREFIX,
+                target_exists=True,
+                target_is_dir=False,
+            )
         except Exception as e:
             logger.error(f"Failed to append data to file {cleaned_path}.", exc_info=e)
             raise
 
+    def _release_closables(self) -> None:
+        for closable in self._closables:
+            if closable is not None and hasattr(closable, "close"):
+                try:
+                    closable.close()
+                except Exception:
+                    pass
+        self._closables.clear()
+
     def fetchdf(self) -> pd.DataFrame:
+        if self._chunk_iterator is not None and not self._row_iter_started:
+            chunk_iter = self._chunk_iterator
+            self._chunk_iterator = None
+            self._row_iterator = None
+            try:
+                chunks = list(chunk_iter)
+            finally:
+                self._release_closables()
+            if not chunks:
+                return self._last_df.iloc[0:0] if self._last_df is not None else pd.DataFrame()
+            return pd.concat(chunks, ignore_index=True)
+
         if self._last_df is None:
             return pd.DataFrame()
 
-        if self._row_iterator is None:
+        row_iter = self._ensure_row_iterator()
+        if row_iter is None:
             return self._last_df.iloc[0:0] # Preserves schema
             
-        remaining_rows = list(self._row_iterator)
+        try:
+            remaining_rows = list(row_iter)
+        finally:
+            self._chunk_iterator = None
+            self._row_iterator = None
+            self._release_closables()
         if not remaining_rows:
             return self._last_df.iloc[0:0] # Return empty df with matching schema
 
-        # Construct dataframe and map back the original datatypes
+        # Construct dataframe preserving actual row types (avoid lossy casts from 1-row describe schema)
         df = pd.DataFrame(remaining_rows, columns=self._last_df.columns)
         for col in df.columns:
+            target_dtype = self._last_df[col].dtype
+            cur_dtype = df[col].dtype
+            if cur_dtype == target_dtype:
+                continue
+            if pd.api.types.is_object_dtype(target_dtype):
+                continue
+            # Never truncate float -> int, narrow integers/floats, or convert between bool and non-bool
+            if pd.api.types.is_integer_dtype(target_dtype) and pd.api.types.is_float_dtype(cur_dtype):
+                continue
+            if pd.api.types.is_integer_dtype(target_dtype) and pd.api.types.is_integer_dtype(cur_dtype):
+                if target_dtype.itemsize < cur_dtype.itemsize or target_dtype.kind != cur_dtype.kind:
+                    continue
+            if pd.api.types.is_float_dtype(target_dtype) and pd.api.types.is_float_dtype(cur_dtype):
+                if target_dtype.itemsize < cur_dtype.itemsize:
+                    continue
+            if pd.api.types.is_bool_dtype(target_dtype) != pd.api.types.is_bool_dtype(cur_dtype):
+                continue
+            if (
+                hasattr(pd, "ArrowDtype")
+                and isinstance(target_dtype, pd.ArrowDtype)
+                and pa.types.is_date(target_dtype.pyarrow_dtype)
+            ):
+                continue
+            if pd.api.types.is_datetime64_any_dtype(target_dtype):
+                try:
+                    is_tz_target = isinstance(target_dtype, pd.DatetimeTZDtype) or (
+                        hasattr(pd, "ArrowDtype")
+                        and isinstance(target_dtype, pd.ArrowDtype)
+                        and getattr(target_dtype.pyarrow_dtype, "tz", None) is not None
+                    )
+                    df[col] = pd.to_datetime(df[col], utc=is_tz_target)
+                except Exception:
+                    pass
+                continue
+            if pd.api.types.is_object_dtype(cur_dtype):
+                continue
             try:
-                df[col] = df[col].astype(self._last_df[col].dtype)
+                df[col] = df[col].astype(target_dtype)
             except Exception:
                 pass
         return df
         
     def fetchone(self) -> t.Optional[t.Tuple]:
-        if self._row_iterator is None:
+        self._row_iter_started = True
+        row_iter = self._ensure_row_iterator()
+        if row_iter is None:
             return None
-        return next(self._row_iterator, None)
+        return next(row_iter, None)
     
     def fetchmany(self, size: int = 1) -> t.List[t.Tuple]:
-        if self._row_iterator is None:
+        self._row_iter_started = True
+        row_iter = self._ensure_row_iterator()
+        if row_iter is None:
             return []
         
         results = []
         for _ in range(size):
-            row = next(self._row_iterator, None)
+            row = next(row_iter, None)
             if row is None:
                 break
             results.append(row)
         return results
 
     def fetchall(self) -> t.List[t.Tuple]:
-        if self._row_iterator is None:
+        self._row_iter_started = True
+        row_iter = self._ensure_row_iterator()
+        if row_iter is None:
             return []
-        return list(self._row_iterator)
+        try:
+            return list(row_iter)
+        finally:
+            self._chunk_iterator = None
+            self._row_iterator = None
+            self._release_closables()
     
     @property
     def description(self) -> t.Optional[t.List[t.Tuple]]:
