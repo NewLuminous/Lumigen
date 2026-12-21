@@ -1936,6 +1936,137 @@ class TestIcebergClientAndConnection(IcebergTestCase):
         finally:
             conn.close()
 
+    def test_spark_properties_translator_anonymous_fallback_respects_alt_auth(self):
+        from engines.iceberg.catalog import SparkPropertiesTranslator
+
+        # Default without credentials or alt auth -> forces anonymous
+        res_default = SparkPropertiesTranslator.translate_to_pyiceberg("c", {"type": "rest"})
+        self.assertEqual(res_default.get("s3.anonymous"), "true")
+
+        # Vended credentials delegation header -> must NOT force anonymous
+        res_vended = SparkPropertiesTranslator.translate_to_pyiceberg(
+            "c",
+            {"type": "rest", "header.X-Iceberg-Access-Delegation": "vended-credentials"},
+        )
+        self.assertNotIn("s3.anonymous", res_vended)
+
+        # Remote signing -> must NOT force anonymous
+        res_signer = SparkPropertiesTranslator.translate_to_pyiceberg(
+            "c",
+            {"type": "rest", "s3.remote-signing-enabled": "true"},
+        )
+        self.assertNotIn("s3.anonymous", res_signer)
+
+        # Explicit s3.anonymous="false" -> must be preserved
+        res_explicit = SparkPropertiesTranslator.translate_to_pyiceberg(
+            "c",
+            {"type": "rest", "s3.anonymous": "false"},
+        )
+        self.assertEqual(res_explicit.get("s3.anonymous"), "false")
+
+    def test_rest_catalog_config_headers_preserves_explicit_access_delegation(self):
+        from requests import Session
+        from engines.iceberg.catalog.rest import RestCatalog
+
+        for props, expected in [
+            ({}, None),
+            ({"header.X-Iceberg-Access-Delegation": "vended-credentials"}, "vended-credentials"),
+            ({"header.x-iceberg-access-delegation": "vended-credentials"}, "vended-credentials"),
+            ({"header.X-Iceberg-Access-Delegation": ""}, None),
+        ]:
+            cat = RestCatalog.__new__(RestCatalog)
+            cat.properties = dict(props)
+            s = Session()
+            cat._config_headers(s)
+            self.assertEqual(s.headers.get("X-Iceberg-Access-Delegation"), expected)
+
+    def test_spark_iceberg_configurator_anonymous_fallback_respects_alt_auth(self):
+        from types import SimpleNamespace
+        from core.config.connection import IcebergConnectionConfig
+        from core.engine_adapter.spark.configurators.iceberg import SparkIcebergConfigurator
+
+        class _FakeConf:
+            def __init__(self):
+                self._data = {}
+
+            def get(self, key, default=None):
+                return self._data.get(key, default)
+
+            def set(self, key, value):
+                self._data[key] = value
+
+        def _run_configure(ext_cfg):
+            conf = _FakeConf()
+            jvm_props = {}
+            fake_sc = SimpleNamespace(
+                _jsc=None,
+                _jvm=SimpleNamespace(
+                    java=SimpleNamespace(
+                        lang=SimpleNamespace(
+                            System=SimpleNamespace(setProperty=lambda k, v: jvm_props.__setitem__(k, v))
+                        )
+                    )
+                ),
+            )
+            fake_spark = SimpleNamespace(conf=conf, sparkContext=fake_sc)
+            spark_cfg = SimpleNamespace(
+                concurrent_tasks=1,
+                register_comments=False,
+                _static_connection_kwargs={"spark": fake_spark},
+                _connection_kwargs_keys=set(),
+                dict=lambda: {},
+            )
+            SparkIcebergConfigurator().configure(spark_cfg, ext_cfg)
+            return conf._data
+
+        # REST with vended credentials -> must NOT set AnonymousCredentialsProvider
+        vended_cfg = IcebergConnectionConfig(
+            catalog_type="rest",
+            uri="https://polaris.example/api/catalog",
+            warehouse="wh",
+            catalog_properties={"header.X-Iceberg-Access-Delegation": "vended-credentials"},
+        )
+        vended_conf = _run_configure(vended_cfg)
+        self.assertNotIn(f"spark.sql.catalog.iceberg{id(vended_cfg)}.client.credentials-provider", vended_conf)
+
+        # REST without keys or alt auth -> still defaults to AnonymousCredentialsProvider
+        anon_cfg = IcebergConnectionConfig(
+            catalog_type="rest",
+            uri="https://seaweed.example/api/catalog",
+            warehouse="wh",
+            catalog_properties={},
+        )
+        anon_conf = _run_configure(anon_cfg)
+        self.assertEqual(
+            anon_conf.get(f"spark.sql.catalog.iceberg{id(anon_cfg)}.client.credentials-provider"),
+            "software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider",
+        )
+
+        # REST with explicit custom credentials provider -> preserved
+        custom_cfg = IcebergConnectionConfig(
+            catalog_type="rest",
+            uri="https://custom.example/api/catalog",
+            warehouse="wh",
+            catalog_properties={"client.credentials-provider": "com.example.MyProvider"},
+        )
+        custom_conf = _run_configure(custom_cfg)
+        self.assertEqual(
+            custom_conf.get(f"spark.sql.catalog.iceberg{id(custom_cfg)}.client.credentials-provider"),
+            "com.example.MyProvider",
+        )
+
+        # Hadoop catalog with explicit s3.anonymous="false" -> must NOT force AnonymousAWSCredentialsProvider
+        hadoop_cfg = IcebergConnectionConfig(
+            catalog_type="hadoop",
+            warehouse="s3a://bucket/wh",
+            catalog_properties={"s3.anonymous": "false"},
+        )
+        hadoop_conf = _run_configure(hadoop_cfg)
+        self.assertNotIn(
+            f"spark.sql.catalog.iceberg{id(hadoop_cfg)}.hadoop.fs.s3a.aws.credentials.provider",
+            hadoop_conf,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -130,6 +130,19 @@ class SparkIcebergConfigurator(SparkAdapterConfigurator):
         if external_db_config.catalog_type == IcebergCatalogType.GLUE.value:
             self._set_conf_default(spark, f"spark.sql.catalog.{catalog}.glue.endpoint", catalog_uri)
 
+        has_vended_delegation = any(
+            k.lower() == "header.x-iceberg-access-delegation" and bool(v)
+            for k, v in catalog_properties.items()
+        )
+        has_remote_signing = (
+            bool(catalog_properties.get("s3.signer"))
+            or str(catalog_properties.get("s3.remote-signing-enabled", "")).lower() == "true"
+        )
+        explicit_non_anon = (
+            "s3.anonymous" in catalog_properties
+            and str(catalog_properties["s3.anonymous"]).lower() != "true"
+        )
+
         is_aws_catalog = (
             external_db_config.catalog_type in (IcebergCatalogType.GLUE.value, IcebergCatalogType.DYNAMODB.value)
             or spark.conf.get(f"spark.sql.catalog.{catalog}.catalog-impl", "").startswith("org.apache.iceberg.aws.")
@@ -137,10 +150,15 @@ class SparkIcebergConfigurator(SparkAdapterConfigurator):
         if is_aws_catalog:
             key = catalog_properties.get("s3.access-key-id")
             secret = catalog_properties.get("s3.secret-access-key")
-            if (not key) or (not secret):
+            if (
+                ((not key) or (not secret))
+                and not explicit_non_anon
+                and "client.credentials-provider" not in catalog_properties
+                and "io-impl" not in catalog_properties
+            ):
                 # Use HadoopFileIO instead of S3FileIO for unauthenticated access to S3 warehouse
                 # since AWS services do not accept software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider
-                spark.conf.set(f"spark.sql.catalog.{catalog}.io-impl", "org.apache.iceberg.hadoop.HadoopFileIO")
+                self._set_conf_default(spark, f"spark.sql.catalog.{catalog}.io-impl", "org.apache.iceberg.hadoop.HadoopFileIO")
 
         if str(spark.conf.get(f"spark.sql.catalog.{catalog}.io-impl", "")).endswith("HadoopFileIO") \
         or external_db_config.catalog_type in {
@@ -148,7 +166,16 @@ class SparkIcebergConfigurator(SparkAdapterConfigurator):
         } or is_jdbc_catalog:
             key = spark.conf.get(f"spark.sql.catalog.{catalog}.hadoop.fs.s3a.access.key", None) or spark.conf.get(f"spark.hadoop.fs.s3a.access.key", None)
             secret = spark.conf.get(f"spark.sql.catalog.{catalog}.hadoop.fs.s3a.secret.key", None) or spark.conf.get(f"spark.hadoop.fs.s3a.secret.key", None)
-            if (not key) or (not secret):
+            existing_s3a_provider = (
+                spark.conf.get(f"spark.sql.catalog.{catalog}.hadoop.fs.s3a.aws.credentials.provider", None)
+                or spark.conf.get("spark.hadoop.fs.s3a.aws.credentials.provider", None)
+            )
+            if (
+                ((not key) or (not secret))
+                and not has_vended_delegation
+                and not explicit_non_anon
+                and not existing_s3a_provider
+            ):
                 spark.conf.set(f"spark.sql.catalog.{catalog}.hadoop.fs.s3a.aws.credentials.provider", "org.apache.hadoop.fs.s3a.AnonymousAWSCredentialsProvider")
 
 
@@ -156,8 +183,13 @@ class SparkIcebergConfigurator(SparkAdapterConfigurator):
         or external_db_config.catalog_type == IcebergCatalogType.REST.value:
             key = catalog_properties.get("s3.access-key-id") or catalog_properties.get("client.access-key-id")
             secret = catalog_properties.get("s3.secret-access-key") or catalog_properties.get("client.secret-access-key")
-            if (not key) or (not secret):
-                spark.conf.set(f"spark.sql.catalog.{catalog}.client.credentials-provider", "software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider")
+            if (
+                ((not key) or (not secret))
+                and not has_vended_delegation
+                and not has_remote_signing
+                and not explicit_non_anon
+            ):
+                self._set_conf_default(spark, f"spark.sql.catalog.{catalog}.client.credentials-provider", "software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider")
             if key and secret:
                 redaction_regex = spark.conf.get(
                     "spark.redaction.regex",

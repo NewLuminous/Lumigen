@@ -144,11 +144,20 @@ class S3Connection(FileSystemConnection):
             cfg_key = client_kwargs.pop("aws_access_key_id", None)
             cfg_secret = client_kwargs.pop("aws_secret_access_key", None)
             cfg_endpoint = client_kwargs.pop("endpoint_url", None)
+            cfg_anon = client_kwargs.pop("anon", None)
+            cfg_profile = client_kwargs.pop("profile", None)
+            cfg_token = client_kwargs.pop("token", None)
+            cfg_aws_session_token = client_kwargs.pop("aws_session_token", None)
+            cfg_session_token = client_kwargs.pop("session_token", None)
 
             key = self.s3_access_key_id or cfg_key
             secret = self.s3_secret_access_key or cfg_secret
             endpoint_url = self.endpoint_url or cfg_endpoint
-            anon = not key or not secret
+            token = cfg_token or cfg_aws_session_token or cfg_session_token
+            if cfg_anon is not None:
+                anon = cfg_anon if isinstance(cfg_anon, bool) else str(cfg_anon).lower() == "true"
+            else:
+                anon = not (key and secret) and not token and not cfg_profile
 
             if self.ca_cert and "verify" not in client_kwargs:
                 client_kwargs["verify"] = TrustStoreManager.get_or_create_pem_bundle([self.ca_cert])
@@ -162,18 +171,24 @@ class S3Connection(FileSystemConnection):
             config_kwargs.setdefault("retries", {"max_attempts": 5, "mode": "adaptive"})
             config_kwargs.setdefault("s3", {"addressing_style": "path"})
 
-            self._fs = S3FileSystem(
-                endpoint_url=endpoint_url,
-                key=key,
-                secret=secret,
-                anon=anon,
-                use_listings_cache=False,
-                version_aware=False,
-                skip_instance_cache=True,
-                default_cache_type="readahead",  # Avoids erratic micro-range requests
-                client_kwargs=client_kwargs,
-                config_kwargs=config_kwargs,
-            )
+            fs_kwargs: t.Dict[str, t.Any] = {
+                "endpoint_url": endpoint_url,
+                "key": key,
+                "secret": secret,
+                "anon": anon,
+                "use_listings_cache": False,
+                "version_aware": False,
+                "skip_instance_cache": True,
+                "default_cache_type": "readahead",  # Avoids erratic micro-range requests
+                "client_kwargs": client_kwargs,
+                "config_kwargs": config_kwargs,
+            }
+            if token is not None:
+                fs_kwargs["token"] = token
+            if cfg_profile is not None:
+                fs_kwargs["profile"] = cfg_profile
+
+            self._fs = S3FileSystem(**fs_kwargs)
 
         return self._fs
     

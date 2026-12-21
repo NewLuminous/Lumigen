@@ -156,7 +156,22 @@ class SparkPropertiesTranslator:
         HadoopS3PropertiesSyncer.sync_inplace(hadoop_props, iceberg_props)
 
         # 4. Final safety check: if credentials are completely absent, force anonymous
-        if not iceberg_props.get(S3_ACCESS_KEY_ID) or not iceberg_props.get(S3_SECRET_ACCESS_KEY):
+        #    unless vended credentials, remote signing, profile auth, or explicit s3.anonymous is configured.
+        has_vended_delegation = any(
+            k.lower() == "header.x-iceberg-access-delegation" and bool(v)
+            for k, v in iceberg_props.items()
+        )
+        has_alt_auth = (
+            has_vended_delegation
+            or bool(iceberg_props.get("s3.signer"))
+            or str(iceberg_props.get("s3.remote-signing-enabled", "")).lower() == "true"
+            or bool(iceberg_props.get("profile_name") or iceberg_props.get("aws.profile"))
+        )
+        if (
+            not has_alt_auth
+            and S3_ANONYMOUS not in iceberg_props
+            and (not iceberg_props.get(S3_ACCESS_KEY_ID) or not iceberg_props.get(S3_SECRET_ACCESS_KEY))
+        ):
             iceberg_props[S3_ANONYMOUS] = "true"
 
         return iceberg_props

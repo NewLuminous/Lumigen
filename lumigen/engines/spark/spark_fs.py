@@ -277,10 +277,18 @@ class SparkFileSystemConnection(SparkSessionConnection):
                 hadoop_conf.set("fs.s3a.secret.key", secret)
                 self.spark.conf.set("spark.hadoop.fs.s3a.secret.key", secret)
             else:
-                # Anonymous access fallback
-                provider = "org.apache.hadoop.fs.s3a.AnonymousAWSCredentialsProvider"
-                hadoop_conf.set("fs.s3a.aws.credentials.provider", provider)
-                self.spark.conf.set("spark.hadoop.fs.s3a.aws.credentials.provider", provider)
+                # Anonymous access fallback unless explicitly disabled or a custom provider is configured
+                raw_anon = self._fs_conn.client_config.get("anon")
+                explicit_non_anon = raw_anon is not None and (
+                    raw_anon is False or str(raw_anon).lower() != "true"
+                )
+                if (
+                    not explicit_non_anon
+                    and "fs.s3a.aws.credentials.provider" not in self._fs_conn.client_config
+                ):
+                    provider = "org.apache.hadoop.fs.s3a.AnonymousAWSCredentialsProvider"
+                    hadoop_conf.set("fs.s3a.aws.credentials.provider", provider)
+                    self.spark.conf.set("spark.hadoop.fs.s3a.aws.credentials.provider", provider)
 
             # Extra S3 client configs (e.g. AWS Region)
             if self._fs_conn.client_config:

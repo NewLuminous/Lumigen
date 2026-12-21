@@ -78,6 +78,30 @@ class TestS3Connection(unittest.TestCase):
             conn_none = S3Connection(client_config={"config_kwargs": None})
             _ = conn_none.fs
             self.assertTrue(mock_s3_none.called)
+            self.assertIs(mock_s3_none.call_args.kwargs["anon"], True)
+
+    def test_s3_fs_honors_explicit_anon_token_and_profile(self):
+        with self.subTest("explicit_anon_false"):
+            with patch("engines.fs.clients.S3FileSystem") as mock_s3:
+                conn = S3Connection(client_config={"anon": False})
+                _ = conn.fs
+                self.assertIs(mock_s3.call_args.kwargs["anon"], False)
+
+        with self.subTest("session_token"):
+            with patch("engines.fs.clients.S3FileSystem") as mock_s3:
+                conn = S3Connection(client_config={"aws_session_token": "TOK"})
+                _ = conn.fs
+                kwargs = mock_s3.call_args.kwargs
+                self.assertIs(kwargs["anon"], False)
+                self.assertEqual(kwargs["token"], "TOK")
+
+        with self.subTest("profile"):
+            with patch("engines.fs.clients.S3FileSystem") as mock_s3:
+                conn = S3Connection(client_config={"profile": "my-prof"})
+                _ = conn.fs
+                kwargs = mock_s3.call_args.kwargs
+                self.assertIs(kwargs["anon"], False)
+                self.assertEqual(kwargs["profile"], "my-prof")
 
     def test_s3_exists_handles_schemes_empty_dirs_missing_keys_and_empty_path(self):
         conn = S3Connection()

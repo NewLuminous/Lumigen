@@ -73,8 +73,14 @@ class RestCatalog(BaseRestCatalog):
     def _config_headers(self, session: Session) -> None:
         super()._config_headers(session)
 
-        # Disable STS credential vending so SeaweedFS does not throw 501 Not Implemented
-        session.headers.pop("X-Iceberg-Access-Delegation", None)
+        # Disable PyIceberg's default STS credential vending (SeaweedFS returns 501)
+        # unless the caller explicitly configured header.X-Iceberg-Access-Delegation.
+        explicit_delegation = next(
+            (v for k, v in self.properties.items() if k.lower() == "header.x-iceberg-access-delegation"),
+            None,
+        )
+        if not explicit_delegation:
+            session.headers.pop("X-Iceberg-Access-Delegation", None)
 
     def _create_session(self) -> Session:
         session = super()._create_session()

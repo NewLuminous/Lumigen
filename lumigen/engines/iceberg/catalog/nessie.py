@@ -10,7 +10,7 @@ import pyarrow as pa
 import s3fs
 
 from pyiceberg.catalog import Catalog, PropertiesUpdateSummary, WAREHOUSE_LOCATION
-from pyiceberg.io import S3_ANONYMOUS, S3_ENDPOINT, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, S3_PROXY_URI
+from pyiceberg.io import S3_ANONYMOUS, S3_ENDPOINT, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, S3_SESSION_TOKEN, S3_PROXY_URI
 from pyiceberg.table import Table, StaticTable, CommitTableResponse, CreateTableTransaction
 from pyiceberg.table.update import update_table_metadata, TableRequirement, TableUpdate
 from pyiceberg.partitioning import PartitionSpec, UNPARTITIONED_PARTITION_SPEC
@@ -230,10 +230,15 @@ class NessieCatalog(Catalog):
         key = properties.get(S3_ACCESS_KEY_ID)
         secret = properties.get(S3_SECRET_ACCESS_KEY)
         
-        if properties.get(S3_ANONYMOUS) == "true":
+        if str(properties.get(S3_ANONYMOUS, "")).lower() == "true":
             self.fs = s3fs.S3FileSystem(anon=True, client_kwargs=client_kwargs)
         else:
-            self.fs = s3fs.S3FileSystem(key=key, secret=secret, client_kwargs=client_kwargs)
+            self.fs = s3fs.S3FileSystem(
+                key=key,
+                secret=secret,
+                token=properties.get(S3_SESSION_TOKEN),
+                client_kwargs=client_kwargs,
+            )
 
     def _get_reference(self) -> str:
         """Fetches the current hash of the target branch."""
