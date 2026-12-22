@@ -154,3 +154,31 @@ class TestS3Connection(unittest.TestCase):
             mock_fs.close_session.assert_called_once_with(mock_fs.loop, creator)
             self.assertIsNone(mock_fs._s3creator)
             self.assertIsNone(mock_fs._s3)
+
+    def test_s3_fs_strips_hadoop_s3a_keys_from_client_kwargs_and_honors_overrides(self):
+        caller_cfg = {
+            "fs.s3a.endpoint": "http://localhost:4566",
+            "fs.s3a.access.key": "ak",
+            "fs.s3a.secret.key": "sk",
+            "fs.s3a.endpoint.region": "us-east-1",
+            "fs.s3a.path.style.access": "true",
+        }
+        snapshot = dict(caller_cfg)
+        with patch("engines.fs.clients.S3FileSystem") as mock_s3:
+            conn = S3Connection(
+                endpoint_url="https://s3.us-east-1.amazonaws.com",
+                client_config=caller_cfg,
+            )
+            _ = conn.fs
+
+        kwargs = mock_s3.call_args.kwargs
+        self.assertEqual(kwargs["endpoint_url"], "http://localhost:4566")
+        self.assertEqual(kwargs["key"], "ak")
+        self.assertEqual(kwargs["secret"], "sk")
+        self.assertIs(kwargs["anon"], False)
+        self.assertEqual(kwargs["client_kwargs"].get("region_name"), "us-east-1")
+        self.assertFalse(
+            any(k.startswith("fs.s3a.") for k in kwargs["client_kwargs"]),
+            msg=f"Unexpected Hadoop keys leaked into client_kwargs: {kwargs['client_kwargs']}",
+        )
+        self.assertEqual(caller_cfg, snapshot)

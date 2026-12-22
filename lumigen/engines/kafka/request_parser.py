@@ -326,7 +326,14 @@ class KafkaSQLParser:
             if isinstance(node, exp.Create):
                 target = node.this.find(exp.Table) if isinstance(node.this, exp.Expression) else None
                 return _resolve(target, visited)
-            if isinstance(node, (exp.Drop, exp.Insert, exp.Subquery, exp.Schema)):
+            if isinstance(node, exp.Drop):
+                if node.this is not None:
+                    return _resolve(node.this, visited)
+                tables = node.args.get("tables")
+                if isinstance(tables, list) and len(tables) == 1:
+                    return _resolve(tables[0], visited)
+                return None
+            if isinstance(node, (exp.Insert, exp.Subquery, exp.Schema)):
                 return _resolve(node.this, visited)
             if isinstance(node, exp.Select):
                 from_exp = node.args.get("from_") or node.args.get("from")
@@ -561,8 +568,19 @@ class KafkaSQLParser:
             if drop_exp.args.get(arg_name):
                 raise SQLParseError(f"{label} clause is not supported in DROP for Kafka.")
 
-        table_exp = KafkaSQLParser._extract_main_table_node(drop_exp)
-        topics = KafkaSQLParser._extract_topics_from_table(table_exp)
+        raw_tables = drop_exp.args.get("tables")
+        table_exps: t.List[exp.Table] = []
+        if isinstance(raw_tables, list) and raw_tables:
+            for item in raw_tables:
+                if not isinstance(item, exp.Table):
+                    raise SQLParseError("Invalid request: Could not extract a valid Kafka topic name.")
+                table_exps.append(item)
+        else:
+            table_exps = [KafkaSQLParser._extract_main_table_node(drop_exp)]
+
+        topics: t.List[str] = []
+        for table_exp in table_exps:
+            topics.extend(KafkaSQLParser._extract_topics_from_table(table_exp))
         return KafkaRequest.model_validate({"delete": {"topics": topics}})
 
     @staticmethod

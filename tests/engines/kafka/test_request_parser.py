@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from sqlglot import parse_one
+from sqlglot import exp, parse_one
 from sqlglot.errors import ParseError
 
 from engines.kafka.dialect import Kafka
@@ -317,6 +317,39 @@ class TestKafkaRequestParser(unittest.TestCase):
         ):
             with self.subTest(sql=sql), self.assertRaises(SQLParseError):
                 KafkaRequestParser.parse(sql)
+
+    def test_drop_supports_both_legacy_this_and_new_tables_ast(self):
+        self.assertEqual(
+            KafkaRequestParser.parse('DROP TOPIC "my-topic"').delete.topics,
+            ["my-topic"],
+        )
+        self.assertEqual(
+            KafkaRequestParser.parse("DROP TABLE my_topic").delete.topics,
+            ["my_topic"],
+        )
+
+        legacy_drop = exp.Drop(
+            this=exp.Table(this=exp.Identifier(this="legacy_t", quoted=False)),
+            kind="TOPIC",
+        )
+        self.assertEqual(KafkaSQLParser._extract_main_table_node(legacy_drop).name, "legacy_t")
+        self.assertEqual(KafkaSQLParser._build_delete_request(legacy_drop).delete.topics, ["legacy_t"])
+
+        new_single_drop = exp.Drop(
+            tables=[exp.Table(this=exp.Identifier(this="new_t", quoted=False))],
+            kind="TOPIC",
+        )
+        self.assertEqual(KafkaSQLParser._extract_main_table_node(new_single_drop).name, "new_t")
+        self.assertEqual(KafkaSQLParser._build_delete_request(new_single_drop).delete.topics, ["new_t"])
+
+        new_multi_drop = exp.Drop(
+            tables=[
+                exp.Table(this=exp.Identifier(this="t1", quoted=False)),
+                exp.Table(this=exp.Identifier(this="t2", quoted=False)),
+            ],
+            kind="TOPIC",
+        )
+        self.assertEqual(KafkaSQLParser._build_delete_request(new_multi_drop).delete.topics, ["t1", "t2"])
 
 
 if __name__ == "__main__":

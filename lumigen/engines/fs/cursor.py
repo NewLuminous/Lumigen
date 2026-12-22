@@ -151,7 +151,8 @@ class FileSystemCursor:
                    require_supported: bool = True, strict_extension_check: bool = False,
                    include_system_files: bool = False,
                    is_pattern: t.Optional[bool] = None,
-                   matched_dirs: t.Optional[t.List[str]] = None) -> t.Iterator[t.Tuple[str, t.Dict[str, t.Any]]]:
+                   matched_dirs: t.Optional[t.List[str]] = None,
+                   handler_factory: t.Any = FileHandlerFactory) -> t.Iterator[t.Tuple[str, t.Dict[str, t.Any]]]:
         """
         Lazily evaluates glob patterns. Yields file metadata tuples one-by-one.
         Universally replaces fsspec.glob() and fsspec.exists()
@@ -169,7 +170,7 @@ class FileSystemCursor:
 
         # Explicit extension validation (compression-aware)
         if require_supported and strict_extension_check and not target_path.endswith("/"):
-            target_handler, ext = FileHandlerFactory.get_handler_for_path(target_path)
+            target_handler, ext = handler_factory.get_handler_for_path(target_path)
             if ext and (not use_glob or not has_magic(ext)) and target_handler is None:
                 ext_lower = ext.lower()
                 is_dir = False
@@ -230,7 +231,7 @@ class FileSystemCursor:
                     return False
             
             if require_supported:
-                handler, _ = FileHandlerFactory.get_handler_for_path(path)
+                handler, _ = handler_factory.get_handler_for_path(path)
                 if handler is None:
                     return False
             if modified_since is not None:
@@ -466,7 +467,7 @@ class FileSystemCursor:
 
                     should_match_dir = not require_supported
                     if not should_match_dir:
-                        dir_handler, dir_ext = FileHandlerFactory.get_handler_for_path(d)
+                        dir_handler, dir_ext = handler_factory.get_handler_for_path(d)
                         should_match_dir = bool(dir_ext and dir_handler is not None)
                     if should_match_dir:
                         dir_full_path = _match_path(f"{dirpath}/{d}".replace("//", "/"))

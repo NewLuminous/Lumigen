@@ -23,9 +23,10 @@ class SparkSessionCursor:
         if parameters:
             raise NotSupportedError("Parameterized queries are not supported")
 
-        self._last_df = self._spark.sql(query)
+        self._last_df = None
         self._last_output = None
         self._last_output_cursor = 0
+        self._last_df = self._spark.sql(query)
 
     def fetchone(self) -> t.Optional[t.Tuple]:
         result = self._fetch(size=1)
@@ -81,21 +82,22 @@ class SparkSessionConnection:
 
     def set_current_catalog(self, catalog_name: str) -> None:
         from py4j.protocol import Py4JError
+        from pyspark.sql.utils import ParseException
 
+        quoted_catalog = _quote_identifier(catalog_name)
         try:
             if self._spark_major_minor >= (3, 4):
-                return self.spark.catalog.setCurrentCatalog(catalog_name)
+                self.spark.catalog.setCurrentCatalog(catalog_name)
             else:
-                self.spark.sql(f"SET CATALOG {catalog_name}")
+                self.spark.sql(f"SET CATALOG {quoted_catalog}")
         # Databricks does not support `setCurrentCatalog` with Unity catalog
         # and shared clusters so we use the Databricks Unity only SQL command instead
-        except Py4JError:
-            from pyspark.sql.utils import ParseException
-
+        except (Py4JError, ParseException):
             try:
-                self.spark.sql(f"USE CATALOG {catalog_name}")
+                self.spark.sql(f"USE CATALOG {quoted_catalog}")
             except ParseException:
-                self.spark.sql(f"USE {catalog_name}")
+                self.spark.sql(f"USE {quoted_catalog}")
+        self.catalog = catalog_name
 
     def cursor(self) -> SparkSessionCursor:
         try:
@@ -128,3 +130,7 @@ def connection(spark: SparkSession, catalog: t.Optional[str] = None) -> SparkSes
 
 def _normalize_rows(rows: t.Sequence[Row]) -> t.List[t.Tuple]:
     return [tuple(r) for r in rows]
+
+
+def _quote_identifier(name: str) -> str:
+    return f"`{name.replace('`', '``')}`"

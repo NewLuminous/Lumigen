@@ -10,7 +10,7 @@ from engines.spark.file_handlers.base import BaseSparkFileHandler
 
 
 class SparkORCFileHandler(BaseSparkFileHandler):
-    SUPPORTED_COMPRESSION_CODECS = {"none", "snappy", "zlib", "lzo", "zstd", "lz4", "brotli"}
+    SUPPORTED_COMPRESSION_CODECS = {"none", "snappy", "zlib", "lzo", "zstd", "lz4"}
 
     def _read_hadoop_fs(
         self, spark: SparkSession, files: t.Dict[str, t.Dict[str, t.Any]], consolidated_paths: t.List[str], request: FileRequest, metadata_prefix: str,
@@ -37,7 +37,7 @@ class SparkORCFileHandler(BaseSparkFileHandler):
         return self._write_native_format(spark, "orc", df, file_path, "append", options, metadata_prefix, fs_conn)
 
     def _configure_writer(self, writer: DataFrameWriter, options: t.Optional[FileOptions], file_path: str) -> DataFrameWriter:
-        compression = self._resolve_compression(options, file_path, self.SUPPORTED_COMPRESSION_CODECS)
+        compression = self._resolve_compression(options, "", self.SUPPORTED_COMPRESSION_CODECS)
         if compression:
             writer = writer.option("compression", compression)
         return writer

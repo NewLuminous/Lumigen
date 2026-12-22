@@ -3,6 +3,7 @@ import typing as t
 import logging
 import os
 import argparse
+import re
 import sys
 from sqlglot.helper import ensure_list
 
@@ -16,7 +17,111 @@ from core.config.job import JobPropertiesModel
 from core.engine_context import SQLContextManager
 from core.runner import JobRunner, get_runner
 from utils.processes import submit_job
+from utils.ssl import TrustStoreManager
 from runners.spark_runner import SparkJobRunner
+
+
+def _resolve_spark_truststore(config: t.Any) -> t.Optional[t.Tuple[str, t.Optional[str], t.Optional[str]]]:
+    """Resolves a pre-built or generated JKS truststore for Spark driver/executor JVM startup."""
+    executor = getattr(config, "executor", None)
+    truststore_path = getattr(executor, "truststore_path", None) if executor is not None else None
+    if truststore_path:
+        return (
+            truststore_path,
+            getattr(executor, "truststore_password", None),
+            getattr(executor, "truststore_type", None),
+        )
+    ca_certs = [
+        conn.ca_cert
+        for conn in (getattr(config, "source", None), getattr(config, "sink", None))
+        if conn is not None and getattr(conn, "ca_cert", None)
+    ]
+    if ca_certs:
+        return TrustStoreManager.get_or_create_jks(ca_certs)
+    return None
+
+
+def _build_truststore_java_opts(
+    path: str,
+    password: t.Optional[str] = None,
+    ts_type: t.Optional[str] = None,
+) -> str:
+    flags = [f"-Djavax.net.ssl.trustStore={path}"]
+    if password:
+        flags.append(f"-Djavax.net.ssl.trustStorePassword={password}")
+    if ts_type:
+        flags.append(f"-Djavax.net.ssl.trustStoreType={ts_type}")
+    return " ".join(flags)
+
+
+def _build_spark_submit_args(runner: JobRunner) -> t.List[str]:
+    spark_submit_options: t.Dict[str, t.Any] = dict(
+        runner.config.job_properties.get("spark_submit_options", {}) or {}
+    )
+    truststore = _resolve_spark_truststore(runner.config)
+    if truststore is not None:
+        ts_path, ts_pass, ts_type = truststore
+        deploy_mode = str(spark_submit_options.get("deploy-mode", "")).strip().lower()
+        driver_ts_path = f"./{os.path.basename(ts_path)}" if deploy_mode == "cluster" else ts_path
+        executor_ts_path = f"./{os.path.basename(ts_path)}"
+        driver_flags = _build_truststore_java_opts(driver_ts_path, ts_pass, ts_type)
+        executor_flags = _build_truststore_java_opts(executor_ts_path, ts_pass, ts_type)
+        exec_cfg = getattr(getattr(runner.config, "executor", None), "config", None) or {}
+
+        # 1. Driver Java options (must be set before the Driver JVM starts)
+        existing_driver_opts = str(
+            spark_submit_options.get("driver-java-options")
+            or exec_cfg.get("spark.driver.extraJavaOptions", "")
+            or ""
+        ).strip()
+        if "-Djavax.net.ssl.trustStore=" not in existing_driver_opts:
+            spark_submit_options["driver-java-options"] = (
+                f"{existing_driver_opts} {driver_flags}".strip()
+                if existing_driver_opts
+                else driver_flags
+            )
+
+        # 2. Ship truststore file via --files
+        existing_files_raw = spark_submit_options.get("files")
+        file_list: t.List[str] = []
+        if existing_files_raw:
+            for entry in ensure_list(existing_files_raw):
+                for item in str(entry).split(","):
+                    stripped = item.strip()
+                    if stripped and stripped not in file_list:
+                        file_list.append(stripped)
+        if ts_path not in file_list:
+            file_list.append(ts_path)
+        spark_submit_options["files"] = ",".join(file_list)
+
+        # 3. Executor Java options via --conf spark.executor.extraJavaOptions=...
+        conf_items = [str(c) for c in ensure_list(spark_submit_options.get("conf", []))]
+        exec_conf_idx: t.Optional[int] = None
+        existing_exec_opts = str(exec_cfg.get("spark.executor.extraJavaOptions", "") or "").strip()
+        for idx, item in enumerate(conf_items):
+            if item.startswith("spark.executor.extraJavaOptions="):
+                exec_conf_idx = idx
+                existing_exec_opts = item.split("=", 1)[1].strip()
+                break
+        if "-Djavax.net.ssl.trustStore=" not in existing_exec_opts:
+            merged_exec_opts = (
+                f"{existing_exec_opts} {executor_flags}".strip()
+                if existing_exec_opts
+                else executor_flags
+            )
+            new_conf = f"spark.executor.extraJavaOptions={merged_exec_opts}"
+            if exec_conf_idx is not None:
+                conf_items[exec_conf_idx] = new_conf
+            else:
+                conf_items.append(new_conf)
+            spark_submit_options["conf"] = conf_items
+
+    spark_args: t.List[str] = []
+    for k, v in spark_submit_options.items():
+        for item in ensure_list(v):
+            spark_args.append(f"--{k}")
+            spark_args.append(str(item))
+    return spark_args
 
 
 def run_spark_job(runner: JobRunner, config_path: str) -> int | None:
@@ -29,12 +134,7 @@ def run_spark_job(runner: JobRunner, config_path: str) -> int | None:
         logger.critical(f"Could not find valid SPARK_EXECUTABLE={settings.SPARK_EXECUTABLE} in $SPARK_HOME/bin/", exit_on_call=True)
         return 1
 
-    spark_args = []
-    spark_submit_options: t.Dict[str, t.Any] = runner.config.job_properties.get("spark_submit_options", {})
-    for k, v in spark_submit_options.items():
-        for item in ensure_list(v):
-            spark_args.append(f"--{k}")
-            spark_args.append(str(item))
+    spark_args = _build_spark_submit_args(runner)
 
     main_script_path = os.path.abspath(__file__)
 
@@ -46,8 +146,13 @@ def run_spark_job(runner: JobRunner, config_path: str) -> int | None:
     ]
     if config_path:
         spark_submit_cmd.extend(["--config", config_path])
-    
-    logger.info(f"Submitting Spark job with command: {' '.join(spark_submit_cmd)}")
+
+    redacted_cmd = re.sub(
+        r"(-Djavax\.net\.ssl\.trustStorePassword=)[^\s]+",
+        r"\1***",
+        " ".join(spark_submit_cmd),
+    )
+    logger.info(f"Submitting Spark job with command: {redacted_cmd}")
     return submit_job(spark_submit_cmd)
 
 def main():

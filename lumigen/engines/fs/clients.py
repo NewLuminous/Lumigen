@@ -141,6 +141,7 @@ class S3Connection(FileSystemConnection):
     def fs(self) -> S3FileSystem:
         if self._fs is None:
             client_kwargs = dict(self.client_config)
+            s3a_kwargs = {k: client_kwargs.pop(k) for k in list(client_kwargs) if k.startswith("fs.s3a.")}
             cfg_key = client_kwargs.pop("aws_access_key_id", None)
             cfg_secret = client_kwargs.pop("aws_secret_access_key", None)
             cfg_endpoint = client_kwargs.pop("endpoint_url", None)
@@ -150,10 +151,13 @@ class S3Connection(FileSystemConnection):
             cfg_aws_session_token = client_kwargs.pop("aws_session_token", None)
             cfg_session_token = client_kwargs.pop("session_token", None)
 
-            key = self.s3_access_key_id or cfg_key
-            secret = self.s3_secret_access_key or cfg_secret
-            endpoint_url = self.endpoint_url or cfg_endpoint
-            token = cfg_token or cfg_aws_session_token or cfg_session_token
+            key = s3a_kwargs.get("fs.s3a.access.key") or self.s3_access_key_id or cfg_key
+            secret = s3a_kwargs.get("fs.s3a.secret.key") or self.s3_secret_access_key or cfg_secret
+            endpoint_url = s3a_kwargs.get("fs.s3a.endpoint") or self.endpoint_url or cfg_endpoint
+            token = s3a_kwargs.get("fs.s3a.session.token") or cfg_token or cfg_aws_session_token or cfg_session_token
+            s3a_region = s3a_kwargs.get("fs.s3a.endpoint.region")
+            if s3a_region and "region_name" not in client_kwargs:
+                client_kwargs["region_name"] = s3a_region
             if cfg_anon is not None:
                 anon = cfg_anon if isinstance(cfg_anon, bool) else str(cfg_anon).lower() == "true"
             else:

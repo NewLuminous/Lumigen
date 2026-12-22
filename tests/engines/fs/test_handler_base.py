@@ -47,7 +47,7 @@ class TestBaseFileHandler(unittest.TestCase):
             with self.assertRaises(OSError):
                 CSVFileHandler().write(self.mfs, pd.DataFrame({"a": [99]}), "/existing.csv", FileOptions(), "_metadata_")
         finally:
-            self.mfs.rename = orig_rename
+            self.mfs.__dict__.pop("rename", None)
 
         self.assertEqual(self.mfs.cat("/existing.csv"), b"a\n1\n")
 

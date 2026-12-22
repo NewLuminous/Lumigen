@@ -144,10 +144,14 @@ class BaseFileHandler(ABC):
         AbstractFileSystem.mv(), which expands glob characters and copies/deletes keys.
         """
         fs_dict = getattr(fs, "__dict__", {})
+        rename_attr = fs_dict.get("rename")
+        mv_attr = fs_dict.get("mv")
+        has_custom_rename = rename_attr is not None and getattr(rename_attr, "__func__", None) is not _AbstractFS.rename
+        has_custom_mv = mv_attr is not None and getattr(mv_attr, "__func__", None) is not _AbstractFS.mv
         return (
             getattr(type(fs), "mv", None) is _AbstractFS.mv
-            and "rename" not in fs_dict
-            and "mv" not in fs_dict
+            and not has_custom_rename
+            and not has_custom_mv
         )
 
     @staticmethod
