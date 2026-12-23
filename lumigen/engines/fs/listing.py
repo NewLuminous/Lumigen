@@ -1,13 +1,17 @@
 from __future__ import annotations
 import asyncio
+import logging
 import queue
 import re
 import threading
+import time
 import typing as t
 from fsspec.utils import glob_translate
 
 if t.TYPE_CHECKING:
     from fsspec import AbstractFileSystem
+
+logger = logging.getLogger(__name__)
 
 
 def _translate_fs_error(exc: BaseException) -> BaseException:
@@ -44,6 +48,9 @@ def _iter_sync_fallback(
     clean_root: str,
     bucket_re: t.Optional[re.Pattern[str]],
     fatal_errors: t.Tuple[t.Type[BaseException], ...],
+    deadline: t.Optional[float],
+    max_duration_seconds: t.Optional[float],
+    max_scanned_per_prefix: t.Optional[int],
 ) -> t.Iterator[t.Dict[str, t.Any]]:
     try:
         if clean_root == "":
@@ -58,6 +65,12 @@ def _iter_sync_fallback(
             targets = [clean_root]
 
         for target in targets:
+            if deadline is not None and time.monotonic() >= deadline:
+                logger.warning(
+                    "Object-store listing reached max_duration_seconds (%.2fs) under '%s'; returning partial results.",
+                    max_duration_seconds, clean_root or "/",
+                )
+                return
             try:
                 found = fs.find(target, detail=True)
             except fatal_errors:
@@ -65,8 +78,22 @@ def _iter_sync_fallback(
             except (FileNotFoundError, OSError):
                 continue
             items = found.values() if isinstance(found, dict) else found
+            scanned = 0
             for entry in items:
+                if deadline is not None and time.monotonic() >= deadline:
+                    logger.warning(
+                        "Object-store listing reached max_duration_seconds (%.2fs) under '%s'; returning partial results.",
+                        max_duration_seconds, clean_root or "/",
+                    )
+                    return
                 if _is_file_entry(entry):
+                    scanned += 1
+                    if max_scanned_per_prefix is not None and scanned > max_scanned_per_prefix:
+                        logger.info(
+                            "Prefix '%s' reached max_scanned_per_prefix (%d); stopping scan of this prefix.",
+                            target, max_scanned_per_prefix,
+                        )
+                        break
                     yield entry
     except fatal_errors:
         raise
@@ -82,12 +109,18 @@ def _stream_async(
     fatal_errors: t.Tuple[t.Type[BaseException], ...],
     max_concurrency: int,
     fanout_limit: int,
+    deadline: t.Optional[float],
+    max_duration_seconds: t.Optional[float],
+    max_scanned_per_prefix: t.Optional[int],
 ) -> t.Iterator[t.Dict[str, t.Any]]:
     item_queue: queue.Queue = queue.Queue(maxsize=64)
     stop_event = threading.Event()
 
+    def _is_stopped() -> bool:
+        return stop_event.is_set() or (deadline is not None and time.monotonic() >= deadline)
+
     async def _enqueue(msg: t.Tuple[str, t.Any]) -> bool:
-        while not stop_event.is_set():
+        while not _is_stopped():
             try:
                 item_queue.put_nowait(msg)
                 return True
@@ -128,40 +161,62 @@ def _stream_async(
         sem = asyncio.Semaphore(max_concurrency)
 
         async def _list_one_level(prefix_path: str) -> t.List[str]:
-            if stop_event.is_set():
+            if _is_stopped():
                 return []
+            bucket, key, _ = fs.split_path(prefix_path)
+            if not bucket:
+                return []
+            clean_key = key.strip("/")
+            prefix = f"{clean_key}/" if clean_key else ""
+            norm_prefix = prefix_path.rstrip("/")
+            batch: t.List[t.Dict[str, t.Any]] = []
+            subdirs: t.List[str] = []
+            scanned = 0
             try:
                 async with sem:
-                    if stop_event.is_set():
+                    if _is_stopped():
                         return []
-                    entries = await fs._lsdir(prefix_path, delimiter="/")
+                    entry_iter = fs._iterdir(bucket, delimiter="/", prefix=prefix)
+                    try:
+                        async for entry in entry_iter:
+                            if _is_stopped():
+                                break
+                            if _is_file_entry(entry):
+                                scanned += 1
+                                if max_scanned_per_prefix is not None and scanned > max_scanned_per_prefix:
+                                    logger.info(
+                                        "Prefix '%s' reached max_scanned_per_prefix (%d); stopping scan of this prefix.",
+                                        prefix_path, max_scanned_per_prefix,
+                                    )
+                                    break
+                                batch.append(entry)
+                                if len(batch) >= 256:
+                                    if not await _enqueue(("data", batch)):
+                                        return []
+                                    batch = []
+                            elif isinstance(entry, dict) and entry.get("type") == "directory":
+                                raw_name = entry.get("name", "")
+                                stripped = raw_name.rstrip("/")
+                                if not raw_name or stripped == norm_prefix:
+                                    continue
+                                if not include_system_files and stripped.rsplit("/", 1)[-1] == "_temporary":
+                                    continue
+                                subdirs.append(raw_name)
+                    finally:
+                        if hasattr(entry_iter, "aclose"):
+                            await entry_iter.aclose()
             except Exception as exc:
                 return _handle_error(exc, [])
 
-            norm_prefix = prefix_path.rstrip("/")
-            top_files: t.List[t.Dict[str, t.Any]] = []
-            subdirs: t.List[str] = []
-            for entry in entries:
-                if _is_file_entry(entry):
-                    top_files.append(entry)
-                elif isinstance(entry, dict) and entry.get("type") == "directory":
-                    raw_name = entry.get("name", "")
-                    stripped = raw_name.rstrip("/")
-                    if not raw_name or stripped == norm_prefix:
-                        continue
-                    if not include_system_files and stripped.rsplit("/", 1)[-1] == "_temporary":
-                        continue
-                    subdirs.append(raw_name)
-
-            if top_files and not stop_event.is_set():
-                await _enqueue(("data", top_files))
-            if not subdirs:
+            if batch and not _is_stopped():
+                await _enqueue(("data", batch))
+            if not subdirs or _is_stopped():
                 return []
             # Cap fan-out on huge Hive-partitioned prefixes by listing flat from the parent.
             return subdirs if len(subdirs) <= fanout_limit else [prefix_path]
 
         async def _stream_flat(target_path: str) -> None:
-            if stop_event.is_set():
+            if _is_stopped():
                 return
             bucket, key, _ = fs.split_path(target_path)
             if not bucket:
@@ -169,23 +224,36 @@ def _stream_async(
             clean_key = key.strip("/")
             prefix = f"{clean_key}/" if clean_key else ""
             batch: t.List[t.Dict[str, t.Any]] = []
+            scanned = 0
             try:
                 async with sem:
-                    if stop_event.is_set():
+                    if _is_stopped():
                         return
-                    async for entry in fs._iterdir(bucket, delimiter="", prefix=prefix):
-                        if stop_event.is_set():
-                            return
-                        if _is_file_entry(entry):
-                            batch.append(entry)
-                            if len(batch) >= 256:
-                                if not await _enqueue(("data", batch)):
-                                    return
-                                batch = []
+                    entry_iter = fs._iterdir(bucket, delimiter="", prefix=prefix)
+                    try:
+                        async for entry in entry_iter:
+                            if _is_stopped():
+                                break
+                            if _is_file_entry(entry):
+                                scanned += 1
+                                if max_scanned_per_prefix is not None and scanned > max_scanned_per_prefix:
+                                    logger.info(
+                                        "Prefix '%s' reached max_scanned_per_prefix (%d); stopping scan of this prefix.",
+                                        target_path, max_scanned_per_prefix,
+                                    )
+                                    break
+                                batch.append(entry)
+                                if len(batch) >= 256:
+                                    if not await _enqueue(("data", batch)):
+                                        return
+                                    batch = []
+                    finally:
+                        if hasattr(entry_iter, "aclose"):
+                            await entry_iter.aclose()
             except Exception as exc:
                 _handle_error(exc, None)
                 return
-            if batch and not stop_event.is_set():
+            if batch and not _is_stopped():
                 await _enqueue(("data", batch))
 
         try:
@@ -204,7 +272,7 @@ def _stream_async(
             else:
                 initial_prefixes = [clean_root]
 
-            if not initial_prefixes or stop_event.is_set():
+            if not initial_prefixes or _is_stopped():
                 return
 
             active_tasks = [asyncio.create_task(_list_one_level(p)) for p in initial_prefixes]
@@ -212,7 +280,7 @@ def _stream_async(
             flat_targets = [t_path for group in level_results for t_path in group]
             active_tasks = []
 
-            if not flat_targets or stop_event.is_set():
+            if not flat_targets or _is_stopped():
                 return
 
             active_tasks = [asyncio.create_task(_stream_flat(t_path)) for t_path in flat_targets]
@@ -230,7 +298,20 @@ def _stream_async(
     fut = asyncio.run_coroutine_threadsafe(_producer(), fs.loop)
     try:
         while True:
-            msg_type, payload = item_queue.get()
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    logger.warning(
+                        "Object-store listing reached max_duration_seconds (%.2fs) under '%s'; returning partial results.",
+                        max_duration_seconds, clean_root or "/",
+                    )
+                    break
+                try:
+                    msg_type, payload = item_queue.get(timeout=min(remaining, 0.25))
+                except queue.Empty:
+                    continue
+            else:
+                msg_type, payload = item_queue.get()
             if msg_type == "done":
                 break
             if msg_type == "error":
@@ -255,6 +336,8 @@ def iter_object_store_files(
     fatal_errors: t.Tuple[t.Type[BaseException], ...],
     max_concurrency: int = 16,
     fanout_limit: int = 64,
+    max_duration_seconds: t.Optional[float] = None,
+    max_scanned_per_prefix: t.Optional[int] = None,
 ) -> t.Iterator[t.Dict[str, t.Any]]:
     """
     Concurrently streams file metadata dicts under `root` for object-store backends
@@ -263,15 +346,21 @@ def iter_object_store_files(
     """
     clean_root = root.strip("/")
     bucket_re = _bucket_filter(clean_root, match_target)
+    deadline = (time.monotonic() + max_duration_seconds) if max_duration_seconds is not None else None
 
     can_stream_async = (
         getattr(fs, "loop", None) is not None
-        and all(hasattr(fs, attr) for attr in ("_iterdir", "_lsdir", "_ls", "split_path"))
+        and all(hasattr(fs, attr) for attr in ("_iterdir", "_ls", "split_path"))
     )
     if not can_stream_async:
-        return _iter_sync_fallback(fs, clean_root, bucket_re, fatal_errors)
+        return _iter_sync_fallback(
+            fs, clean_root, bucket_re, fatal_errors,
+            deadline, max_duration_seconds, max_scanned_per_prefix,
+        )
     return _stream_async(
-        fs, clean_root, bucket_re, include_system_files, fatal_errors, max_concurrency, fanout_limit
+        fs, clean_root, bucket_re, include_system_files, fatal_errors,
+        max_concurrency, fanout_limit,
+        deadline, max_duration_seconds, max_scanned_per_prefix,
     )
 
 

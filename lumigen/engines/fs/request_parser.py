@@ -63,6 +63,16 @@ class FileRequest(BaseModel):
     modified_since: t.Optional[datetime] = None
     options: FileOptions = Field(default_factory=FileOptions)
     concurrency: int = Field(default=4, ge=1)
+    max_duration_seconds: t.Optional[float] = Field(
+        default=None,
+        gt=0,
+        description="Optional wall-clock timeout in seconds for LIST traversal; stops early with partial results when exceeded.",
+    )
+    max_scanned_per_prefix: t.Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Optional maximum number of raw objects scanned per prefix during LIST traversal before short-circuiting that prefix.",
+    )
 
     @field_validator('operation', mode='before')
     @classmethod

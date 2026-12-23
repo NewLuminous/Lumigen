@@ -38,6 +38,8 @@ class FileSystemEngineAdapter(
     SUPPORTS_QUERY_EXECUTION_TRACKING = False
 
     ENFORCED_WATERMARK_FIELD: str = "_metadata_file_modification_time"
+    DEFAULT_LIST_TIMEOUT_SECONDS: float = 10.0
+    DEFAULT_LIST_MAX_SCANNED_PER_PREFIX: int = 10000
 
     def __init__(
         self,
@@ -152,17 +154,25 @@ class FileSystemEngineAdapter(
     def get_all_data_objects(
         self, keyword: str="", limit: t.Optional[int]=None,
         object_types: t.Optional[t.Collection[t.Union[str, DataObjectType]]] = None, *args,
+        max_duration_seconds: t.Optional[float] = DEFAULT_LIST_TIMEOUT_SECONDS,
+        max_scanned_per_prefix: t.Optional[int] = DEFAULT_LIST_MAX_SCANNED_PER_PREFIX,
     ) -> t.List[DataObject]:
         if object_types is not None and (not object_types):
             return []
 
         data_objects = []
 
-        request = json.dumps({
+        request_payload: t.Dict[str, t.Any] = {
             "operation": "list",
             "file_pattern": keyword or "**",
             "options": self.file_options,
-        })
+        }
+        if max_duration_seconds is not None:
+            request_payload["max_duration_seconds"] = max_duration_seconds
+        if max_scanned_per_prefix is not None:
+            request_payload["max_scanned_per_prefix"] = max_scanned_per_prefix
+
+        request = json.dumps(request_payload)
         self.execute(request)
         try:
             if limit is None:

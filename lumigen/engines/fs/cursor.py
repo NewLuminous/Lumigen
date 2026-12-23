@@ -3,6 +3,7 @@ import typing as t
 import logging
 import os
 import re
+import time
 import pandas as pd
 import pyarrow as pa
 import datetime
@@ -153,11 +154,23 @@ class FileSystemCursor:
                    include_system_files: bool = False,
                    is_pattern: t.Optional[bool] = None,
                    matched_dirs: t.Optional[t.List[str]] = None,
-                   handler_factory: t.Any = FileHandlerFactory) -> t.Iterator[t.Tuple[str, t.Dict[str, t.Any]]]:
+                   handler_factory: t.Any = FileHandlerFactory,
+                   max_duration_seconds: t.Optional[float] = None,
+                   max_scanned_per_prefix: t.Optional[int] = None) -> t.Iterator[t.Tuple[str, t.Dict[str, t.Any]]]:
         """
         Lazily evaluates glob patterns. Yields file metadata tuples one-by-one.
         Universally replaces fsspec.glob() and fsspec.exists()
         """
+        deadline = (time.monotonic() + max_duration_seconds) if max_duration_seconds is not None else None
+
+        def _is_deadline_exceeded() -> bool:
+            if deadline is not None and time.monotonic() >= deadline:
+                logger.warning(
+                    "File listing reached max_duration_seconds (%.2fs) under '%s'; returning partial results.",
+                    max_duration_seconds, target_path,
+                )
+                return True
+            return False
         if isinstance(modified_since, datetime.datetime):
             if modified_since.tzinfo is None:
                 modified_since = modified_since.replace(tzinfo=datetime.timezone.utc)
@@ -403,24 +416,45 @@ class FileSystemCursor:
                 except (FileNotFoundError, OSError):
                     return
                 items = found.values() if isinstance(found, dict) else found
+                scanned = 0
                 for sub_item in items:
+                    if _is_deadline_exceeded():
+                        return
                     if not isinstance(sub_item, dict):
                         continue
                     raw_sub_name = sub_item.get("name", "")
                     if raw_sub_name.endswith("/"):
                         continue
-                    sub_path: str = _match_path(raw_sub_name)
-                    if sub_item.get("type") == "file" and sub_path not in seen_paths and _matches_filter(sub_path, sub_item):
-                        seen_paths.add(sub_path)
-                        yield (sub_path, sub_item)
+                    if sub_item.get("type") == "file":
+                        scanned += 1
+                        if max_scanned_per_prefix is not None and scanned > max_scanned_per_prefix:
+                            logger.info(
+                                "Prefix '%s' reached max_scanned_per_prefix (%d); stopping scan of this prefix.",
+                                target_path, max_scanned_per_prefix,
+                            )
+                            return
+                        sub_path: str = _match_path(raw_sub_name)
+                        if sub_path not in seen_paths and _matches_filter(sub_path, sub_item):
+                            seen_paths.add(sub_path)
+                            yield (sub_path, sub_item)
                 return
+            scanned_in_dir = 0
             for item in listing:
+                if _is_deadline_exceeded():
+                    return
                 raw_name = item.get("name", "")
                 if raw_name.endswith("/") and raw_name.strip("/") == clean_target_stripped:
                     continue
                 path: str = _match_path(raw_name)
                 item_type = item.get("type")
                 if item_type == "file":
+                    scanned_in_dir += 1
+                    if max_scanned_per_prefix is not None and scanned_in_dir > max_scanned_per_prefix:
+                        logger.info(
+                            "Prefix '%s' reached max_scanned_per_prefix (%d); stopping scan of this prefix.",
+                            target_path, max_scanned_per_prefix,
+                        )
+                        return
                     if path not in seen_paths and _matches_filter(path, item):
                         seen_paths.add(path)
                         yield (path, item)
@@ -460,7 +494,9 @@ class FileSystemCursor:
             norm_root = root.strip("/")
             ancestor_cache: t.Dict[str, bool] = {}
             obj_iter = iter_object_store_files(
-                self._fs, root, match_target, include_system_files, _FATAL_FS_ERRORS
+                self._fs, root, match_target, include_system_files, _FATAL_FS_ERRORS,
+                max_duration_seconds=max_duration_seconds,
+                max_scanned_per_prefix=max_scanned_per_prefix,
             )
             try:
                 for entry in obj_iter:
@@ -480,10 +516,41 @@ class FileSystemCursor:
                 obj_iter.close()
             return
 
+        norm_walk_root = root.strip("/")
+        prefix_scan_counts: t.Dict[str, int] = {}
+        capped_prefixes: t.Set[str] = set()
+
+        def _prefix_key(dirpath: str) -> str:
+            dp = dirpath.strip("/")
+            if norm_walk_root and dp.startswith(norm_walk_root + "/"):
+                rel = dp[len(norm_walk_root) + 1 :]
+                first = rel.split("/", 1)[0]
+                return f"{norm_walk_root}/{first}"
+            return dp.split("/", 1)[0] if dp else norm_walk_root
+
         try:
             for dirpath, dirs, files in self._fs.walk(root, maxdepth=depth, detail=True):
+                if _is_deadline_exceeded():
+                    return
+                pkey = _prefix_key(dirpath)
+                if max_scanned_per_prefix is not None and pkey in capped_prefixes:
+                    dirs.clear()
+                    continue
                 # Check exact file matches
                 for name, info in files.items():
+                    if _is_deadline_exceeded():
+                        return
+                    if max_scanned_per_prefix is not None:
+                        count = prefix_scan_counts.get(pkey, 0) + 1
+                        prefix_scan_counts[pkey] = count
+                        if count > max_scanned_per_prefix:
+                            capped_prefixes.add(pkey)
+                            dirs.clear()
+                            logger.info(
+                                "Prefix '%s' reached max_scanned_per_prefix (%d); stopping scan of this prefix.",
+                                pkey or "/", max_scanned_per_prefix,
+                            )
+                            break
                     full_path: str = _match_path(info["name"])
                     if full_path not in seen_paths and pattern.match(full_path) and _matches_filter(full_path, info):
                         seen_paths.add(full_path)
@@ -719,7 +786,12 @@ class FileSystemCursor:
 
             def list_generator():
                 glob_gen = self._lazy_glob(
-                    target_path, parsed_request.modified_since, require_supported=True, is_pattern=is_pattern
+                    target_path,
+                    parsed_request.modified_since,
+                    require_supported=True,
+                    is_pattern=is_pattern,
+                    max_duration_seconds=parsed_request.max_duration_seconds,
+                    max_scanned_per_prefix=parsed_request.max_scanned_per_prefix,
                 )
                 try:
                     for path, info in glob_gen:
