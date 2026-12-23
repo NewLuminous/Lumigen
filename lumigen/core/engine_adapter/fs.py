@@ -164,10 +164,13 @@ class FileSystemEngineAdapter(
             "options": self.file_options,
         })
         self.execute(request)
-        if limit is None:
-            list_output = self.cursor.fetchall()
-        else:
-            list_output = self.cursor.fetchmany(limit)
+        try:
+            if limit is None:
+                list_output = self.cursor.fetchall()
+            else:
+                list_output = self.cursor.fetchmany(limit)
+        finally:
+            self.cursor.close()
         for file_path, *_ in list_output:
             data_objects.append(DataObject(
                 schema="",

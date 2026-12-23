@@ -264,6 +264,13 @@ class SQLContextManager:
                         if parsed.scheme in ("", "file") and parsed.path:
                             os.makedirs(parsed.path, exist_ok=True)
 
+                redaction_regex = spark_conf.get(
+                    "spark.redaction.regex",
+                    "(?i)secret|password|token|access[.]key",
+                )
+                if "credential" not in redaction_regex.lower():
+                    spark_conf.set("spark.redaction.regex", f"{redaction_regex}|credential")
+
                 builder = SparkSession.builder
                 if app_name:
                     builder = builder.appName(app_name)

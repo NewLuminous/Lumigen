@@ -22,6 +22,7 @@ if t.TYPE_CHECKING:
 
 from engines.fs.request_parser import FileRequest, FileRequestParser, FileOperationType, FileOptions, RequestParseError
 from engines.fs.handlers import BaseFileHandler, FileHandlerFactory
+from engines.fs.listing import iter_object_store_files, has_matched_ancestor_dir
 from utils.dataset import columns_to_types_from_df, merge_schema_dfs
 
 _EXTRA_FILE_READ_ERRORS: t.List[t.Type[BaseException]] = []
@@ -450,6 +451,35 @@ class FileSystemCursor:
 
         pattern = re.compile(glob_translate(match_target))
 
+        if (
+            depth is None
+            and matched_dirs is None
+            and BaseFileHandler._is_object_store_prefix_fs(self._fs)
+            and (hasattr(self._fs, "_iterdir") or hasattr(self._fs, "find"))
+        ):
+            norm_root = root.strip("/")
+            ancestor_cache: t.Dict[str, bool] = {}
+            obj_iter = iter_object_store_files(
+                self._fs, root, match_target, include_system_files, _FATAL_FS_ERRORS
+            )
+            try:
+                for entry in obj_iter:
+                    raw_name = entry.get("name", "")
+                    if not raw_name or raw_name.endswith("/"):
+                        continue
+                    full_path = _match_path(raw_name)
+                    if full_path in seen_paths or not _matches_filter(full_path, entry):
+                        continue
+                    if pattern.match(full_path) or has_matched_ancestor_dir(
+                        full_path, norm_root, pattern, require_supported,
+                        include_system_files, handler_factory, ancestor_cache,
+                    ):
+                        seen_paths.add(full_path)
+                        yield (full_path, entry)
+            finally:
+                obj_iter.close()
+            return
+
         try:
             for dirpath, dirs, files in self._fs.walk(root, maxdepth=depth, detail=True):
                 # Check exact file matches
@@ -688,10 +718,14 @@ class FileSystemCursor:
             })
 
             def list_generator():
-                for path, info in self._lazy_glob(
+                glob_gen = self._lazy_glob(
                     target_path, parsed_request.modified_since, require_supported=True, is_pattern=is_pattern
-                ):
-                    yield (path, os.path.basename(path), info.get("Size", info.get("size")), self._normalize_mtime(info))
+                )
+                try:
+                    for path, info in glob_gen:
+                        yield (path, os.path.basename(path), info.get("Size", info.get("size")), self._normalize_mtime(info))
+                finally:
+                    glob_gen.close()
             self._row_iterator = list_generator()
         else:
             raise NotImplementedError(f"Operation {parsed_request.operation} is not implemented.")
