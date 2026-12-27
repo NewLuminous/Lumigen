@@ -25,7 +25,7 @@ class _DaemonWorker(threading.Thread):
             func, args, kwargs, done_event, box = self._inbox.get()
             try:
                 box["result"] = func(*args, **kwargs)
-            except Exception as e:
+            except BaseException as e:
                 box["exception"] = e
             finally:
                 done_event.set()
@@ -104,8 +104,13 @@ class TimeoutProxy:
         worker.submit((func, args, kwargs, done_event, box))
 
         if not done_event.wait(timeout=self._timeout_seconds):
+            op_name = (
+                getattr(func, "__name__", None)
+                or getattr(getattr(func, "func", None), "__name__", None)
+                or type(func).__name__
+            )
             raise TimeoutError(
-                f"Operation '{func.__name__}' timed out after {self._timeout_seconds}s."
+                f"Operation '{op_name}' timed out after {self._timeout_seconds}s."
             )
 
         if box["exception"] is not None:

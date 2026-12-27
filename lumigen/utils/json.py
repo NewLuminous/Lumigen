@@ -23,6 +23,8 @@ class PortableJSONEncoder(json.JSONEncoder):
             return int(obj)
         elif isinstance(obj, np.floating):
             return float(obj)
+        elif isinstance(obj, getattr(np, "bool_", ())):
+            return bool(obj)
         elif isinstance(obj, np.ndarray):
             return obj.tolist()
 
@@ -53,6 +55,7 @@ def _get_value_type_name(value: t.Any) -> str:
     if isinstance(value, Decimal): return 'Decimal'
     if isinstance(value, np.integer): return 'int'
     if isinstance(value, np.floating): return 'float'
+    if isinstance(value, getattr(np, "bool_", ())): return 'bool'
     if isinstance(value, np.ndarray): return 'numpy.ndarray'
     return value.__class__.__name__
     
@@ -80,13 +83,18 @@ def decode_typed_value(value_str: str, type_str: str) -> t.Any:
     nested special types. The consumer of the data is expected to handle that if needed.
     This function primarily reconstructs the top-level object.
     """
-    if type_str == 'NoneType': return None
-    if value_str is not None and not isinstance(value_str, (str, bytes, bytearray)):
-        value_str = str(value_str)
+    if type_str == 'NoneType' or value_str is None:
+        return None
+    if isinstance(value_str, (str, bytes, bytearray)):
+        value = json.loads(value_str)
+    else:
+        value = value_str
 
-    value = json.loads(value_str)
+    if value is None:
+        return None
 
     if type_str in ['str', 'bool', 'int', 'float', 'list', 'dict']: return value
+    if type_str == 'tuple': return tuple(value)
 
     if type_str == 'bytes': return base64.b64decode(value)
     if type_str == 'datetime': return datetime.datetime.fromisoformat(value)

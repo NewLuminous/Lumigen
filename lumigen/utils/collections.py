@@ -1,7 +1,7 @@
 import copy
 import typing as t
 from collections import UserDict
-from collections.abc import MutableSet
+from collections.abc import MutableSet, Set
 from functools import reduce
 
 
@@ -24,10 +24,11 @@ def merge_dicts(*args: t.Dict) -> t.Dict:
     return reduce(merge, args, {})
 
 def rename_key(data, key_change_dict):
-    keys = list(data.keys())
-    for key in keys:
+    renamed = {}
+    for key in list(data.keys()):
         if key in key_change_dict:
-            data[key_change_dict[key]] = data.pop(key)
+            renamed[key_change_dict[key]] = data.pop(key)
+    data.update(renamed)
     return data
 
 
@@ -131,7 +132,7 @@ class SQLIdentifierSet(MutableSet):
         """Removes an item from the set if it is present."""
         item_to_remove = self._find_actual_item(str(item))
         
-        if item_to_remove:
+        if item_to_remove is not None:
             self._data.discard(item_to_remove)
             
             lower_item = item_to_remove.lower()
@@ -155,6 +156,11 @@ class SQLIdentifierSet(MutableSet):
             return "SQLIdentifierSet()"
         return f"SQLIdentifierSet({list(self._data)})"
 
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Set):
+            return NotImplemented
+        return len(self) == len(other) and self <= other and other <= self
+
 class SQLIdentifierDict(UserDict):
     """
     A dictionary-like container designed specifically for matching SQL identifiers.
@@ -162,6 +168,7 @@ class SQLIdentifierDict(UserDict):
     Useful for looking up column types or configuration options where the incoming 
     identifier may vary in casing or quoting style compared to the stored key.
     """
+    _MISSING = object()
     def __init__(self, *args, **kwargs):
         self._map: t.Dict[str, str] = {}
         super().__init__(*args, **kwargs)
@@ -246,6 +253,41 @@ class SQLIdentifierDict(UserDict):
             # Fallback to default behavior which will naturally raise a KeyError
             super().__delitem__(key_str)
 
+    def pop(self, key: str, default: t.Any = _MISSING) -> t.Any:
+        key_str = str(key)
+        actual_key = self._find_actual_key(key_str)
+        if actual_key is not None:
+            value = self.data[actual_key]
+            del self[actual_key]
+            return value
+        if default is self._MISSING:
+            raise KeyError(key_str)
+        return default
+
+    def setdefault(self, key: str, default: t.Any = None) -> t.Any:
+        key_str = str(key)
+        actual_key = self._find_actual_key(key_str)
+        if actual_key is not None:
+            return self.data[actual_key]
+        self[key_str] = default
+        return default
+
+    def copy(self) -> "SQLIdentifierDict":
+        copied = self.__class__()
+        copied.data = self.data.copy()
+        copied._map = self._map.copy()
+        return copied
+
+    def __copy__(self) -> "SQLIdentifierDict":
+        return self.copy()
+
     def __contains__(self, key: object) -> bool:
         """Checks for key existence using the full fallback logic."""
         return self._find_actual_key(str(key)) is not None
+
+    def __ior__(self, other: t.Any) -> "SQLIdentifierDict":
+        if isinstance(other, UserDict):
+            self.update(other.data)
+        else:
+            self.update(other)
+        return self

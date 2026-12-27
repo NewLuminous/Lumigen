@@ -10,11 +10,21 @@ def coalesce(*arg):
 
 def get_system_timezone() -> str:
     def _clean(val: str) -> str:
-        return val.strip().lstrip("/")
+        cleaned = val.strip().lstrip(":").strip()
+        if "zoneinfo/" in cleaned:
+            cleaned = cleaned.split("zoneinfo/")[-1]
+        cleaned = cleaned.strip().lstrip("/")
+        for prefix in ("posix/", "right/"):
+            if cleaned.startswith(prefix):
+                cleaned = cleaned[len(prefix):]
+                break
+        return cleaned.strip().lstrip("/")
 
     # Use TZ if already set in environment
     if tz := os.getenv("TZ"):
-        return _clean(tz)
+        cleaned = _clean(tz)
+        if cleaned:
+            return cleaned
 
     # Check /etc/timezone (Debian / Ubuntu)
     tz_file = Path("/etc/timezone")
@@ -32,7 +42,9 @@ def get_system_timezone() -> str:
         try:
             target = os.readlink(localtime)
             if "zoneinfo/" in target:
-                return _clean(target.split("zoneinfo/")[-1])
+                cleaned = _clean(target.split("zoneinfo/")[-1])
+                if cleaned:
+                    return cleaned
         except Exception:
             pass
 
@@ -40,9 +52,15 @@ def get_system_timezone() -> str:
     clock_file = Path("/etc/sysconfig/clock")
     if clock_file.is_file():
         try:
-            match = re.search(r'ZONE="?([^"\n]+)"?', clock_file.read_text())
-            if match:
-                return _clean(match.group(1))
+            for match in re.finditer(
+                r'^\s*ZONE\s*=\s*(?:"([^"\n]*)"|\'([^\'\n]*)\'|([^#\n]+))',
+                clock_file.read_text(),
+                re.MULTILINE,
+            ):
+                raw_zone = next(g for g in match.groups() if g is not None)
+                cleaned = _clean(raw_zone)
+                if cleaned:
+                    return cleaned
         except Exception:
             pass
 
@@ -50,7 +68,9 @@ def get_system_timezone() -> str:
     try:
         import tzlocal
         if tz_name := tzlocal.get_localzone_name():
-            return _clean(tz_name)
+            cleaned = _clean(tz_name)
+            if cleaned:
+                return cleaned
     except Exception:
         pass
 

@@ -100,6 +100,112 @@ class TestHelpers(unittest.TestCase):
         with patch.dict("sys.modules", {"tzlocal": None}):
             self.assertEqual(get_system_timezone(), "UTC")
 
+    @patch.dict(os.environ, {"TZ": "   "}, clear=True)
+    @patch("utils.helpers.Path")
+    def test_get_system_timezone_ignores_whitespace_tz_env(self, mock_path):
+        mock_inst = MagicMock()
+        mock_inst.is_file.return_value = False
+        mock_inst.is_symlink.return_value = False
+        mock_path.return_value = mock_inst
+
+        with patch.dict("sys.modules", {"tzlocal": None}):
+            self.assertEqual(get_system_timezone(), "UTC")
+
+    @patch.dict(os.environ, {"TZ": ":America/New_York"}, clear=True)
+    def test_get_system_timezone_strips_posix_leading_colon(self):
+        self.assertEqual(get_system_timezone(), "America/New_York")
+
+    @patch.dict(os.environ, {}, clear=True)
+    @patch("utils.helpers.Path")
+    def test_get_system_timezone_sysconfig_clock_ignores_comments(self, mock_path):
+        def path_side_effect(path_str):
+            mock_inst = MagicMock()
+            if path_str == "/etc/timezone":
+                mock_inst.is_file.return_value = False
+            elif path_str == "/etc/localtime":
+                mock_inst.is_symlink.return_value = False
+            elif path_str == "/etc/sysconfig/clock":
+                mock_inst.is_file.return_value = True
+                mock_inst.read_text.return_value = '# ZONE="UTC"\nZONE="Asia/Tokyo"\n'
+            return mock_inst
+
+        mock_path.side_effect = path_side_effect
+        self.assertEqual(get_system_timezone(), "Asia/Tokyo")
+
+    @patch.dict(os.environ, {}, clear=True)
+    @patch("utils.helpers.Path")
+    def test_get_system_timezone_from_sysconfig_clock_single_quotes(self, mock_path):
+        def path_side_effect(path_str):
+            mock_inst = MagicMock()
+            if path_str == "/etc/timezone":
+                mock_inst.is_file.return_value = False
+            elif path_str == "/etc/localtime":
+                mock_inst.is_symlink.return_value = False
+            elif path_str == "/etc/sysconfig/clock":
+                mock_inst.is_file.return_value = True
+                mock_inst.read_text.return_value = "ZONE='America/Chicago'\n"
+            return mock_inst
+
+        mock_path.side_effect = path_side_effect
+        self.assertEqual(get_system_timezone(), "America/Chicago")
+
+    @patch.dict(os.environ, {"TZ": ":/usr/share/zoneinfo/America/New_York"}, clear=True)
+    def test_get_system_timezone_strips_zoneinfo_path_prefix_in_tz_env(self):
+        self.assertEqual(get_system_timezone(), "America/New_York")
+
+    @patch.dict(os.environ, {}, clear=True)
+    @patch("utils.helpers.Path")
+    def test_get_system_timezone_ignores_empty_quoted_zone_in_sysconfig_clock(self, mock_path):
+        def path_side_effect(path_str):
+            mock_inst = MagicMock()
+            if path_str == "/etc/timezone":
+                mock_inst.is_file.return_value = False
+            elif path_str == "/etc/localtime":
+                mock_inst.is_symlink.return_value = False
+            elif path_str == "/etc/sysconfig/clock":
+                mock_inst.is_file.return_value = True
+                mock_inst.read_text.return_value = 'ZONE=""\n'
+            return mock_inst
+
+        mock_path.side_effect = path_side_effect
+        with patch.dict("sys.modules", {"tzlocal": None}):
+            self.assertEqual(get_system_timezone(), "UTC")
+
+    @patch.dict(os.environ, {}, clear=True)
+    @patch("utils.helpers.os.readlink")
+    @patch("utils.helpers.Path")
+    def test_get_system_timezone_strips_posix_zoneinfo_prefix(self, mock_path, mock_readlink):
+        def path_side_effect(path_str):
+            mock_inst = MagicMock()
+            if path_str == "/etc/timezone":
+                mock_inst.is_file.return_value = False
+            elif path_str == "/etc/localtime":
+                mock_inst.is_symlink.return_value = True
+            return mock_inst
+
+        mock_path.side_effect = path_side_effect
+        mock_readlink.return_value = "/usr/share/zoneinfo/posix/America/New_York"
+
+        self.assertEqual(get_system_timezone(), "America/New_York")
+
+    @patch.dict(os.environ, {}, clear=True)
+    @patch("utils.helpers.Path")
+    def test_get_system_timezone_sysconfig_clock_skips_empty_zone_to_next_valid_zone(self, mock_path):
+        def path_side_effect(path_str):
+            mock_inst = MagicMock()
+            if path_str == "/etc/timezone":
+                mock_inst.is_file.return_value = False
+            elif path_str == "/etc/localtime":
+                mock_inst.is_symlink.return_value = False
+            elif path_str == "/etc/sysconfig/clock":
+                mock_inst.is_file.return_value = True
+                mock_inst.read_text.return_value = 'ZONE=""\nZONE="Asia/Tokyo"\n'
+            return mock_inst
+
+        mock_path.side_effect = path_side_effect
+        with patch.dict("sys.modules", {"tzlocal": None}):
+            self.assertEqual(get_system_timezone(), "Asia/Tokyo")
+
 
 if __name__ == "__main__":
     unittest.main()

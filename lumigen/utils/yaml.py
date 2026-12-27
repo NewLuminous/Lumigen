@@ -47,9 +47,10 @@ def dump(value: t.Any) -> str: ...
 
 def dump(value: t.Any, stream: t.Optional[io.IOBase] = None) -> t.Optional[str]:
     """Dumps a ruamel.yaml loaded object and converts it into a string or writes it to a stream."""
-    result = io.StringIO()
-    yaml.YAML().dump(value, stream or result)
-
-    if stream:
+    if stream is not None:
+        yaml.YAML().dump(value, stream)
         return None
+
+    result = io.StringIO()
+    yaml.YAML().dump(value, result)
     return result.getvalue()

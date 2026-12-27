@@ -104,6 +104,28 @@ class TestDecorators(unittest.TestCase):
         # A timed-out call must not block subsequent fast calls
         self.assertIsInstance(proxy.get_tid(), int)
 
+    def test_timeout_proxy_callable_object_without_name_raises_timeout_error(self):
+        class CallableOp:
+            def __call__(self):
+                time.sleep(0.2)
+                return 1
+
+        class Svc:
+            op = CallableOp()
+
+        proxy = TimeoutProxy(Svc(), timeout_seconds=0.05)
+        with self.assertRaises(TimeoutError):
+            proxy.op()
+
+    def test_timeout_proxy_propagates_base_exception(self):
+        class Svc:
+            def raise_base(self):
+                raise SystemExit(42)
+
+        proxy = TimeoutProxy(Svc(), timeout_seconds=1)
+        with self.assertRaises(SystemExit):
+            proxy.raise_base()
+
 
 if __name__ == "__main__":
     unittest.main()

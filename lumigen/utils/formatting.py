@@ -19,7 +19,7 @@ def format_seconds_timestamp(sec_timestamp: int) -> str:
         >>> format_seconds_timestamp(1749124481)
         '2025-06-05T11:54:41.000000000Z'
     """
-    dt_object = datetime.datetime.utcfromtimestamp(sec_timestamp)
+    dt_object = datetime.datetime.fromtimestamp(sec_timestamp, tz=datetime.timezone.utc)
     main_part = dt_object.strftime('%Y-%m-%dT%H:%M:%S')
     return f"{main_part}.000000000Z"
 
@@ -45,7 +45,7 @@ def format_nanosecond_timestamp(ns_timestamp: int) -> str:
     nanoseconds = ns_timestamp % 1_000_000_000
 
     # Use utcfromtimestamp to make it clear we are working in UTC.
-    dt_object = datetime.datetime.utcfromtimestamp(seconds)
+    dt_object = datetime.datetime.fromtimestamp(seconds, tz=datetime.timezone.utc)
     main_part = dt_object.strftime('%Y-%m-%dT%H:%M:%S')
     nano_part = f".{nanoseconds:09d}"
     return f"{main_part}{nano_part}Z"

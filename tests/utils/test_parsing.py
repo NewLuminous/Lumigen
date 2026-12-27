@@ -47,6 +47,23 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(extract_name_wo_params("varchar"), "varchar")
         self.assertEqual(extract_name_wo_params("  bigint  "), "bigint")
 
+    def test_extract_name_wo_params_with_newlines(self):
+        self.assertEqual(extract_name_wo_params("\ndecimal(10, 2)"), "decimal")
+        self.assertEqual(extract_name_wo_params("struct\n<a: int>"), "struct")
+
+    def test_extract_params_ignores_commas_inside_quotes(self):
+        self.assertEqual(extract_params("enum('a,b', 'c')"), ["'a,b'", "'c'"])
+        self.assertEqual(extract_params("struct<`a,b`: string, c: int>"), ["`a,b`: string", "c: int"])
+
+    def test_extract_name_wo_params_ignores_brackets_inside_quotes(self):
+        self.assertEqual(extract_name_wo_params("`my(type)`(10)"), "`my(type)`")
+
+    def test_extract_name_wo_params_preserves_trailing_type_modifiers(self):
+        self.assertEqual(extract_name_wo_params("timestamp(6) with time zone"), "timestamp with time zone")
+
+    def test_extract_name_wo_params_strips_multiple_parameter_groups(self):
+        self.assertEqual(extract_name_wo_params("interval day(2) to second(6)"), "interval day to second")
+
 
 if __name__ == "__main__":
     unittest.main()

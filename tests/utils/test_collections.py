@@ -204,6 +204,46 @@ class TestCollections(unittest.TestCase):
         self.assertTrue(hasattr(lu, "SQLIdentifierDict"))
         self.assertTrue(hasattr(lu, "SQLIdentifierSet"))
 
+    def test_rename_key_swap_and_chain(self):
+        self.assertEqual(rename_key({"a": 1, "b": 2}, {"a": "b", "b": "a"}), {"b": 1, "a": 2})
+        self.assertEqual(rename_key({"a": 1, "b": 2}, {"a": "b", "b": "c"}), {"b": 1, "c": 2})
+
+    def test_sql_identifier_set_discard_empty_string(self):
+        s = SQLIdentifierSet([""])
+        s.discard("")
+        self.assertEqual(len(s), 0)
+        self.assertNotIn("", s)
+
+    def test_sql_identifier_dict_pop_with_default(self):
+        d = SQLIdentifierDict({"col": 1})
+        self.assertEqual(d.pop("missing", "DEFAULT"), "DEFAULT")
+
+    def test_sql_identifier_dict_setdefault_missing_key(self):
+        d = SQLIdentifierDict({"col": 1})
+        val = d.setdefault("missing", 42)
+        self.assertEqual(val, 42)
+        self.assertIn("missing", d)
+        self.assertEqual(d["missing"], 42)
+
+    def test_sql_identifier_dict_copy_isolation(self):
+        d_orig = SQLIdentifierDict({"col": 1})
+        d_copy = d_orig.copy()
+        del d_copy["col"]
+        self.assertIn("COL", d_orig)
+        self.assertEqual(d_orig["COL"], 1)
+
+    def test_sql_identifier_dict_ior_updates_case_insensitive_map(self):
+        d = SQLIdentifierDict({"a": 1})
+        d |= {"foo": 2}
+        self.assertIn("FOO", d)
+        self.assertEqual(d["FOO"], 2)
+
+    def test_sql_identifier_set_equality_is_symmetric_and_checks_both_directions(self):
+        s1 = SQLIdentifierSet(["a", "A"])
+        s2 = SQLIdentifierSet(["a", "b"])
+        self.assertNotEqual(s1, s2)
+        self.assertNotEqual(s2, s1)
+
 
 if __name__ == "__main__":
     unittest.main()

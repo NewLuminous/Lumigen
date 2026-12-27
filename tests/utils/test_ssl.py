@@ -102,6 +102,21 @@ class TestSSLUtils(unittest.TestCase):
         with self.assertRaises(ValueError):
             extract_pem_certificates(p_empty)
 
+    def test_extract_pem_certificates_ignores_begin_marker_inside_comment(self):
+        der_a = b"\x30\x05certA"
+        path = self._write_pem(
+            "commented.pem",
+            "# Example marker: -----BEGIN CERTIFICATE-----\n" + _make_pem(der_a),
+        )
+        self.assertEqual(pem_to_der_list([path], include_default_cas=False), [der_a])
+
+    def test_extract_pem_certificates_handles_utf8_bom(self):
+        der_a = b"\x30\x05certA"
+        path = os.path.join(self.temp_dir, "bom.pem")
+        with open(path, "wb") as f:
+            f.write(b"\xef\xbb\xbf" + _make_pem(der_a).encode("utf-8"))
+        self.assertEqual(pem_to_der_list([path], include_default_cas=False), [der_a])
+
     def test_build_jks_bytes_format_and_integrity(self):
         der_list = [b"\x30\x04one!", b"\x30\x04two!"]
         password = "test-jks-password"
@@ -177,6 +192,14 @@ class TestSSLUtils(unittest.TestCase):
         TrustStoreManager.cleanup()
         self.assertFalse(os.path.exists(bundle))
 
+    def test_truststore_manager_ignores_whitespace_only_ca_cert_entry(self):
+        p1 = self._write_pem("a.pem", _make_pem(b"\x30\x05certA"))
+        bundle = TrustStoreManager.get_or_create_pem_bundle(
+            ["   ", p1], include_default_cas=False
+        )
+        self.assertTrue(os.path.isfile(bundle))
+        self.assertEqual(len(extract_pem_certificates(bundle)), 1)
+
     def test_spark_apply_truststore_conf_and_redaction(self):
         store = {}
         spark_conf = MagicMock()
@@ -204,6 +227,86 @@ class TestSSLUtils(unittest.TestCase):
         self.assertTrue(submit_args.endswith("pyspark-shell"))
         self.assertIn("credential", store["spark.redaction.regex"])
         self.assertIn("extraJavaOptions", store["spark.redaction.regex"])
+
+    def test_build_spark_submit_args_injects_truststore(self):
+        from types import SimpleNamespace
+        import main as lumigen_main
+
+        ts_path = os.path.join(self.temp_dir, "truststore.jks")
+
+        def _make_runner(submit_opts, exec_cfg=None, sink_ca=None, truststore=None):
+            exec_obj = SimpleNamespace(
+                truststore_path=truststore[0] if truststore else None,
+                truststore_password=truststore[1] if truststore else None,
+                truststore_type=truststore[2] if truststore else None,
+                config=exec_cfg or {},
+            )
+            cfg = SimpleNamespace(
+                source=None,
+                sink=SimpleNamespace(ca_cert=sink_ca) if sink_ca else None,
+                executor=exec_obj,
+                job_properties={"spark_submit_options": submit_opts},
+            )
+            return SimpleNamespace(config=cfg)
+
+        with self.subTest("local_mode_generates_jks_from_sink_ca"):
+            pem_path = self._write_pem("ca.pem", _make_pem(b"\x30\x05certA"))
+            runner = _make_runner({"master": "local[*]"}, sink_ca=pem_path)
+            with patch.object(
+                lumigen_main.TrustStoreManager,
+                "get_or_create_jks",
+                return_value=(ts_path, "pw123", "JKS"),
+            ) as mock_jks:
+                args = lumigen_main._build_spark_submit_args(runner)
+            mock_jks.assert_called_once_with([pem_path])
+            self.assertIn("--driver-java-options", args)
+            d_idx = args.index("--driver-java-options")
+            self.assertEqual(
+                args[d_idx + 1],
+                f"-Djavax.net.ssl.trustStore={ts_path} -Djavax.net.ssl.trustStorePassword=pw123 -Djavax.net.ssl.trustStoreType=JKS",
+            )
+            f_idx = args.index("--files")
+            self.assertEqual(args[f_idx + 1], ts_path)
+            c_idx = args.index("--conf")
+            self.assertEqual(
+                args[c_idx + 1],
+                "spark.executor.extraJavaOptions=-Djavax.net.ssl.trustStore=./truststore.jks -Djavax.net.ssl.trustStorePassword=pw123 -Djavax.net.ssl.trustStoreType=JKS",
+            )
+
+        with self.subTest("cluster_mode_uses_relative_driver_path"):
+            runner = _make_runner(
+                {"master": "yarn", "deploy-mode": "cluster"},
+                truststore=(ts_path, "pw456", "JKS"),
+            )
+            args = lumigen_main._build_spark_submit_args(runner)
+            d_idx = args.index("--driver-java-options")
+            self.assertIn("-Djavax.net.ssl.trustStore=./truststore.jks", args[d_idx + 1])
+
+        with self.subTest("merges_existing_opts_and_files_without_duplicating"):
+            runner = _make_runner(
+                {
+                    "driver-java-options": "-Xmx2g",
+                    "files": "a.txt,b.txt",
+                    "conf": ["spark.executor.extraJavaOptions=-XX:+UseG1GC"],
+                },
+                truststore=(ts_path, "pw789", "JKS"),
+            )
+            args = lumigen_main._build_spark_submit_args(runner)
+            d_idx = args.index("--driver-java-options")
+            self.assertTrue(args[d_idx + 1].startswith("-Xmx2g -Djavax.net.ssl.trustStore="))
+            f_idx = args.index("--files")
+            self.assertEqual(args[f_idx + 1], f"a.txt,b.txt,{ts_path}")
+            c_idx = args.index("--conf")
+            self.assertTrue(
+                args[c_idx + 1].startswith(
+                    "spark.executor.extraJavaOptions=-XX:+UseG1GC -Djavax.net.ssl.trustStore=./truststore.jks"
+                )
+            )
+
+        with self.subTest("no_ca_cert_leaves_args_unchanged"):
+            runner = _make_runner({"master": "local[*]"})
+            args = lumigen_main._build_spark_submit_args(runner)
+            self.assertEqual(args, ["--master", "local[*]"])
 
 
 if __name__ == "__main__":

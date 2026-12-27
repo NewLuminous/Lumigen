@@ -43,6 +43,20 @@ class SeaTunnelJobRunner(JobRunner):
             logger.critical(f"Could not find valid SEATUNNEL_HOME={settings.SEATUNNEL_HOME}", exit_on_call=True)
             return 1
         
+    @staticmethod
+    def _normalize_seatunnel_transform(raw_transform: t.Any) -> t.Any:
+        if isinstance(raw_transform, list):
+            normalized = []
+            for item in raw_transform:
+                if isinstance(item, dict) and len(item) == 1 and "plugin_name" not in item:
+                    plugin_name, opts = next(iter(item.items()))
+                    if isinstance(opts, dict):
+                        normalized.append({"plugin_name": plugin_name, **opts})
+                        continue
+                normalized.append(item)
+            return normalized
+        return raw_transform
+
     def _generate_temp_config_file(self) -> t.ContextManager[str]:
         """
         Generates the HOCON .conf file for SeaTunnel as a managed temporary file.
@@ -57,7 +71,9 @@ class SeaTunnelJobRunner(JobRunner):
             "source": {
                 self.config.source.type_: self.config.source.options,
             },
-            "transform": self.config.job_properties.get("seatunnel_transform", {}),
+            "transform": self._normalize_seatunnel_transform(
+                self.config.job_properties.get("seatunnel_transform", {})
+            ),
             "sink": {
                 self.config.sink.type_: self.config.sink.options,
             },

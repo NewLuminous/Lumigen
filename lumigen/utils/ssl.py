@@ -17,7 +17,10 @@ import typing as t
 logger = logging.getLogger(__name__)
 
 _PEM_CERT_PATTERN = re.compile(
-    r"-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----"
+    r"^[ \t]*-----BEGIN CERTIFICATE-----[ \t]*\r?\n"
+    r"(?:(?!^[ \t]*-----BEGIN CERTIFICATE-----)[\s\S])+?"
+    r"^[ \t]*-----END CERTIFICATE-----[ \t]*$",
+    re.MULTILINE,
 )
 _JKS_MAGIC = 0xFEEDFEED
 _JKS_VERSION_2 = 2
@@ -35,7 +38,7 @@ def _write_utf(value: str) -> bytes:
 
 def extract_pem_certificates(pem_path: str) -> t.List[str]:
     """Reads a PEM file and extracts all X.509 certificate blocks."""
-    with open(pem_path, "r", encoding="utf-8") as f:
+    with open(pem_path, "r", encoding="utf-8-sig") as f:
         content = f.read()
 
     blocks = [m.group(0).strip() for m in _PEM_CERT_PATTERN.finditer(content)]
@@ -109,7 +112,7 @@ def _normalize_cert_paths(ca_certs: t.Sequence[str]) -> t.List[str]:
     seen: t.Set[str] = set()
     normalized: t.List[str] = []
     for raw in ca_certs:
-        if not raw:
+        if not raw or not raw.strip():
             continue
         expanded = os.path.abspath(os.path.expandvars(os.path.expanduser(raw.strip())))
         if not os.path.isfile(expanded):

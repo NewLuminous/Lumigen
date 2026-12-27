@@ -147,6 +147,24 @@ class TestJsonUtils(unittest.TestCase):
         val = decode_typed_value('"custom_data"', "CustomType")
         self.assertEqual(val, "custom_data")
 
+    def test_roundtrip_tuple_preserves_type(self):
+        val_str, type_str = encode_typed_value((1, 2))
+        decoded = decode_typed_value(val_str, type_str)
+        self.assertEqual(decoded, (1, 2))
+
+    def test_decode_typed_value_non_string_bool(self):
+        self.assertIs(decode_typed_value(True, "bool"), True)
+
+    def test_decode_typed_value_none_value_returns_none(self):
+        for type_str in ("int", "str", "datetime", "bytes", "Decimal"):
+            with self.subTest(type_str=type_str):
+                self.assertIsNone(decode_typed_value(None, type_str))
+
+    def test_decode_typed_value_json_null_for_typed_values_returns_none(self):
+        for type_str in ("datetime", "date", "time", "bytes", "Decimal", "tuple"):
+            with self.subTest(type_str=type_str):
+                self.assertIsNone(decode_typed_value("null", type_str))
+
 
 if __name__ == "__main__":
     unittest.main()
