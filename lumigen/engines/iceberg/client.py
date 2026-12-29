@@ -492,14 +492,20 @@ class IcebergConnection:
             except Exception:
                 pass
         if warehouse:
-            io_props = self.catalog.properties.copy()
+            ping_props: t.Dict[str, str] = {}
             if self.connect_timeout > 0:
                 timeout_sec = str(self.connect_timeout)
-                io_props.setdefault("s3.connect-timeout", timeout_sec)
-                io_props.setdefault("s3.request-timeout", timeout_sec)
+                if "s3.connect-timeout" not in self.catalog.properties:
+                    ping_props["s3.connect-timeout"] = timeout_sec
+                if "s3.request-timeout" not in self.catalog.properties:
+                    ping_props["s3.request-timeout"] = timeout_sec
 
             try:
-                io = load_file_io(io_props, location=warehouse)
+                catalog_load_io = getattr(self.catalog, "_load_file_io", None)
+                if callable(catalog_load_io):
+                    io = catalog_load_io(ping_props, location=warehouse)
+                else:
+                    io = load_file_io({**self.catalog.properties, **ping_props}, location=warehouse)
                 # Calling exists() forces a HEAD request to the storage API.
                 io.new_input(warehouse).exists()
             except Exception as e:

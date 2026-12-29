@@ -36,6 +36,7 @@ _CONNECTION_RETRY_STATUS_FORCELIST = (429, 500, 502, 503, 504)
 # Only retry idempotent read methods so transient 5xx/drops never replay mutations (POST/DELETE).
 _CONNECTION_RETRY_ALLOWED_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _TRUE_STRINGS = frozenset({"true", "1", "yes", "y", "t", "on"})
+_FALSE_STRINGS = frozenset({"false", "0", "no", "n", "f", "off"})
 
 
 def _setdefault_nonempty(props: dict[str, t.Any], key: str, default: str) -> None:
@@ -66,7 +67,9 @@ def _parse_bool(value: t.Any, default: bool = False) -> bool:
         return default
     if raw in _TRUE_STRINGS:
         return True
-    return False
+    if raw in _FALSE_STRINGS:
+        return False
+    return default
 
 
 def _extract_delegation_header(props: t.Mapping[str, t.Any]) -> t.Optional[t.Any]:
@@ -98,6 +101,20 @@ class RestCatalog(BaseRestCatalog):
             prefixes.add(oauth_uri.strip())
         return prefixes
 
+    def _matches_catalog_mutation_prefix(self, prefix: str) -> bool:
+        uri_base_lower = self.uri.rstrip("/").lower() if isinstance(getattr(self, "uri", None), str) else ""
+        if not uri_base_lower:
+            return False
+        p_lower = prefix.lower()
+        if f"{uri_base_lower}/v1/".startswith(p_lower):
+            return True
+        catalog_prefix = self.properties.get("prefix")
+        if isinstance(catalog_prefix, str) and catalog_prefix.strip():
+            norm_prefix = catalog_prefix.strip().strip("/").lower()
+            if norm_prefix and f"{uri_base_lower}/v1/{norm_prefix}/".startswith(p_lower):
+                return True
+        return False
+
     def _build_retry_strategy(
         self, allow_post: bool = False, retries_override: t.Optional[int] = None
     ) -> Retry:
@@ -128,11 +145,11 @@ class RestCatalog(BaseRestCatalog):
     def _config_headers(self, session: Session) -> None:
         super()._config_headers(session)
 
-        # Opt-in X-Iceberg-Access-Delegation: disable PyIceberg's default vended-credentials
-        # header unless a truthy header.X-Iceberg-Access-Delegation property is configured.
+        # Opt-in X-Iceberg-Access-Delegation: disable PyIceberg's default vended-credentials header
+        # unless a truthy header.X-Iceberg-Access-Delegation property is configured.
         explicit_delegation = _extract_delegation_header(self.properties)
         delegation_val = str(explicit_delegation).strip() if explicit_delegation is not None else ""
-        if not delegation_val or delegation_val.lower() == "false":
+        if not delegation_val or delegation_val.lower() in _FALSE_STRINGS:
             session.headers.pop("X-Iceberg-Access-Delegation", None)
         else:
             session.headers["X-Iceberg-Access-Delegation"] = delegation_val
@@ -151,10 +168,17 @@ class RestCatalog(BaseRestCatalog):
         uri_base = self.uri.rstrip("/") if isinstance(getattr(self, "uri", None), str) else ""
         uri_base_lower = uri_base.lower()
         for token_prefix in self._oauth_token_prefixes():
-            # Do not shadow SigV4Adapter mounted at self.uri with a plain HTTPAdapter.
-            tp_lower = token_prefix.rstrip("/").lower()
-            if sigv4_enabled and uri_base_lower and (
-                tp_lower == uri_base_lower or tp_lower.startswith(f"{uri_base_lower}/")
+            # Never mount allow_post=True on any prefix that requests.Session.get_adapter()
+            # would match for catalog URLs under self.uri (e.g. same host on default port,
+            # /v1, or non-slash path prefix), and never shadow SigV4Adapter.
+            tp_lower = token_prefix.lower()
+            tp_base_lower = tp_lower.rstrip("/")
+            if uri_base_lower and (
+                self._matches_catalog_mutation_prefix(token_prefix)
+                or (
+                    sigv4_enabled
+                    and (tp_base_lower == uri_base_lower or tp_base_lower.startswith(f"{uri_base_lower}/"))
+                )
             ):
                 continue
             oauth_adapter = HTTPAdapter(
@@ -172,15 +196,22 @@ class RestCatalog(BaseRestCatalog):
         oauth_prefixes_lower = {p.lower() for p in self._oauth_token_prefixes()}
         sigv4_enabled = _parse_bool(self.properties.get(SIGV4), False)
         sigv4_retries = _parse_int(self.properties.get(SIGV4_MAX_RETRIES), None)
-        uri_lower = self.uri.lower() if isinstance(getattr(self, "uri", None), str) else ""
+        uri_base_lower = self.uri.rstrip("/").lower() if isinstance(getattr(self, "uri", None), str) else ""
         for prefix, adapter in session.adapters.items():
             if hasattr(adapter, "max_retries"):
+                p_lower = prefix.lower()
+                p_base_lower = p_lower.rstrip("/")
                 is_sigv4 = type(adapter).__name__ == "SigV4Adapter" or (
-                    sigv4_enabled and uri_lower and prefix.lower() == uri_lower
+                    sigv4_enabled and uri_base_lower and p_base_lower == uri_base_lower
                 )
+                matches_catalog_mutations = self._matches_catalog_mutation_prefix(prefix)
                 retries_override = sigv4_retries if (is_sigv4 and sigv4_retries is not None) else None
                 adapter.max_retries = self._build_retry_strategy(
-                    allow_post=(prefix.lower() in oauth_prefixes_lower),
+                    allow_post=(
+                        not is_sigv4
+                        and not matches_catalog_mutations
+                        and p_lower in oauth_prefixes_lower
+                    ),
                     retries_override=retries_override,
                 )
 
@@ -207,8 +238,8 @@ class RestCatalog(BaseRestCatalog):
         except NoSuchTableError as e:
             # Older REST catalogs (e.g. older SeaweedFS versions) may return a raw/unrouted 404
             # for the /tables/rename endpoint itself, which PyIceberg wraps as NoSuchTableError.
-            # Avoid matching requests' generic "Not Found for url" on e.__cause__, which appears
-            # on every HTTP 404 including real missing-table errors.
+            # Avoid matching requests' generic "Not Found for url" on e.__cause__,
+            # which appears on every HTTP 404 including real missing-table errors.
             err_msg = str(e)
             if "NoSuchTableException" not in err_msg and (
                 "Path not found" in err_msg
