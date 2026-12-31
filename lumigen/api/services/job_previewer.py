@@ -4,6 +4,7 @@ import logging
 import json
 import uuid
 import threading
+import contextlib
 import asyncio
 import traceback
 from abc import ABC, abstractmethod
@@ -22,6 +23,43 @@ from api.tools.preview_worker import PreviewRunner
 
 
 logger = logging.getLogger(__name__)
+
+_preview_log_state = threading.local()
+_preview_log_filter_lock = threading.Lock()
+
+
+class _PreviewNoiseFilter(logging.Filter):
+    SUPPRESSED_PREFIXES = ("engines.kafka.kafka_client",)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if getattr(_preview_log_state, "suppress", False):
+            if record.levelno < logging.WARNING and record.name.startswith(self.SUPPRESSED_PREFIXES):
+                return False
+        return True
+
+
+_preview_noise_filter = _PreviewNoiseFilter()
+
+
+def _ensure_preview_log_filter() -> None:
+    """Idempotently attaches the preview noise filter to all root logger handlers."""
+    root_logger = logging.getLogger()
+    with _preview_log_filter_lock:
+        for handler in root_logger.handlers:
+            if _preview_noise_filter not in handler.filters:
+                handler.addFilter(_preview_noise_filter)
+
+
+@contextlib.contextmanager
+def suppress_preview_logs():
+    """Suppresses noisy INFO/DEBUG preview logs on the current thread only."""
+    _ensure_preview_log_filter()
+    prev = getattr(_preview_log_state, "suppress", False)
+    _preview_log_state.suppress = True
+    try:
+        yield
+    finally:
+        _preview_log_state.suppress = prev
 
 # Dedicated thread pool quarantined strictly for in-process preview execution.
 _preview_executor: t.Optional[ThreadPoolExecutor] = None
@@ -173,7 +211,8 @@ class JobPreviewerBase(ABC):
             def _worker_spark():
                 spark.sparkContext.setJobGroup(job_group_id, description, interruptOnCancel=True)
                 try:
-                    runner.run(callback=callback, do_validate_connections=False)
+                    with suppress_preview_logs():
+                        runner.run(callback=callback, do_validate_connections=False)
                 finally:
                     try:
                         spark.sparkContext.setJobGroup("", "", interruptOnCancel=False)
@@ -197,7 +236,8 @@ class JobPreviewerBase(ABC):
             duckdb_conn = context_manager.get_duckdb_conn()
 
             def _worker_duckdb():
-                runner.run(callback=callback, do_validate_connections=False)
+                with suppress_preview_logs():
+                    runner.run(callback=callback, do_validate_connections=False)
 
             try:
                 await asyncio.wait_for(

@@ -42,34 +42,37 @@ async def list_data_objects(conn_config: t.Dict[str, t.Any],
     conn = await loop.run_in_executor(executor, parse_connection, conn_config)
     engine_adapter = t.cast("EngineAdapterMixin", conn.create_engine_adapter())
     try:
-        if type == DataObjectType.TABLE:
-            data_objects = await loop.run_in_executor(executor, engine_adapter.get_all_data_objects, keyword, limit, {"table", "managed_table"})
-        elif type == DataObjectType.VIEW:
-            data_objects = await loop.run_in_executor(executor, engine_adapter.get_all_data_objects, keyword, limit, {"view", "materialized_view"})
-        else:
-            data_objects = await loop.run_in_executor(executor, engine_adapter.get_all_data_objects, keyword, limit, {"table", "managed_table", "view", "materialized_view"})
-    except Exception as e:
-        logger.error(f"Error fetching data objects: {e}")
-        return []
+        try:
+            if type == DataObjectType.TABLE:
+                data_objects = await loop.run_in_executor(executor, engine_adapter.get_all_data_objects, keyword, limit, {"table", "managed_table"})
+            elif type == DataObjectType.VIEW:
+                data_objects = await loop.run_in_executor(executor, engine_adapter.get_all_data_objects, keyword, limit, {"view", "materialized_view"})
+            else:
+                data_objects = await loop.run_in_executor(executor, engine_adapter.get_all_data_objects, keyword, limit, {"table", "managed_table", "view", "materialized_view"})
+        except Exception as e:
+            logger.error(f"Error fetching data objects: {e}")
+            return []
 
-    tbl_or_views = []
-    for obj in data_objects:
-        if obj.type == "unknown":
-            continue
-        if type == DataObjectType.TABLE and obj.type not in {"table", "managed_table"}:
-            continue
-        if type == DataObjectType.VIEW and obj.type not in {"view", "materialized_view"}:
-            continue
-        tbl_or_views.append({
-            "catalog": obj.catalog,
-            "schema": obj.schema_name,
-            "name": obj.name,
-            "qualified_name": engine_adapter.get_qualified_table_name(obj.name, obj.schema_name, obj.catalog),
-            "type": obj.type,
-        })
-    tbl_or_views.sort(key=lambda item: (item["schema"], item["name"]))
+        tbl_or_views = []
+        for obj in data_objects:
+            if obj.type == "unknown":
+                continue
+            if type == DataObjectType.TABLE and obj.type not in {"table", "managed_table"}:
+                continue
+            if type == DataObjectType.VIEW and obj.type not in {"view", "materialized_view"}:
+                continue
+            tbl_or_views.append({
+                "catalog": obj.catalog,
+                "schema": obj.schema_name,
+                "name": obj.name,
+                "qualified_name": engine_adapter.get_qualified_table_name(obj.name, obj.schema_name, obj.catalog),
+                "type": obj.type,
+            })
+        tbl_or_views.sort(key=lambda item: (item["schema"], item["name"]))
 
-    return tbl_or_views
+        return tbl_or_views
+    finally:
+        await loop.run_in_executor(executor, engine_adapter.close)
 
 @router.post("/exists", response_model=t.Dict[str, t.Any])
 async def table_exists(conn_config: t.Dict[str, t.Any], table: str,

@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from api.config import settings
 from config.logging_config import setup_logger
 setup_logger(level=settings.LOG_LEVEL.upper())
+logging.getLogger("core.config.root").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 middleware_logger = logging.getLogger("api.middleware")
 
