@@ -58,6 +58,9 @@ class AbstractTransformer(object):
         Returns:
             The `other` instance, which becomes the new end of the chain.
         """
+        if other is self:
+            raise TransformerError(f"{self.__class__.__name__}: Cannot chain a transformer to itself.")
+
         def transform_wrapper(df):
             return other.transform_and_callback(df, *transform_args, **transform_kwargs)
         

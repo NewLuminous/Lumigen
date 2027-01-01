@@ -1,12 +1,13 @@
 import typing as t
+from pathlib import Path
 import tempfile
 import shutil
 import pyspark.sql
 import pandas as pd
 import logging
 
-from transformers.base import AbstractTransformer, AbstractTransformerDecorator
-from utils.errors import UnsupportedDataFrameError, TransformerError
+from transformers.base import AbstractTransformerDecorator
+from utils.errors import InvalidParameterError, TransformerError, UnsupportedDataFrameError
 
 logger = logging.getLogger(__name__)
 
@@ -42,33 +43,39 @@ class ForeachBatch(AbstractTransformerDecorator):
         df = super().transform(df, *args, **kwargs)
 
         self.kwargs = kwargs
-        if not isinstance(df, pyspark.sql.DataFrame):
+        if isinstance(df, pd.DataFrame):
             # For non-Spark DataFrames, just run the function once as a batch.
-            return foreach_batch_func(df, batch_id=-1)
-        
+            return foreach_batch_func(df, -1)
+
+        if not isinstance(df, pyspark.sql.DataFrame):
+            raise UnsupportedDataFrameError(f"DataFrame type `{type(df).__name__}` not supported.")
+
         if not df.isStreaming:
             # For non-streaming Spark DataFrames, run once as a batch.
-            return foreach_batch_func(df, batch_id=0)
+            return foreach_batch_func(df, 0)
+
+        if trigger_interval is not None and (isinstance(trigger_interval, bool) or trigger_interval <= 0):
+            raise InvalidParameterError(f"`trigger_interval` must be positive, got {trigger_interval}.")
 
         temp_dir_to_clean = None
-        if not checkpoint_location:
+        if not checkpoint_location or (isinstance(checkpoint_location, str) and not checkpoint_location.strip()):
             try:
                 temp_dir_to_clean = tempfile.mkdtemp(prefix="spark-tmp-ckpt_")
-                checkpoint_location = f"file://{temp_dir_to_clean}"
+                checkpoint_location = Path(temp_dir_to_clean).as_uri()
                 logger.info(f"No checkpointLocation provided. Created temporary checkpoint directory: {checkpoint_location}")
             except Exception as e:
                 logger.error("Failed to create temporary checkpoint directory.", exc_info=True)
                 raise TransformerError("Could not create a temporary directory for Spark checkpointing.") from e
             
         try:
-            writer = df.writeStream
-            writer = writer.option("checkpointLocation", checkpoint_location)
-            query = (
-                writer.outputMode("append")
-                    .trigger(processingTime=f"{trigger_interval} seconds")
-                    .foreachBatch(foreach_batch_func)
-                    .start()
+            writer = (
+                df.writeStream
+                .option("checkpointLocation", checkpoint_location)
+                .outputMode("append")
             )
+            if trigger_interval is not None:
+                writer = writer.trigger(processingTime=f"{trigger_interval} seconds")
+            query = writer.foreachBatch(foreach_batch_func).start()
             logger.info(f"Spark streaming query '{query.name}' started. Awaiting termination...")
             query.awaitTermination()
             logger.info(f"Spark streaming query '{query.name}' terminated normally.")
@@ -93,9 +100,27 @@ class ForeachBatch(AbstractTransformerDecorator):
         
         return self._apply_callbacks(df)
 
-    def transform_and_callback(self, df, *args, **kwargs):
-        return self.transform(df, foreach_batch_func = self.foreach_batch_func_and_callback, *args, **kwargs)
+    def transform_and_callback(
+        self,
+        df,
+        foreach_batch_func: t.Optional[t.Callable[[t.Any, int], t.Any]] = None,
+        checkpoint_location: t.Optional[str] = None,
+        trigger_interval: t.Optional[int] = 5,
+        *args,
+        **kwargs,
+    ):
+        if foreach_batch_func is None:
+            callback_func = self.foreach_batch_func_and_callback
+        else:
+            def callback_func(batch_df, batch_id: int):
+                batch_df = foreach_batch_func(batch_df, batch_id)
+                return self._apply_callbacks(batch_df)
 
-    def chain(self, other: AbstractTransformer, *transform_args, **transform_kwargs) -> AbstractTransformer:
-        super().chain(other, *transform_args, **transform_kwargs)
-        return self
+        return self.transform(
+            df,
+            callback_func,
+            checkpoint_location,
+            trigger_interval,
+            *args,
+            **kwargs,
+        )

@@ -53,14 +53,27 @@ class WatermarkTracker(ForeachBatch):
         self.watermark_exists = self.audit_manager.get_high_watermark_by_id(context.job_props_model.job_id) is not None
         self.high_watermark_max = self.audit_manager.get_validated_high_watermark(context, silent=False)
         
-    def transform(self, df,
-                  foreach_batch_func: t.Optional[t.Callable[[t.Any, int], None]] = None, 
-                  *args, **kwargs):
+    def transform(
+        self,
+        df,
+        foreach_batch_func: t.Optional[t.Callable[[t.Any, int], None]] = None,
+        checkpoint_location: t.Optional[str] = None,
+        trigger_interval: t.Optional[int] = 5,
+        *args,
+        **kwargs,
+    ):
         """
         Overrides the parent transform to ensure our custom, transaction-aware
         `foreach_batch_func_and_callback` is used by the execution engine.
         """
-        return super().transform(df, foreach_batch_func=self.foreach_batch_func_and_callback, *args, **kwargs)
+        return super().transform(
+            df,
+            self.foreach_batch_func_and_callback,
+            checkpoint_location,
+            trigger_interval,
+            *args,
+            **kwargs,
+        )
     
     def foreach_batch_func_and_callback(self, df: pyspark.sql.DataFrame, batch_id: int) -> None:
         """
@@ -69,6 +82,9 @@ class WatermarkTracker(ForeachBatch):
         """
         t0 = time.perf_counter()
         is_spark = isinstance(df, pyspark.sql.DataFrame)
+        audit_adapter = self.audit_manager.adapter if self.audit_manager else None
+        conn_pool = getattr(audit_adapter, "_connection_pool", None)
+        in_outer_transaction = getattr(conn_pool, "is_transaction_active", False) is True
         if is_spark:
             if self.job_props.job_mode == JobMode.STREAMING:
                 df.persist(StorageLevel.MEMORY_ONLY)
@@ -80,9 +96,17 @@ class WatermarkTracker(ForeachBatch):
             if isinstance(self.reader, WatermarkStrategyMixin):
                 row_count = _get_row_count(df)
                 batch_min_watermark, batch_max_watermark = None, None
-                high_watermark_max_in_batch = self.reader.determine_high_watermark(
+                candidate_watermark = self.reader.determine_high_watermark(
                     df, self.job_props.source_watermark, self.high_watermark_max
                 )
+                if (
+                    candidate_watermark is None
+                    or candidate_watermark == self.high_watermark_max
+                    or (isinstance(candidate_watermark, dict) and not candidate_watermark)
+                ):
+                    high_watermark_max_in_batch = None
+                else:
+                    high_watermark_max_in_batch = candidate_watermark
             else:
                 batch_metrics = _compute_batch_metrics(df, self.job_props.source_watermark)
                 row_count = batch_metrics["count"]
@@ -101,14 +125,13 @@ class WatermarkTracker(ForeachBatch):
             # We guarantee atomicity (using a transaction) for APPEND mode to ensure the watermark is not advanced if the downstream pipeline fails.
             # For other modes (like MERGE), we avoid a long-running transaction to prevent holding too many connection locks during expensive operations.
             if self.job_props.data_save_mode == DataSaveMode.APPEND:
-                with self.audit_manager.adapter.transaction():
-                    if high_watermark_max_in_batch is not None:
+                if high_watermark_max_in_batch is not None:
+                    with self.audit_manager.adapter.transaction():
                         self.audit_manager.update_high_watermark(self.context, high_watermark_max_in_batch, self.watermark_exists)
-                        # Update in-memory state for the next batch in this run.
-                        self.watermark_exists = True
-                        self.high_watermark_max = high_watermark_max_in_batch
 
-                    # Apply all downstream transformations (including the sink write).
+                        # Apply all downstream transformations (including the sink write).
+                        ret = self._apply_callbacks(df)
+                else:
                     ret = self._apply_callbacks(df)
             else:
                 # Apply transformations first
@@ -117,8 +140,11 @@ class WatermarkTracker(ForeachBatch):
                 # Then update the watermark without a transaction block
                 if high_watermark_max_in_batch is not None:
                     self.audit_manager.update_high_watermark(self.context, high_watermark_max_in_batch, self.watermark_exists)
-                    self.watermark_exists = True
-                    self.high_watermark_max = high_watermark_max_in_batch
+
+            # Update in-memory state only after both processing and state persistence succeed.
+            if high_watermark_max_in_batch is not None:
+                self.watermark_exists = True
+                self.high_watermark_max = high_watermark_max_in_batch
 
             t2 = time.perf_counter()
             total_duration_sec = t2 - t0
@@ -151,11 +177,17 @@ class WatermarkTracker(ForeachBatch):
             return ret
         finally:
             if is_spark:
-                df.unpersist()
+                try:
+                    df.unpersist()
+                except Exception as e:
+                    logger.warning(f"Failed to unpersist Spark DataFrame: {e}")
 
-            # Release the audit connection so that no connections are held between batches.
-            if self.audit_manager and self.audit_manager.adapter:
-                self.audit_manager.adapter.close()
+            # Release the audit connection between batches unless participating in an outer transaction.
+            if audit_adapter is not None and not in_outer_transaction:
+                try:
+                    audit_adapter.close()
+                except Exception as e:
+                    logger.warning(f"Failed to close audit adapter connection: {e}")
 
 def _get_row_count(df: t.Any) -> int:
     """Helper to safely get count for DataFrames without computing column stats."""
@@ -167,16 +199,20 @@ def _get_row_count(df: t.Any) -> int:
         raise UnsupportedDataFrameError(f"Unsupported DataFrame type: {type(df).__name__}")
 
 def _compute_batch_metrics(df: t.Any, watermark_field: str) -> t.Dict[str, t.Any]:
+    if not isinstance(df, (pyspark.sql.DataFrame, pd.DataFrame)):
+        raise UnsupportedDataFrameError(f"Unsupported DataFrame type for watermark calculation: {type(df).__name__}")
+
     df_case_insens_cols = SQLIdentifierSet(get_columns_name(df))
     if watermark_field not in df_case_insens_cols:
         raise ValueError(f"Watermark field '{watermark_field}' not found in DataFrame.")
     canonical_watermark = df_case_insens_cols.get(watermark_field, watermark_field)
 
     if isinstance(df, pyspark.sql.DataFrame):
+        quoted_watermark = f"`{canonical_watermark.replace('`', '``')}`"
         stats = df.agg(
             F.count("*").alias("count"),
-            F.min(F.col(canonical_watermark)).alias("min"),
-            F.max(F.col(canonical_watermark)).alias("max"),
+            F.min(F.col(quoted_watermark)).alias("min"),
+            F.max(F.col(quoted_watermark)).alias("max"),
         ).collect()[0]
         return {
             "count": stats["count"],
@@ -188,8 +224,12 @@ def _compute_batch_metrics(df: t.Any, watermark_field: str) -> t.Dict[str, t.Any
         if count == 0:
             return {"count": 0, "min": None, "max": None}
 
-        min_val = df[canonical_watermark].min()
-        max_val = df[canonical_watermark].max()
+        non_null = df[canonical_watermark].dropna()
+        if non_null.empty:
+            return {"count": count, "min": None, "max": None}
+
+        min_val = non_null.min()
+        max_val = non_null.max()
         # Convert to a standard Python type to ensure JSON serializability and consistency
         records = DataFrameConverter.to_records(
             pd.DataFrame({canonical_watermark: [min_val, max_val]})
@@ -199,5 +239,3 @@ def _compute_batch_metrics(df: t.Any, watermark_field: str) -> t.Dict[str, t.Any
             "min": records[0][canonical_watermark],
             "max": records[1][canonical_watermark],
         }
-    else:
-        raise UnsupportedDataFrameError(f"Unsupported DataFrame type for watermark calculation: {type(df).__name__}")
