@@ -15,7 +15,9 @@ from core.config.connection import (
     SUPPORTED_AUDIT_ENGINES,
 )
 from core.config.job import (
+    coerce_env_dict,
     job_properties_validator,
+    JobSourceRelatedFields,
     TransformationConfig,
     transformation_pipeline_validator,
     DataLoadMode,
@@ -72,7 +74,7 @@ class Config(BaseConfig):
     sink: t.Optional[t.Union[SerializableConnectionConfig, SeaTunnelConnectorConfig]] = None # type: ignore
     executor: t.Optional[SerializableConnectionConfig] = None # type: ignore
     audit_store: t.Optional[SerializableConnectionConfig] = None # type: ignore
-    transformation_pipeline: t.Optional[t.List[TransformationConfig]] = []
+    transformation_pipeline: t.List[TransformationConfig] = []
     job_properties: t.Dict[str, t.Any] = {}
     env: t.Dict[str, str] = {}
 
@@ -85,6 +87,11 @@ class Config(BaseConfig):
     _connection_config_validator = _connection_config_field_validator
     _transformation_pipeline_validator = _transformation_pipeline_field_validator
     _job_properties_validator = _job_properties_field_validator
+
+    @field_validator("env", mode="before")
+    @classmethod
+    def _coerce_env(cls, v: t.Any) -> t.Any:
+        return coerce_env_dict(v)
 
     @field_validator("audit_store", mode="after")
     @classmethod
@@ -125,9 +132,27 @@ class Config(BaseConfig):
         return self
     
     @model_validator(mode='after')
+    def _validate_source_job_properties(self) -> "Config":
+        if (
+            self.source is not None
+            and not isinstance(self.source, SeaTunnelConnectorConfig)
+            and not isinstance(self.sink, SeaTunnelConnectorConfig)
+            and not self.job_properties.get("seatunnel_env")
+            and not self.job_properties.get("seatunnel_transform")
+        ):
+            source_path = self.job_properties.get("source_path")
+            source_query = self.job_properties.get("source_query")
+            if (not isinstance(source_path, str) or not source_path.strip()) and (
+                not isinstance(source_query, str) or not source_query.strip()
+            ):
+                source_fields = ", ".join(sorted(JobSourceRelatedFields.SOURCE_ALIASES | {"source_query"}))
+                raise ValueError(f"One of '{source_fields}' must be provided as a data source.")
+        return self
+
+    @model_validator(mode='after')
     def _validate_incremental_requirements(self) -> "Config":
-        load_mode_str = self.job_properties.get("data_load_mode", "FULL")
-        if DataLoadMode(load_mode_str) != DataLoadMode.INCREMENTAL:
+        load_mode_val = self.job_properties.get("data_load_mode") or DataLoadMode.FULL
+        if DataLoadMode(load_mode_val) != DataLoadMode.INCREMENTAL:
             return self
 
         if self.audit_store is None:
@@ -135,17 +160,18 @@ class Config(BaseConfig):
                 f"An 'audit_store' connection must be configured when `data_load_mode` is '{DataLoadMode.INCREMENTAL}'."
             )
         
-        if not self.job_properties.get("source_watermark"):
+        source_watermark = self.job_properties.get("source_watermark")
+        if not isinstance(source_watermark, str) or not source_watermark.strip():
             raise ValueError(
                 f"'source_watermark' must be configured when `data_load_mode` is '{DataLoadMode.INCREMENTAL}'."
             )
 
         return self
     
-    def get_source(self) -> t.Optional[ConnectionConfig]:
+    def get_source(self) -> t.Optional[t.Union[ConnectionConfig, SeaTunnelConnectorConfig]]:
         return self.source
     
-    def get_sink(self) -> t.Optional[ConnectionConfig]:
+    def get_sink(self) -> t.Optional[t.Union[ConnectionConfig, SeaTunnelConnectorConfig]]:
         return self.sink
     
     def get_executor(self) -> t.Optional[ConnectionConfig]:

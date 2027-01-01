@@ -1255,7 +1255,12 @@ def parse_connection_config(v: t.Dict[str, t.Any]) -> ConnectionConfig | SeaTunn
     if connection_type not in CONNECTION_CONFIG_TO_TYPE:
         if connection_type[:1].isupper():
             try:
-                return SeaTunnelConnectorConfig.parse_obj({"type":connection_type, "options":{k:v[k] for k in v if k!="type"}})
+                remaining = {k: val for k, val in v.items() if k != "type"}
+                if set(remaining.keys()) == {"options"} and isinstance(remaining["options"], dict):
+                    opts = remaining["options"]
+                else:
+                    opts = remaining
+                return SeaTunnelConnectorConfig.model_validate({"type": connection_type, "options": opts})
             except ConfigError:
                 pass
         raise ConfigError(f"Unknown connection type '{connection_type}'.") from None
@@ -1266,7 +1271,7 @@ def parse_connection_config(v: t.Dict[str, t.Any]) -> ConnectionConfig | SeaTunn
 def connection_config_validator(
     cls: t.Type, v: ConnectionConfig | t.Dict[str, t.Any] | None
 ) -> ConnectionConfig | None | SeaTunnelConnectorConfig:
-    if v is None or isinstance(v, ConnectionConfig):
+    if v is None or isinstance(v, (ConnectionConfig, SeaTunnelConnectorConfig)):
         return v
     return parse_connection_config(v)
 

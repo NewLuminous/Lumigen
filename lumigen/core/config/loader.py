@@ -3,8 +3,6 @@ from __future__ import annotations
 import typing as t
 from pathlib import Path
 
-from sqlglot.helper import ensure_list
-
 from core.config.root import Config
 from utils import merge_dicts
 from utils.errors import ConfigError
@@ -13,14 +11,45 @@ from utils.yaml import load as yaml_load
 C = t.TypeVar("C", bound=Config)
 
 
+def resolve_config_file(path: str | Path = "") -> Path:
+    """Resolves a config file path (or project directory) to a single existing config file."""
+    absolute_path = Path(t.cast(t.Union[str, Path], path)).absolute()
+
+    if not path or str(path) == "" or absolute_path.is_dir():
+        candidates = [absolute_path / "config.yml", absolute_path / "config.yaml"]
+        existing: t.List[Path] = []
+        seen_resolved: t.Set[Path] = set()
+        for p in candidates:
+            if not p.exists():
+                continue
+            resolved = p.resolve()
+            if resolved in seen_resolved:
+                continue
+            seen_resolved.add(resolved)
+            existing.append(p)
+        if not existing:
+            raise ConfigError("Project config could not be found.")
+        if len(existing) > 1:
+            raise ConfigError(f"Multiple configuration files found in folder '{absolute_path.resolve()}'.")
+        if not existing[0].is_file():
+            raise ConfigError(f"Path '{existing[0]}' must be a file.")
+        return existing[0]
+
+    if not absolute_path.exists():
+        raise ConfigError("Project config could not be found.")
+    if not absolute_path.is_file():
+        raise ConfigError(f"Path '{absolute_path}' must be a file.")
+    return absolute_path
+
+
 def load_config(
     path: str | Path = "",
     config_name: str = "config",
     config_type: t.Type[C] = Config,
 ) -> C:
     absolute_path = Path(t.cast(t.Union[str, Path], path)).absolute()
-    
-    if not path:
+
+    if not path or str(path) == "" or absolute_path.is_dir():
         config = load_config_from_paths(
             config_type,
             project_paths=[absolute_path / "config.yml", absolute_path / "config.yaml"],
@@ -45,9 +74,8 @@ def load_configs(
     root_path = root_path or Path.home()
     config = config or "config"
 
-    absolute_paths = [
-        Path(t.cast(t.Union[str, Path], path)).absolute() for path in ensure_list(paths)
-    ]
+    path_list = [paths] if isinstance(paths, (str, Path)) else list(paths)
+    absolute_paths = [Path(path).absolute() for path in path_list]
 
     if not isinstance(config, str):
         if type(config) != config_type:
@@ -78,6 +106,7 @@ def load_config_from_paths(
 ) -> C:
     project_paths = project_paths or []
     personal_paths = personal_paths or []
+    seen_files: t.Set[Path] = set()
     visited_folders: t.Set[Path] = set()
     non_python_configs = []
 
@@ -93,18 +122,28 @@ def load_config_from_paths(
         if not path.is_file():
             raise ConfigError(f"Path '{path}' must be a file.")
 
-        parent_path = path.parent
+        resolved_path = path.resolve()
+        if resolved_path in seen_files:
+            continue
+        seen_files.add(resolved_path)
+
+        parent_path = path.parent.resolve()
         if parent_path in visited_folders:
             raise ConfigError(f"Multiple configuration files found in folder '{parent_path}'.")
         visited_folders.add(parent_path)
 
-        extension = path.name.split(".")[-1].lower()
+        extension = path.suffix.lstrip(".").lower()
         if extension in ("yml", "yaml"):
             if config_name != "config":
                 raise ConfigError(
                     "YAML configs do not support multiple configs."
                 )
-            non_python_configs.append(load_config_from_yaml(path))
+            loaded = load_config_from_yaml(path)
+            if not isinstance(loaded, dict):
+                raise ConfigError(
+                    f"Config file '{path}' must contain a YAML mapping, got {type(loaded).__name__}."
+                )
+            non_python_configs.append(loaded)
         else:
             raise ConfigError(
                 f"Unsupported config file extension '{extension}' in config file '{path}'."
@@ -117,7 +156,7 @@ def load_config_from_paths(
 
     non_python_config_dict = merge_dicts(*non_python_configs)
 
-    non_python_config = config_type.parse_obj(non_python_config_dict)
+    non_python_config = config_type.model_validate(non_python_config_dict)
 
     return non_python_config
 
@@ -130,4 +169,4 @@ def convert_config_type(
     config_obj: Config,
     config_type: t.Type[C],
 ) -> C:
-    return config_type.parse_obj(config_obj.dict())
+    return config_type.model_validate(config_obj.model_dump(exclude_none=True, by_alias=True))

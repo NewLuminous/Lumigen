@@ -230,7 +230,7 @@ class TestSSLUtils(unittest.TestCase):
 
     def test_build_spark_submit_args_injects_truststore(self):
         from types import SimpleNamespace
-        import main as lumigen_main
+        from runners import spark_runner
 
         ts_path = os.path.join(self.temp_dir, "truststore.jks")
 
@@ -253,11 +253,11 @@ class TestSSLUtils(unittest.TestCase):
             pem_path = self._write_pem("ca.pem", _make_pem(b"\x30\x05certA"))
             runner = _make_runner({"master": "local[*]"}, sink_ca=pem_path)
             with patch.object(
-                lumigen_main.TrustStoreManager,
+                spark_runner.TrustStoreManager,
                 "get_or_create_jks",
                 return_value=(ts_path, "pw123", "JKS"),
             ) as mock_jks:
-                args = lumigen_main._build_spark_submit_args(runner)
+                args = spark_runner._build_spark_submit_args(runner)
             mock_jks.assert_called_once_with([pem_path])
             self.assertIn("--driver-java-options", args)
             d_idx = args.index("--driver-java-options")
@@ -278,7 +278,7 @@ class TestSSLUtils(unittest.TestCase):
                 {"master": "yarn", "deploy-mode": "cluster"},
                 truststore=(ts_path, "pw456", "JKS"),
             )
-            args = lumigen_main._build_spark_submit_args(runner)
+            args = spark_runner._build_spark_submit_args(runner)
             d_idx = args.index("--driver-java-options")
             self.assertIn("-Djavax.net.ssl.trustStore=./truststore.jks", args[d_idx + 1])
 
@@ -291,7 +291,7 @@ class TestSSLUtils(unittest.TestCase):
                 },
                 truststore=(ts_path, "pw789", "JKS"),
             )
-            args = lumigen_main._build_spark_submit_args(runner)
+            args = spark_runner._build_spark_submit_args(runner)
             d_idx = args.index("--driver-java-options")
             self.assertTrue(args[d_idx + 1].startswith("-Xmx2g -Djavax.net.ssl.trustStore="))
             f_idx = args.index("--files")
@@ -305,7 +305,7 @@ class TestSSLUtils(unittest.TestCase):
 
         with self.subTest("no_ca_cert_leaves_args_unchanged"):
             runner = _make_runner({"master": "local[*]"})
-            args = lumigen_main._build_spark_submit_args(runner)
+            args = spark_runner._build_spark_submit_args(runner)
             self.assertEqual(args, ["--master", "local[*]"])
 
 
